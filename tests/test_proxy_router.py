@@ -2,6 +2,7 @@
 
 import json
 import asyncio
+from unittest.mock import Mock
 
 import pytest
 
@@ -592,6 +593,8 @@ async def test_backend_to_client_logs_end_to_end_latency_only_for_matching_final
     backend = BackendState(id="backend-0", url="ws://a")
     router = TaskRouter([backend])
     backend_times = iter([101.0, 102.0, 103.0])
+    record_result = Mock(wraps=backend.record_result)
+    monkeypatch.setattr(backend, "record_result", record_result)
     infos = []
     monkeypatch.setattr("core.proxy.backend.monotonic", lambda: next(backend_times))
     monkeypatch.setattr("core.proxy.router.monotonic", lambda: 103.5)
@@ -644,11 +647,105 @@ async def test_backend_to_client_logs_end_to_end_latency_only_for_matching_final
 
     await router._backend_to_client("task-a", backend_ws, client_ws)
 
+    assert client_ws.sent == [make_recognition("task-a", False), make_recognition("task-a", True)]
+    assert backend.latency_samples == 2
+    assert record_result.call_count == 2
     completion_logs = [message for message in infos if "任务完成:" in message]
     assert len(completion_logs) == 1
     assert "task_id=task-a" in completion_logs[0]
     assert "inference_latency=1.000" in completion_logs[0]
     assert "end_to_end=3.500" in completion_logs[0]
+
+
+@pytest.mark.asyncio
+async def test_router_connect_deadline_releases_reservation_and_sends_task_error(monkeypatch):
+    monkeypatch.setattr("core.proxy.router._BACKEND_CONNECT_TIMEOUT_SECONDS", 0, raising=False)
+    backend = BackendState(id="hung", url="ws://hung")
+    pending = asyncio.get_running_loop().create_future()
+    attempts = []
+    sent = []
+
+    async def hung_connect(url):
+        attempts.append(url)
+        assert backend.active_tasks == 1
+        await pending
+
+    class Client:
+        async def send(self, payload):
+            assert backend.active_tasks == 0
+            sent.append(json.loads(payload))
+
+    router = TaskRouter([backend], connect_func=hung_connect)
+    client = Client()
+    await asyncio.wait_for(router.route_client_message(make_audio("hung"), client), timeout=1)
+    await router.route_client_message(make_audio("hung", True), client)
+
+    assert pending.cancelled()
+    assert attempts == [backend.url]
+    assert backend.active_tasks == 0
+    assert backend.consecutive_failures == 1
+    assert router.get_backend_for_task("hung") is None
+    assert sent == [{
+        "type": "error",
+        "task_id": "hung",
+        "code": "no_backend",
+        "message": "连接识别后端超时",
+        "retryable": True,
+    }]
+
+
+@pytest.mark.asyncio
+async def test_backend_eof_before_final_reports_task_error_once(monkeypatch):
+    backend = BackendState(id="eof", url="ws://eof")
+    eof = asyncio.Event()
+    attempts = []
+    sent = []
+    warnings = Mock()
+    monkeypatch.setattr("core.proxy.router.logger.warning", warnings)
+
+    class Backend:
+        async def send(self, payload):
+            pass
+
+        async def close(self):
+            pass
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await eof.wait()
+            raise StopAsyncIteration
+
+    class Client:
+        async def send(self, payload):
+            sent.append(json.loads(payload))
+
+    async def connect(url):
+        attempts.append(url)
+        return Backend()
+
+    router = TaskRouter([backend], connect_func=connect)
+    client = Client()
+    try:
+        await router.route_client_message(make_audio("eof"), client)
+        reader = router.task_sessions["eof"].backend_to_client_task
+        eof.set()
+        await asyncio.wait_for(reader, timeout=1)
+        await router.route_client_message(make_audio("eof", True), client)
+
+        assert backend.active_tasks == 0
+        assert attempts == [backend.url]
+        assert sent == [{
+            "type": "error",
+            "task_id": "eof",
+            "code": "inference_failed",
+            "message": "识别后端在最终结果前断开",
+            "retryable": True,
+        }]
+        warnings.assert_called_once_with("backend-closed-before-final: task_id=%s", "eof")
+    finally:
+        await router.close_all()
 
 
 @pytest.mark.asyncio
