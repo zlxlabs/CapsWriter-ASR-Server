@@ -9,6 +9,7 @@
 """
 
 from collections import OrderedDict, deque
+from dataclasses import replace
 from multiprocessing import Queue
 from multiprocessing.managers import ListProxy
 import queue
@@ -205,7 +206,15 @@ class TaskHandler:
                     f"{type(e).__name__}: {e}"
                 ),
             )
-        self.queue_out.put(result)
+        # 发布点独立快照：result 是会话累计对象，pipeline 对后续片段仍会就地
+        # 改写 tokens/timestamps 等成员；multiprocessing 队列由 feeder 线程异步
+        # 序列化，交付前必须断开共享引用，否则父进程读到的中间结果会被改写成
+        # 后续片段（含 final）的内容（#135）。
+        self.queue_out.put(replace(
+            result,
+            tokens=list(result.tokens),
+            timestamps=list(result.timestamps),
+        ))
         if result.is_final:
             self.state.sessions.pop(key, None)
 
