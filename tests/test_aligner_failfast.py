@@ -15,7 +15,6 @@ from core.server.worker.model_loader import ModelLoader
 from core.server.worker import model_loader as model_loader_module
 from core.server.worker import pipeline as pipeline_module
 from tests.test_formatter_failfast import _run_final_in_worker, _task
-from tests.test_llama_binding import _mock_gguf_import
 
 def _fake_module(name, **attrs):
     module = types.ModuleType(name)
@@ -205,7 +204,13 @@ def test_file_pipeline_uses_aligner_timestamps(monkeypatch):
 def _aligner_setup(patch, calls, n_total, decode_code, empty=False):
     from config_server import ForceAlignerGGUFArgs
 
-    _mock_gguf_import(patch)
+    # 真实对齐器之外的运行时依赖不在 CI 安装；srt 仅被同包导出器导入。
+    for name in ("onnxruntime", "srt"):
+        patch.setitem(sys.modules, name, types.ModuleType(name))
+    llama_pkg = types.ModuleType("core.server.engines.llama")
+    llama_pkg.llama = types.ModuleType(f"{llama_pkg.__name__}.llama")
+    patch.setitem(sys.modules, llama_pkg.__name__, llama_pkg)
+    native = llama_pkg.llama
     from core.server.engines.force_aligner_gguf.align_engine import QwenForceAligner
     from core.server.engines.force_aligner_gguf.inference import aligner
 
@@ -214,12 +219,12 @@ def _aligner_setup(patch, calls, n_total, decode_code, empty=False):
     patch.setattr(aligner, "QwenAudioEncoder", lambda **kw: SimpleNamespace(
         encode=lambda audio: (np.zeros((frames, 1024), dtype=np.float32), 0.0),
     ))
-    patch.setattr(aligner.llama, "LlamaModel", lambda *args, **kw: SimpleNamespace(
+    native.LlamaModel = lambda *args, **kw: SimpleNamespace(
         n_embd=1024,
         token_to_id={"<|audio_start|>": 0, "<|audio_end|>": 1, "<timestamp>": 2}.__getitem__,
         tokenize=lambda word: [{"测": 3, "试": 4}[word]],
-    ))
-    patch.setattr(aligner.llama, "get_token_embeddings_gguf", lambda path: np.zeros((5, 1024)))
+    )
+    native.get_token_embeddings_gguf = lambda path: np.zeros((5, 1024))
 
     class Batch:
         def __init__(self, capacity, embd_dim):
@@ -239,10 +244,10 @@ def _aligner_setup(patch, calls, n_total, decode_code, empty=False):
         return logits
 
     positions = [n_total - 5, n_total - 4, n_total - 2, n_total - 1]
-    patch.setattr(aligner.llama, "LlamaBatch", Batch)
-    patch.setattr(aligner.llama, "LlamaContext", lambda *args, **kw: SimpleNamespace(
+    native.LlamaBatch = Batch
+    native.LlamaContext = lambda *args, **kw: SimpleNamespace(
         clear_kv_cache=lambda: None, decode=decode, get_logits_ith=get_logits,
-    ))
+    )
     adapter = QwenForceAligner(aligner.AlignerConfig(model_dir="test", n_ctx=ForceAlignerGGUFArgs.n_ctx))
     if empty:
         empty_result = adapter.align(audio=np.empty(0), text="")
