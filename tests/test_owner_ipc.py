@@ -20,6 +20,7 @@ from core.server.state import (
     make_task_key,
     register_http_job,
     release_terminal_task,
+    task_key_from_result,
     transition_terminal,
 )
 from core.server.connection.ws_send import ws_send
@@ -85,13 +86,25 @@ def run_backlog_worker(queue_in, queue_out, sockets_id, control):
     queue_out.put(_BACKLOG_FILLER)
     real_put = queue_out.put
     published = 0
+    source_lists = None
 
     def gating_put(obj, *args, **kwargs):
-        nonlocal published
+        nonlocal published, source_lists
         outcome = real_put(obj, *args, **kwargs)
         if isinstance(obj, Result):
             published += 1
-            if published == 2:
+            if published == 1:
+                # 留住首段发布时刻会话的两个源列表引用。pipeline 处理后续段
+                # 时给会话赋新列表，若发布对象漏拷贝列表就仍引用这两个旧列表。
+                key = task_key_from_result(obj)
+                session_result = handler.state.sessions[key].result
+                source_lists = (session_result.tokens, session_result.timestamps)
+            elif published == 2:
+                # 末段交付后、开闸前就地改写源列表：发布对象若与会话共享列表
+                # 引用，父端第一条反序列化结果即被污染；快照拷贝了列表则免疫。
+                tokens_src, timestamps_src = source_lists
+                tokens_src.append("MUTATED")
+                timestamps_src.append(-1.0)
                 # 事件闸：两段结果均已交付队列（但不保证已序列化）后
                 # 通知父进程开始读取，不依赖 sleep。
                 control.put("done")
@@ -294,6 +307,10 @@ def test_result_snapshot_survives_queue_backlog():
         # final 唯一：第一条仍是发布时的中间结果，不被后续段改写成 final。
         assert actual_first["is_final"] is False
         assert actual_second["is_final"] is True
+        # 列表独立性分字段锁：夹具已在开闸前就地改写会话源列表，发布对象
+        # 漏拷贝哪项列表，对应断言即变红。
+        assert actual_first["tokens"] == expected_first["tokens"]
+        assert actual_first["timestamps"] == expected_first["timestamps"]
         assert actual_first == expected_first
         assert actual_second == expected_second
         assert first.time_complete <= second.time_complete
@@ -303,6 +320,10 @@ def test_result_snapshot_survives_queue_backlog():
         incoming.put(None)
         process.join(10)
         assert process.exitcode == 0
+        # final 唯一（总数锁）：子进程干净退出意味着队列后台线程已送完，
+        # 此时父端不得再读到第三条消息。
+        with pytest.raises(queue.Empty):
+            outgoing.get_nowait()
     finally:
         if process.is_alive():
             process.terminate()
