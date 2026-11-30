@@ -213,10 +213,20 @@ class SenseVoiceInference:
                 new_idx = (new_overlap_indices + [new_overlap_indices[-1] + 1])[new_pos]
                 left = merged_results[:prev_idx]
                 right = new_res[new_idx:]
-                if prev_trim:
-                    left.append(replace(merged_results[prev_idx], text=merged_results[prev_idx].text[:prev_trim]))
-                if new_trim:
-                    right[0] = replace(right[0], text=right[0].text[new_trim:])
+                if prev_trim or new_trim:
+                    # 只调整裁出的片段；完整 token 的时间是拼接处的边界。
+                    earliest = left[-1].start if left else float("-inf")
+                    next_whole = int(new_trim > 0)
+                    latest = right[next_whole].start if next_whole < len(right) else float("inf")
+                    if prev_trim:
+                        token = merged_results[prev_idx]
+                        start = min(max(token.start, earliest), latest)
+                        left.append(replace(token, text=token.text[:prev_trim], start=start))
+                        earliest = start
+                    if new_trim:
+                        token = right[0]
+                        start = min(max(token.start, earliest), latest)
+                        right[0] = replace(token, text=token.text[new_trim:], start=start)
                 merged_results = left + right
             else:
                 # 兜底：基于时间戳硬拼接

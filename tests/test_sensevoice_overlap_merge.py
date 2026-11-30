@@ -120,3 +120,38 @@ def test_overlap_with_different_token_boundaries_keeps_one_copy(
     )
     assert result.text == "开始请确认后续"
     assert [(r.text, r.start) for r in result.results] == expected
+
+
+@pytest.mark.parametrize("left, right, suffix_latest", [
+    (
+        [("好，", 0.0), ("明天", 3.12)],
+        [("天见", 3.0), ("！", 3.24)],
+        3.24,
+    ),
+    (
+        [("好，", 0.0), ("明天再说", 3.24)],
+        [("天", 3.0), ("见", 3.12), ("！", 3.24)],
+        3.12,  # 「见」是完整 token，时间不变。
+    ),
+], ids=["trimmed-right", "trimmed-left"])
+def test_single_character_overlap_keeps_times_in_order(
+    sensevoice_modules, left, right, suffix_latest,
+):
+    engine = _engine(sensevoice_modules)
+
+    def recognize_chunk(chunk_lfr, lid, itn, offset_sec, top_k):
+        return _chunk_result(sensevoice_modules, left if offset_sec == 0.0 else right)
+
+    engine._recognize_lfr = recognize_chunk
+    result = engine.recognize(
+        np.zeros(96000, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
+    )
+
+    assert result.text == "好，明天见！"
+    assert [r.text for r in result.results] == ["好，", "明天", "见", "！"]
+    starts = [r.start for r in result.results]
+    assert starts[0] == 0.0
+    assert starts[1] == 3.12
+    assert 3.12 <= starts[2] <= suffix_latest
+    assert starts[3] == 3.24
+    assert starts == sorted(starts)
