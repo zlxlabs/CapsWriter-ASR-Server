@@ -5,9 +5,8 @@
 The script starts mock WebSocket ASR backends and an in-process ProxyServer.
 It verifies:
 1. concurrent tasks are routed to different backends;
-2. replies are routed back to the originating client connection
-   (single client connection; cross-connection isolation is covered by
-   the proxy integration tests);
+2. both tasks' final replies arrive on the same single client connection
+   (cross-connection isolation is out of scope for this script);
 3. all messages for the same task_id stay on the same backend;
 4. a failed backend is marked unhealthy and later tasks use a healthy backend.
 """

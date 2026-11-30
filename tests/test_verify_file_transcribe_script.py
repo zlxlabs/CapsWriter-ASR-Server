@@ -9,6 +9,7 @@ _verify_file_transcribe.py 的 SRT 时间行格式化契约测试。
 """
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 from core.protocol import RecognitionMessage
@@ -18,12 +19,17 @@ SCRIPT_PATH = REPO_ROOT / 'scripts' / '_verify_file_transcribe.py'
 
 
 def _load_script_module():
-    spec = importlib.util.spec_from_file_location(
-        '_verify_file_transcribe', SCRIPT_PATH
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    # 脚本模块级代码会改写 sys.path，先快照再加载，加载后还原
+    old_sys_path = list(sys.path)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            '_verify_file_transcribe', SCRIPT_PATH
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.path[:] = old_sys_path
 
 
 def _final_message(tokens: list[str], timestamps: list[float]) -> RecognitionMessage:

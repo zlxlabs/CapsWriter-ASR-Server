@@ -81,6 +81,14 @@ def check_chunk_size_boundary(engine):
     try:
         engine.decode_stream(over_stream)
     except ValueError as e:
+        # 只认适配器的时长上限拒绝：消息须与适配器措辞及实际上限一致；
+        # 其他 ValueError / 异常不经此分支，原样上抛，不吞。
+        expected = (
+            f"音频时长 100.000s 超过 chunk_size 上限 "
+            f"{engine.config.chunk_size:.3f}s"
+        )
+        if str(e) != expected:
+            raise
         print(f"[verify] 100s 超 chunk_size 被引擎拒绝（{e}）✅")
         return
     raise AssertionError("100s 超 chunk_size 的音频未被拒绝（应抛 ValueError）")
