@@ -12,7 +12,8 @@ from .http_client import (
     resume_file_http_sync,
     submit_file_http_sync,
 )
-from .outputs import save_outputs
+from .outputs import output_paths, save_outputs, write_outputs
+from .recovery_file import same_location
 
 
 def _formats(value: str) -> set[str]:
@@ -101,14 +102,17 @@ def _http_main(argv: list[str]) -> int:
             suffix = f"，错误码 {status.error_code}" if status.error_code else ""
             print(f"HTTP 文件任务状态：{status.state}（任务 {status.job_id}{suffix}）")
             return 0
-        transcript = get_file_result_http_sync(args.url, resume_path=args.resume_file)
         try:
             formats = _formats(args.format)
         except ValueError as exc:
             parser.error(str(exc))
         output_source = args.file if args.file is not None else Path("result")
-        save_outputs(output_source, transcript, args.out_dir, formats)
-        directory = args.out_dir if args.out_dir is not None else output_source.parent
+        targets = output_paths(output_source, args.out_dir, formats)
+        if any(same_location(target, args.resume_file) for target in targets.values()):
+            raise AsrError("output-collides-recovery-file", "输出路径与恢复文件冲突，请更换输出文件名或目录")
+        transcript = get_file_result_http_sync(args.url, resume_path=args.resume_file)
+        write_outputs(transcript, targets)
+        directory = next(iter(targets.values())).parent
         print(f"HTTP 文件结果已写入 {directory}（格式：{','.join(sorted(formats))}）。")
         return 0
     except AsrError as exc:
