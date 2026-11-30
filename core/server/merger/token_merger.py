@@ -22,7 +22,8 @@ def merge_tokens_by_sequence_matcher(
     is_first_segment: bool = False
 ) -> Tuple[List[str], List[float]]:
     """
-    使用 SequenceMatcher 进行 token 级别拼接
+    使用 SequenceMatcher 对有重叠的片段进行 token 级别拼接。
+    零重叠时直接追加 token 及转换为全局时间后的时间戳。
 
     算法：
     1. 将 prev 尾部和 new 头部的 tokens 拼成文本
@@ -48,6 +49,8 @@ def merge_tokens_by_sequence_matcher(
         return new_tokens, new_global_timestamps
     if not new_tokens:
         return prev_tokens, prev_timestamps
+    if overlap == 0:
+        return prev_tokens + new_tokens, prev_timestamps + new_global_timestamps
 
     # 1. 提取 prev 尾部和 new 头部的文本（基于 overlap 动态确定范围）
     #    重叠区域的字符数估计：overlap 秒 × 约 5 字/秒
