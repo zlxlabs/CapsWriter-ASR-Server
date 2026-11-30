@@ -191,7 +191,7 @@ async def test_ws_meter_observes_actual_sdk_v2_send_payload(monkeypatch, tmp_pat
         sf.write(source, np.zeros(160, dtype=np.float32), 16000, subtype="PCM_16")
         monkeypatch.setattr(ws_client, "_transcode", lambda *_: _return(b"\x00\xff"))
         monkeypatch.setattr(ws_client, "_count_decoded_samples", lambda *_: _return(160))
-        monkeypatch.setattr(ws_client, "_get_health", lambda *_: (200, b'{"protocol_version":2,"encodings":["flac"],"model":"paraformer"}'))
+        monkeypatch.setattr(ws_client, "_get_health", lambda *_: _return((200, b'{"protocol_version":2,"encodings":["flac"],"model":"paraformer"}')))
         monkeypatch.setattr(ws_client.uuid, "uuid4", lambda: "task-fixture")
         monkeypatch.setattr(ws_client.time, "time", lambda: 1700000000.25)
         args = type("Args", (), {

@@ -7,14 +7,13 @@ import inspect
 import json
 import shutil
 import time
-import urllib.error
-import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 import numpy as np
 import websockets
 
@@ -202,23 +201,23 @@ def _health_url(url: str) -> str:
     return urlunsplit((scheme, parts.netloc, path, "", ""))
 
 
-def _get_health(url: str) -> tuple[int, bytes]:
-    request = urllib.request.Request(url, method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+async def _get_health(url: str) -> tuple[int, bytes]:
+    """异步读取 /health：可取消，不在默认执行器留阻塞线程（issue #137）。
+
+    follow_redirects=True 对齐 base 的 urllib 默认行为：反代把 /health 重定向到
+    实际端点时取最终响应做校验，不把首跳 3xx 误判为 server_too_old。
+    """
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        response = await client.get(url)
+    return response.status_code, response.content
 
 
 async def _check_server(url: str, encoding: str, model: str | None = None) -> None:
     try:
-        status, body = await asyncio.to_thread(_get_health, _health_url(url))
-    except (TimeoutError, OSError, urllib.error.URLError) as exc:
-        if isinstance(exc, TimeoutError):
-            raise AsrError("timeout", "读取服务端 /health 超时") from exc
-        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
-            raise AsrError("timeout", "读取服务端 /health 超时") from exc
+        status, body = await _get_health(_health_url(url))
+    except httpx.TimeoutException as exc:
+        raise AsrError("timeout", "读取服务端 /health 超时") from exc
+    except httpx.HTTPError as exc:
         raise AsrError("connection_lost", f"无法读取服务端 /health: {exc}") from exc
     if status != 200:
         raise AsrError("server_too_old", f"服务端 /health 返回 HTTP {status}，需要协议 v2")

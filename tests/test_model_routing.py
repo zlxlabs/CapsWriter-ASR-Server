@@ -114,16 +114,15 @@ async def test_sdk_rejects_direct_server_model_before_websocket(monkeypatch, tmp
         raise AssertionError("模型校验失败后不得建立 WebSocket")
 
     monkeypatch.setattr(sdk_client, "_transcode", lambda *_args: awaitable_calls.append(True))
-    monkeypatch.setattr(
-        sdk_client,
-        "_get_health",
-        lambda _url: (200, json.dumps({
+    async def fake_get_health(_url):
+        return (200, json.dumps({
             "protocol_version": 2,
             "role": "server",
             "model": "paraformer",
             "encodings": ["flac"],
-        }).encode()),
-    )
+        }).encode())
+
+    monkeypatch.setattr(sdk_client, "_get_health", fake_get_health)
     monkeypatch.setattr(sdk_client.websockets, "connect", connect)
 
     with pytest.raises(sdk_client.AsrError) as caught:

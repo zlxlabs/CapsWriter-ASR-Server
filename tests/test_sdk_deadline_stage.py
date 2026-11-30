@@ -8,16 +8,23 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
+import threading
 import time
+import wave
 from contextlib import asynccontextmanager
 from http import HTTPStatus
+from pathlib import Path
 
 import pytest
+import websockets
 from websockets.datastructures import Headers
+from websockets.http11 import Response
 
 from sdk.capswriter_asr import AsrError, Transcript, transcribe_file
 from sdk.capswriter_asr import client as sdk_client
-from sdk.capswriter_asr.client import _auto_budget
+from sdk.capswriter_asr.client import _auto_budget, _RAW_SAMPLE_RATE
 
 
 class FakeClock:
@@ -125,6 +132,191 @@ def _write_stub_audio(tmp_path):
     audio = tmp_path / "source.wav"
     audio.write_bytes(b"RIFF")
     return audio
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# 在独立子进程里跑同步入口（跨发布边界验收）：同步入口的实际返回耗时只能在
+# 调用方进程里量，monkeypatch 进不去子进程，所以服务端必须是真实环回服务。
+_SYNC_ENTRY_SCRIPT = """
+import json
+import sys
+import time
+
+from sdk.capswriter_asr import AsrError, transcribe_file_sync
+
+url, audio, deadline = sys.argv[1], sys.argv[2], float(sys.argv[3])
+started = time.monotonic()
+try:
+    transcript = transcribe_file_sync(
+        audio, url, encoding="s16le", deadline_total=deadline, idle_timeout=5
+    )
+except AsrError as exc:
+    report = {"outcome": "error", "code": exc.code}
+else:
+    report = {"outcome": "ok", "text": transcript.text}
+report["elapsed"] = time.monotonic() - started
+print(json.dumps(report))
+"""
+
+
+class _ThreadedV2Server:
+    """独立线程持有 event loop 的环回 v2 服务端：/health 回包时机由响应闸控制。
+
+    同步入口的子进程是阻塞式运行的，服务端若与被测调用同进程会被一起冻住，
+    所以单独开线程跑 websockets 服务；hold_health=True 时 /health 收到真实 GET
+    后一直不回包（响应闸不放行），让调用方自己的 deadline 先烧完。
+    """
+
+    def __init__(self, hold_health: bool, redirect_health: bool = False):
+        self._hold_health = hold_health
+        self._redirect_health = redirect_health
+        self.health_received = threading.Event()
+        # 重定向目标端点确实被请求过：仅断言首跳 302 不够，要锁「跟随」本身。
+        self.health_target_received = threading.Event()
+        self._ready = threading.Event()
+        self._stop: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.url: str | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        assert self._ready.wait(timeout=5), "环回服务端未在 5 秒内就绪"
+        return self
+
+    def __exit__(self, *_):
+        loop = self._loop
+        stop = self._stop
+        if loop is not None and stop is not None:
+            loop.call_soon_threadsafe(stop.set)
+        self._thread.join(timeout=5)
+
+    def _run(self):
+        async def main():
+            self._stop = asyncio.Event()
+
+            async def process_request(connection, request):
+                path = request.path
+                if path == "/health-final":
+                    self.health_target_received.set()
+                    return _health_response()
+                if path != "/health":
+                    return None
+                self.health_received.set()
+                if self._hold_health:
+                    await self._stop.wait()  # 响应闸：测试收尾前不回包
+                if self._redirect_health:
+                    headers = Headers()
+                    headers["Location"] = "/health-final"
+                    return Response(302, HTTPStatus.FOUND.phrase, headers, b"")
+                return _health_response()
+
+            async def handle(ws):
+                while True:
+                    frame = json.loads(await ws.recv())
+                    if frame["is_final"]:
+                        break
+                await ws.send(_final_payload(frame["task_id"]))
+
+            def _health_response() -> Response:
+                headers = Headers()
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(
+                    {"protocol_version": 2, "encodings": ["s16le"]}
+                ).encode()
+                return Response(200, HTTPStatus.OK.phrase, headers, body)
+
+            server = await websockets.serve(
+                handle,
+                "127.0.0.1",
+                0,
+                process_request=process_request,
+                ping_interval=None,
+                max_size=None,
+                max_queue=None,
+            )
+            port = server.sockets[0].getsockname()[1]
+            self.url = f"ws://127.0.0.1:{port}"
+            self._ready.set()
+            await self._stop.wait()
+            server.close()
+            await server.wait_closed()
+
+        self._loop = asyncio.new_event_loop()
+        try:
+            self._loop.run_until_complete(main())
+        finally:
+            self._loop.close()
+
+
+def _write_pcm16_wav(path: Path, seconds: float = 0.5) -> None:
+    """写一段真实的 PCM16 WAV（静音），让子进程走真 ffmpeg 转码路径。"""
+    frames = b"\0" * (int(_RAW_SAMPLE_RATE * seconds) * 2)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(_RAW_SAMPLE_RATE)
+        wav.writeframes(frames)
+
+
+def _run_sync_entry_subprocess(url: str, audio: Path, deadline: float) -> dict:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    completed = subprocess.run(
+        [sys.executable, "-c", _SYNC_ENTRY_SCRIPT, url, str(audio), repr(deadline)],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=REPO_ROOT,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def test_sync_entry_deadline_fires_while_health_hangs(tmp_path):
+    """#137：GET /health 已到达但服务端不回包时，同步入口必须在 deadline+0.3s 内抛 timeout。"""
+    audio = tmp_path / "sample.wav"
+    _write_pcm16_wav(audio)
+    with _ThreadedV2Server(hold_health=True) as server:
+        report = _run_sync_entry_subprocess(server.url, audio, 0.4)
+    assert report["outcome"] == "error"
+    assert report["code"] == "timeout"
+    # 服务端确实收到了真实 GET /health：挂起发生在健康检查回包上，不是连不上。
+    assert server.health_received.is_set()
+    # 旧实现把不可取消的 urllib 阻塞线程留在默认执行器，asyncio.run 退场要等它，
+    # deadline_total=0.4 时同步入口 1.7s+ 才返回（组 K 环回复现 1.745s）；
+    # 可取消异步 I/O 下必须贴着 deadline 返回。
+    assert 0.35 <= report["elapsed"] <= 0.7
+
+
+def test_sync_entry_succeeds_when_health_replies_immediately(tmp_path):
+    """对照组：/health 立即回包时识别流程照常成功，只改传输方式不改判定语义。"""
+    audio = tmp_path / "sample.wav"
+    _write_pcm16_wav(audio)
+    with _ThreadedV2Server(hold_health=False) as server:
+        report = _run_sync_entry_subprocess(server.url, audio, 30.0)
+    assert server.health_received.is_set()
+    assert report["outcome"] == "ok"
+    assert report["text"] == "好的。"
+
+
+def test_sync_entry_follows_health_redirect(tmp_path):
+    """返修（PR #149 终审）：/health 首跳 302 时跟随重定向，对齐 base urllib 的默认行为。
+
+    反代把 /health 重定向到实际端点时，旧 urllib 默认跟随；httpx 默认不跟随，
+    首跳 302 会被判为 server_too_old 中止识别。本例锁「跟随」本身：目标端点
+    必须真的收到请求，且识别流程照常成功。
+    """
+    audio = tmp_path / "sample.wav"
+    _write_pcm16_wav(audio)
+    with _ThreadedV2Server(hold_health=False, redirect_health=True) as server:
+        report = _run_sync_entry_subprocess(server.url, audio, 30.0)
+    assert server.health_received.is_set()
+    assert server.health_target_received.is_set()
+    assert report["outcome"] == "ok"
+    assert report["text"] == "好的。"
 
 
 @pytest.mark.asyncio
