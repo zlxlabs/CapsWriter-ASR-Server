@@ -84,3 +84,5 @@ jobs:
           name: m6-repeat-matrix-py312
           path: ${{ runner.temp }}/m6-repeat-matrix/
           if-no-files-found: error
+          # retention: 7 — 消费方 人工下载排查五轮矩阵失败；理由 失败诊断取包
+          retention-days: 7
