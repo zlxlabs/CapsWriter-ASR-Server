@@ -4,31 +4,46 @@
 合并 BPE 子词时 bpe_ts or ts 的真值判断会把合法的 0.0 起点丢弃，
 首词时间漂移为后一个子词的 0.23。修：一致使用 is None 判缺失。
 测试经真实适配器后处理 _post_process_tokens。
+
+桩注入收敛在 paraformer_engine_cls fixture 内（monkeypatch 作用域），
+禁止模块顶层改 sys.modules——收集阶段的全局污染会击穿同会话其他用例
+（CI 运行 46499250776：空 onnxruntime 桩使 SileroVAD 构造失败）。
 """
+import importlib
 import sys
 import types
 
-# CI 只装 requirements-dev.txt，不含模型原生依赖 sherpa_onnx；
-# 被测 _post_process_tokens 不触碰 sherpa-onnx 会话，注入桩模块绕开顶层导入。
-if "sherpa_onnx" not in sys.modules:
-    sherpa_stub = types.ModuleType("sherpa_onnx")
-    sherpa_stub.OfflineRecognizer = type("OfflineRecognizer", (), {})
-    sys.modules["sherpa_onnx"] = sherpa_stub
+import pytest
 
-from core.server.engines.paraformer_onnx.asr_engine import ParaformerEngine
+ASR_ENGINE_MODULE = "core.server.engines.paraformer_onnx.asr_engine"
 
 
-def test_zero_second_bpe_start_kept():
-    tokens, timestamps = ParaformerEngine._post_process_tokens(
+@pytest.fixture()
+def paraformer_engine_cls(monkeypatch):
+    """sherpa_onnx 缺时注入桩（含 OfflineRecognizer 注解属性），
+    并在桩下真实导入被测适配器；fixture 结束随 monkeypatch 恢复。
+    已装真依赖则直接导入，不替换。"""
+    if "sherpa_onnx" not in sys.modules:
+        sherpa_stub = types.ModuleType("sherpa_onnx")
+        # ParaformerStream.__init__ 形参注解在类体求值时需要该属性
+        sherpa_stub.OfflineRecognizer = type("OfflineRecognizer", (), {})
+        monkeypatch.setitem(sys.modules, "sherpa_onnx", sherpa_stub)
+        # 被测模块若已被导入过，先移出 sys.modules，确保在桩下重新导入
+        monkeypatch.delitem(sys.modules, ASR_ENGINE_MODULE, raising=False)
+    return importlib.import_module(ASR_ENGINE_MODULE).ParaformerEngine
+
+
+def test_zero_second_bpe_start_kept(paraformer_engine_cls):
+    tokens, timestamps = paraformer_engine_cls._post_process_tokens(
         ["hel@@", "lo"], [0.0, 0.23],
     )
     assert tokens == ["hello"]
     assert timestamps == [0.0]
 
 
-def test_nonzero_bpe_start_unchanged():
+def test_nonzero_bpe_start_unchanged(paraformer_engine_cls):
     # 非零起点对照：修复前后保持一致
-    tokens, timestamps = ParaformerEngine._post_process_tokens(
+    tokens, timestamps = paraformer_engine_cls._post_process_tokens(
         ["hel@@", "lo"], [0.08, 0.23],
     )
     assert tokens == ["hello"]
