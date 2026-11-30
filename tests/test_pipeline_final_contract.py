@@ -186,6 +186,41 @@ def test_zero_overlap_file_keeps_both_segment_results(second_phrase):
     assert result.timestamps == [0.0, 4.95, first_duration, first_duration + 0.04]
 
 
+def test_positive_overlap_file_deduplicates_text_and_tokens():
+    prefix = _audio(5 * AudioFormat.SAMPLE_RATE)
+    shared = np.ones(AudioFormat.SAMPLE_RATE, dtype=np.float32).tobytes()
+    tail = _audio(AudioFormat.SAMPLE_RATE)
+    segmenter = PcmSegmenter()
+    segmenter.append(prefix + shared + tail)
+    segments = asyncio.run(segmenter.drain_ready(
+        source="file", nominal=5.0, overlap=1.0, is_final=True,
+    ))
+    segments.append(segmenter.final_segment(overlap=1.0))
+    assert [(s.offset, s.overlap, s.is_final) for s in segments] == [
+        (0.0, 1.0, False), (5.0, 1.0, True),
+    ]
+    assert [s.data for s in segments] == [prefix + shared, shared + tail]
+
+    # 两次识别的短语落在同一个物理重叠区间 [5.0, 6.0)。
+    shared_timestamps = [5.125, 5.25]
+    recognizer = _Recognizer("继续", list("继续"), shared_timestamps)
+    pipeline = TaskPipeline(recognizer)
+    for segment in segments:
+        recognizer.timestamps = [t - segment.offset for t in shared_timestamps]
+        result = pipeline.process(Task(
+            type="file", data=segment.data, offset=segment.offset,
+            overlap=segment.overlap, task_id="positive-overlap", socket_id="socket",
+            is_final=segment.is_final, time_start=0.0, time_submit=0.0,
+        ))
+        assert result.is_final is segment.is_final
+
+    assert recognizer.calls == 2
+    assert result.text == "继续"
+    assert result.text_accu == "继续"
+    assert result.tokens == ["继", "续"]
+    assert result.timestamps == shared_timestamps
+
+
 def test_initial_empty_file_result_is_a_valid_final_result():
     recognizer = _Recognizer("", [], [])
     result = _pipeline(recognizer).process(_task("empty", samples=0))
