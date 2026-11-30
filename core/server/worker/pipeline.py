@@ -2,9 +2,9 @@
 """
 语音识别处理模块
 
-处理音频片段的识别、去重和拼接。支持两种拼接策略：
+处理音频片段的识别和拼接。零重叠片段直接追加；有重叠时支持两种去重策略：
 1. text (简单拼接): 基于文本重叠匹配，不依赖时间戳
-2. text_accu (精确拼接): 基于时间戳去重，用于字幕生成
+2. text_accu (精确拼接): 基于 token 拼接，用于字幕生成
 
 最终文件结果契约：file 任务 tokens 与 timestamps 必须等长，且最终
 ''.join(tokens) 必须等于 text_accu。正常 final 与短尾/空 EOF 共用同一收尾，
@@ -47,13 +47,16 @@ class TaskPipeline:
         self.formatter = TextFormatter(punc_model)
         self.state = state or WorkerState()
 
-    def _process_simple_merge(self, result: Result, stream_result_text: str) -> None:
-        """ 处理简单文本拼接（主要输出，用于语音输入） """
+    def _process_simple_merge(self, result: Result, stream_result_text: str, overlap: float) -> None:
+        """处理简单文本拼接，仅对有重叠的片段去重。"""
         segment_text = stream_result_text.replace('@@', '').strip()
         segment_text = re.sub(r'\s+', ' ', segment_text)
 
         prev_len = len(result.text)
-        result.text = merge_by_text(result.text, segment_text)
+        if overlap == 0:
+            result.text += segment_text
+        else:
+            result.text = merge_by_text(result.text, segment_text)
         added_chars = len(result.text) - prev_len
 
         logger.debug(f"简单拼接: +{added_chars} 字符, 片段={len(segment_text)}, 总={len(result.text)}")
@@ -101,7 +104,7 @@ class TaskPipeline:
             asr_raw_text = stream.result.text
             logger.info(f'模型输出：{asr_raw_text}')
             console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
-            self._process_simple_merge(result, asr_raw_text)
+            self._process_simple_merge(result, asr_raw_text, task.overlap)
 
             # 5. 路径 B: 对齐增强 (仅针对文件任务)
             # 门控：仅在“文件任务”且“引擎不支持时间戳”时，才调用外部 Aligner
