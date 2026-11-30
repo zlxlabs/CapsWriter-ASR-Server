@@ -192,7 +192,9 @@ class SenseVoiceInference:
                 for idx in prev_overlap_indices:
                     char_count += len(merged_results[idx].text)
                     if char_count > match.a + match.size // 2: # 在匹配中点截断
-                        prev_cut_idx = idx
+                        # 保留包含中点的完整左侧 token（含其时间），右侧从对应 token 之后开始，
+                        # 避免跨中点的 token 两侧都被裁掉 (#121 D4)
+                        prev_cut_idx = idx + 1
                         break
                 
                 # 找到 new 的起始位置

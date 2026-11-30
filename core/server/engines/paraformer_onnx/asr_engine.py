@@ -73,7 +73,8 @@ class ParaformerEngine(BaseASREngine):
         def flush_ascii():
             nonlocal ascii_ts
             if ascii_buf:
-                merged.append((''.join(ascii_buf), ascii_ts or 0.0, True))
+                # 合法的 0.0 也是有效时间戳，缺失判据统一用 is None (#118 F3)
+                merged.append((''.join(ascii_buf), ascii_ts if ascii_ts is not None else 0.0, True))
                 ascii_buf.clear()
                 ascii_ts = None
 
@@ -87,7 +88,8 @@ class ParaformerEngine(BaseASREngine):
                 if bpe_parts:
                     flush_ascii()
                     word = ''.join(bpe_parts) + token
-                    merged.append((word, bpe_ts or ts, True))
+                    # 合法的 0.0 也是有效起点，缺失判据统一用 is None (#118 F3)
+                    merged.append((word, bpe_ts if bpe_ts is not None else ts, True))
                     bpe_parts.clear()
                     bpe_ts = None
                 elif len(token) == 1 and token.isascii() and token.isalpha():
@@ -101,7 +103,7 @@ class ParaformerEngine(BaseASREngine):
 
         flush_ascii()
         if bpe_parts:
-            merged.append((''.join(bpe_parts), bpe_ts or 0.0, True))
+            merged.append((''.join(bpe_parts), bpe_ts if bpe_ts is not None else 0.0, True))
 
         # Phase 2: 根据语言边界插入空格
         result_tokens: List[str] = []

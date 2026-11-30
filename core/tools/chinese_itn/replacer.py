@@ -17,6 +17,20 @@ from .ranges import is_range_expression, convert_range_expression
 # 辅助工具
 # ============================================================
 
+def _idiom_starts_within(string, idiom, l_pos, r_pos):
+    """逐个实例判断成语是否从当前匹配区间 [l_pos, r_pos) 内开始。
+
+    string.find 只返回首次出现位置；成语重复出现时，后续实例按首次
+    位置判断会落在区间之外，被误判为非成语 (#121 D3)。
+    """
+    pos = string.find(idiom)
+    while pos != -1:
+        if l_pos <= pos < r_pos:
+            return True
+        pos = string.find(idiom, pos + 1)
+    return False
+
+
 def _all_numeric(tokens):
     """检查所有 Token 是否为基础数值类型"""
     return all(t.type in _BASIC_NUMERIC_TYPES for t in tokens)
@@ -239,7 +253,8 @@ def replace(match):
     original = match.group(2)
 
     if idioms and any(
-        string.find(idiom) in range(l_pos, r_pos) and len(original) <= len(idiom)
+        _idiom_starts_within(string, idiom, l_pos, r_pos)
+        and len(original) <= len(idiom)
         for idiom in idioms
     ):
         final = original
