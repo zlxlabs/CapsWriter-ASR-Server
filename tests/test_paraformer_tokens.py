@@ -5,6 +5,16 @@
 首词时间漂移为后一个子词的 0.23。修：一致使用 is None 判缺失。
 测试经真实适配器后处理 _post_process_tokens。
 """
+import sys
+import types
+
+# CI 只装 requirements-dev.txt，不含模型原生依赖 sherpa_onnx；
+# 被测 _post_process_tokens 不触碰 sherpa-onnx 会话，注入桩模块绕开顶层导入。
+if "sherpa_onnx" not in sys.modules:
+    sherpa_stub = types.ModuleType("sherpa_onnx")
+    sherpa_stub.OfflineRecognizer = type("OfflineRecognizer", (), {})
+    sys.modules["sherpa_onnx"] = sherpa_stub
+
 from core.server.engines.paraformer_onnx.asr_engine import ParaformerEngine
 
 

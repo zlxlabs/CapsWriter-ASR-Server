@@ -19,8 +19,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _install_package_stubs():
     """父包 __init__ 会加载 llama 二进制（本环境不存在）；
-    注入轻量桩包绕开二进制检查，真实加载被测 ctc_decoder 模块。"""
+    注入轻量桩包绕开二进制检查，真实加载被测 ctc_decoder 模块。
+    CI 只装 requirements-dev.txt，不含 pypinyin 等模型原生依赖，
+    同样以桩替换（被测词表/贪心路径不触碰拼音纠错）。"""
     sys.modules.setdefault("onnxruntime", types.ModuleType("onnxruntime"))
+    if "pypinyin" not in sys.modules:
+        pypinyin_stub = types.ModuleType("pypinyin")
+        pypinyin_stub.pinyin = lambda *args, **kwargs: []
+        pypinyin_stub.Style = type("Style", (), {})
+        sys.modules["pypinyin"] = pypinyin_stub
     if "core.server.engines.fun_asr_gguf" not in sys.modules:
         pkg = types.ModuleType("core.server.engines.fun_asr_gguf")
         pkg.__path__ = [str(REPO_ROOT / "core/server/engines/fun_asr_gguf")]
