@@ -6,7 +6,7 @@ qwen_asr_mlx 引擎离线验证脚本（可复跑）。
 用于在真机确认整合无误。覆盖：
   1. 工厂实例化 + 能力声明([ASR, PUNC])
   2. mic 路径：create_stream → decode_stream → 文本(+标点)
-  3. 边界：空音频早退、超 chunk_size 截断
+  3. 边界：空音频早退、超 chunk_size 拒绝（80s 进 Session，100s 被 ValueError 拒绝）
   4. 语言映射：中/英/auto
   5. file 路径：外挂 Aligner 字级时间戳（依赖 aligner 模型，缺失则跳过并提示）
   6. 加载失败报错：依赖缺失时给清晰提示
@@ -65,6 +65,35 @@ def get_engine():
         return EngineFactory.create_asr_engine("qwen_asr_mlx"), None
 
 
+def check_chunk_size_boundary(engine):
+    """边界验证：80s（≤chunk_size）进入 Session，100s 超上限被 ValueError 拒绝。
+
+    生产适配器（core/server/engines/qwen_asr_mlx/asr_engine.py）按契约拒绝超
+    chunk_size 的输入而非截断，本步骤断言该契约；拒绝后脚本继续后续验证。
+    """
+    ok_stream = engine.create_stream()
+    ok_stream.accept_waveform(16000, np.zeros(int(80 * 16000), dtype=np.float32))
+    engine.decode_stream(ok_stream)
+    print("[verify] 80s 音频进入 Session 推理 ✅")
+
+    over_stream = engine.create_stream()
+    over_stream.accept_waveform(16000, np.zeros(int(100 * 16000), dtype=np.float32))
+    try:
+        engine.decode_stream(over_stream)
+    except ValueError as e:
+        # 只认适配器的时长上限拒绝：消息须与适配器措辞及实际上限一致；
+        # 其他 ValueError / 异常不经此分支，原样上抛，不吞。
+        expected = (
+            f"音频时长 100.000s 超过 chunk_size 上限 "
+            f"{engine.config.chunk_size:.3f}s"
+        )
+        if str(e) != expected:
+            raise
+        print(f"[verify] 100s 超 chunk_size 被引擎拒绝（{e}）✅")
+        return
+    raise AssertionError("100s 超 chunk_size 的音频未被拒绝（应抛 ValueError）")
+
+
 def main():
     audio_path = sys.argv[1] if len(sys.argv) > 1 else None
     audio, sr = load_audio(audio_path)
@@ -97,11 +126,8 @@ def main():
     assert empty.result.text == "", "空音频应早退、文本为空"
     print("[verify] 空音频早退 ✅")
 
-    # 3. 边界：超 chunk_size 截断（造 100s 静音，不应崩）
-    long_stream = engine.create_stream()
-    long_stream.accept_waveform(16000, np.zeros(int(100 * 16000), dtype=np.float32))
-    engine.decode_stream(long_stream)
-    print("[verify] 超长音频截断推理不崩 ✅")
+    # 3. 边界：chunk_size 上限契约（80s 进 Session，100s 被拒）
+    check_chunk_size_boundary(engine)
 
     # 4. 语言映射（中/英显式）
     for lang in ("chinese", "english"):

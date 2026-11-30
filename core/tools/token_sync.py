@@ -20,11 +20,6 @@
 
 import difflib
 from typing import List, Tuple
-from core.constants import Punctuation
-
-
-# 标点符号集合（含中文+英文）
-_PUNC_SET = set(Punctuation.ALL)
 
 
 def _expand_tokens(tokens: List[str], timestamps: List[float]) -> Tuple[List[str], List[float]]:

@@ -106,8 +106,13 @@ def _write_srt(message: RecognitionMessage, out: Path) -> str:
     ts, tokens = message.timestamps, message.tokens
 
     def _fmt(t: float) -> str:
-        h, m, s = int(t // 3600), int(t % 3600 // 60), int(t % 60)
-        return f'{h:02d}:{m:02d}:{s:02d},{int(round((t - int(t)) * 1000)):03d}'
+        # 先量化总毫秒再拆时分秒：否则 0.9999s 会输出 00:00:00,1000 的非法时间行
+        total_ms = int(round(t * 1000))
+        milliseconds = total_ms % 1000
+        total_seconds = total_ms // 1000
+        total_minutes, second = divmod(total_seconds, 60)
+        hour, minute = divmod(total_minutes, 60)
+        return f'{hour:02d}:{minute:02d}:{second:02d},{milliseconds:03d}'
 
     lines, idx, buf, start = [], 1, '', None
     for i, (w, t) in enumerate(zip(tokens, ts)):

@@ -59,14 +59,6 @@ class RecognizerWorker:
             except Exception as e:
                 logger.warning(f"Worker 无法接管标准输入: {str(e)}")
 
-        # 注册信号处理器 (优雅退出)
-        def signal_handler(signum, frame):
-            # sig_name = signal.Signals(signum).name
-            # logger.info(f"Worker 接收到信号 {sig_name} ({signum})，开始退出...")
-            # self.stop()
-            # exit(0)
-            ...
-
         # 仅注册主信号
         signal.signal(signal.SIGINT, lambda signum, frame: None)
         
