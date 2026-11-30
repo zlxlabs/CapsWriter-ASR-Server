@@ -201,8 +201,11 @@ class CTCDecoder:
         return outputs[0], outputs[1]
 
     def _greedy_decode(self, top1_indices: np.ndarray) -> Tuple[str, List[Token]]:
-        """阶段 2: 基于 Top-1 Index 的贪婪解码"""
-        ctc_text, ctc_results, _ = decode_ctc_indices(top1_indices, self.id2token)
+        """阶段 2: 基于 Top-1 Index 的贪婪解码
+
+        blank ID 单一来源是词表加载器认出的 self.blank_id（与雷达同一值，#118 F5）。
+        """
+        ctc_text, ctc_results, _ = decode_ctc_indices(top1_indices, self.id2token, self.blank_id)
         return ctc_text, ctc_results
 
 
@@ -257,13 +260,14 @@ def load_ctc_tokens(filename):
                 
     return id2token
 
-def decode_ctc_indices(indices, id2token):
+def decode_ctc_indices(indices, id2token, blank_id):
     """
     Greedy search 贪心解码 (直接基于 Indices)。
+
+    blank_id 由词表加载器单一来源传入，不再按最大 ID 另推 (#118 F5)。
     """
     t0 = time.perf_counter()
-    blank_id = max(id2token.keys()) if id2token else 0
-    
+
     frame_shift_ms = 60
     
     # 1. Collapse repeats
