@@ -5,10 +5,7 @@ Token 处理工具函数
 提供对识别结果中的 Token 列表进行基础处理的辅助方法。
 """
 
-from typing import List, Tuple
-from core.constants import Punctuation
-from . import logger
-
+from typing import List
 
 
 def process_tokens_safely(tokens: List) -> List[str]:
@@ -43,25 +40,3 @@ def tokens_to_text(tokens: List[str]) -> str:
         合并后的完整文本
     """
     return "".join(tokens).replace('@@', '')
-
-
-def remove_trailing_punctuation(
-    tokens: List[str], 
-    timestamps: List[float]
-) -> Tuple[List[str], List[float]]:
-    """
-    移除末尾的标点符号
-    
-    常用于某些模型在片段末尾产生的重复或不必要的标点。
-    
-    Args:
-        tokens: token 列表
-        timestamps: 时间戳列表
-        
-    Returns:
-        (处理后的 tokens, 处理后的 timestamps)
-    """
-    if tokens and tokens[-1] in Punctuation.ALL:
-        logger.debug(f"移除末尾标点: '{tokens[-1]}'")
-        return tokens[:-1], timestamps[:-1] if timestamps else timestamps
-    return tokens, timestamps

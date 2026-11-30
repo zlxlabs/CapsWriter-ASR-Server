@@ -102,14 +102,6 @@ def _validate_segmentation(msg: AudioMessage, cache: AudioCache) -> None:
         cache.segmentation_params = (nominal, overlap)
 
 
-def _assert_segment_within_limit(duration: float) -> None:
-    limit = shared_segmenter.engine_segment_limit()
-    if limit is not None and duration > limit:
-        raise AssertionError(
-            f"提交段长 {duration:.6f}s 超过引擎单段上限 {limit:.6f}s"
-        )
-
-
 async def _submit_segments(
     msg: AudioMessage,
     cache: AudioCache,
