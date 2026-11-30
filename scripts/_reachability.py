@@ -107,8 +107,6 @@ def cleanup_candidates(files: list[Path]) -> set[Path]:
     for path in files:
         relative = path.relative_to(ROOT)
         if relative.parts[0] in {"core", "LLM"} or len(relative.parts) == 1:
-            if relative.parts[:2] == ("core", "server") and "export" in relative.parts:
-                continue
             candidates.add(path)
     return candidates
 
@@ -130,7 +128,7 @@ def main() -> None:
     )
     print(f"入口可达模块数：{len(reached)}")
     print(f"删除前后仓内 .py 文件数：{base_count} -> {len(files)}")
-    print("仓内（引擎 export 目录除外）不可达的 .py 文件：")
+    print("仓内不可达的 .py 文件：")
     print("\n".join(unreachable) if unreachable else "无")
 
 

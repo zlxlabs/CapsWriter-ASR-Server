@@ -26,3 +26,7 @@
 | Qwen3 ForcedAligner | `models/Qwen3-ForcedAligner/Qwen3-ForcedAligner-0.6B/` |
 
 所有模型下载入口和必须保留的解压目录层次见[模型下载说明](../guides/模型下载的若干问题.md)。引擎能力列表对应各引擎实现的 `capabilities` 声明；没有内建标点或时间戳时，服务会尝试加载配置的辅助模型。
+
+## GGUF 模型转换
+
+本仓不再内置 llama.cpp 的 GGUF 转换器。如需从 Hugging Face 模型转换为 GGUF，请检出上游 llama.cpp 的 [`b7750` 标签](https://github.com/ggml-org/llama.cpp/tree/b7750)，使用该标签下的 [`convert_hf_to_gguf.py`](https://github.com/ggml-org/llama.cpp/blob/b7750/convert_hf_to_gguf.py) 及同一标签下的 [`gguf-py`](https://github.com/ggml-org/llama.cpp/tree/b7750/gguf-py)。仅运行服务无需执行转换器。
