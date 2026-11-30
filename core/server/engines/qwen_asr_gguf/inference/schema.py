@@ -83,7 +83,7 @@ class ASREngineConfig:
 
     onnx_provider: str = 'CPU'  # CPU, CUDA, DML, TensorRT
     llm_use_gpu: bool = True
-    dml_pad_to: int = 40        # 使用 DirectML 加速 onnx 时，Encoder 填充时长
+    dml_pad_to: Optional[int] = None  # 未指定时与分段时长对齐
     n_ctx: int = 2048           # 对于 ASR Decoder，每秒音频+文字，约占 20 个 token
     chunk_size: float = 40.0    # 每个片段 40s，对应 800 个 token
     memory_num: int = 1         # 记忆一个片段，转录一个片段，对应 1600 个 token
@@ -94,17 +94,17 @@ class ASREngineConfig:
     def __post_init__(self):
         # 如果没有显式设置 Encoder 填充时长，则默认与 LLM 分段识别时长对齐
         if self.dml_pad_to is None:
-            object.__setattr__(self, 'pad_to', int(self.chunk_size))
-            
+            self.dml_pad_to = int(self.chunk_size)
+
         if self.align_config is None:
-            object.__setattr__(self, 'align_config', AlignerConfig(
+            self.align_config = AlignerConfig(
                 model_dir=self.model_dir,
                 onnx_provider=self.onnx_provider,
                 llm_use_gpu=self.llm_use_gpu,
-                dml_pad_to=self.dml_pad_to # Aligner 默认也跟随主 pad_to
-            ))
+                dml_pad_to=self.dml_pad_to,
+            )
         elif self.align_config.dml_pad_to is None:
-             object.__setattr__(self.align_config, 'dml_pad_to', int(self.chunk_size))
+            self.align_config.dml_pad_to = int(self.chunk_size)
 
 @dataclass
 class TranscribeResult:

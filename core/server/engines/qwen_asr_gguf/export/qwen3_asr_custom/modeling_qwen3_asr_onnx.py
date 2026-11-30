@@ -113,14 +113,3 @@ class Qwen3ASRBackendOnnx(nn.Module):
         hidden_states = self.act(hidden_states)
         hidden_states = self.proj2(hidden_states)
         return hidden_states
-
-class Qwen3ASREncoderFullOnnx(nn.Module):
-    def __init__(self, audio_tower):
-        super().__init__()
-        self.frontend = Qwen3ASRFrontendFullOnnx(audio_tower)
-        self.backend = Qwen3ASRBackendOnnx(audio_tower)
-        
-    def forward(self, input_features: torch.Tensor, attention_mask: Optional[torch.Tensor] = None):
-        hidden_states = self.frontend(input_features)
-        last_hidden_state = self.backend(hidden_states, attention_mask=attention_mask)
-        return last_hidden_state

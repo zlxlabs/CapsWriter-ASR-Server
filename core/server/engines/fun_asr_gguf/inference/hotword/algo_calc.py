@@ -411,17 +411,6 @@ def fuzzy_substring_search_constrained(hw_info: List[Tuple], input_info: List[Tu
     # 路径记录，用于找起始点: (prev_i, prev_j)
     path = [[(0, 0)] * (m + 1) for _ in range(n + 1)]
 
-    # 初始化第一行：允许从任何词起始边界开始匹配
-    # 如果 input_info[j] 是词起始，则我们可以在索引 j 处开始匹配 hw[0]
-    # 对应的 DP 状态是 dp[1][j+1]，其依赖于 dp[0][j]
-    for j in range(m + 1):
-        if j == 0:
-            dp[0][j] = 0.0
-            path[0][j] = (0, j)
-        elif j < m and input_info[j][2]:  # is_word_start
-            dp[0][j] = 0.0
-            path[0][j] = (0, j)
-
     # [性能优化] 预提取 input 信息，减少循环内索引/解包开销
     # input_info 元素是 (值, 语言, 字始, 字终, 是调, 始位, 终位)
     input_vals = [t[0] for t in input_info]
