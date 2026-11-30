@@ -48,8 +48,9 @@ class LLMDecoder:
             for _ in range(n_predict):
                 token_id = smpl.sample(self.models.ctx, -1)
                 
-                if self.models.ctx.decode_token(token_id) != 0: 
-                    break
+                decode_status = self.models.ctx.decode_token(token_id)
+                if decode_status != 0:
+                    raise RuntimeError(f"FunASR GGUF 逐词元解码失败：返回码 {decode_status}")
                     
                 if token_id == self.models.eos_token or token_id in self.stop_tokens: 
                     break
