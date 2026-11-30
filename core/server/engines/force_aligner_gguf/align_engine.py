@@ -32,7 +32,7 @@ class QwenForceAligner(BaseAlignEngine):
         执行强制对齐
         """
         if not text:
-            return None
+            return ForcedAlignResult(items=[])
 
         # 语言映射：统一代码 → Aligner 英文明称，默认中文
         mapped = get_language(ENGINE_ALIGNER, language) if language else None

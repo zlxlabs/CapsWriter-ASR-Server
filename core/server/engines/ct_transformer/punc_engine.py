@@ -28,10 +28,7 @@ class CTTransformerPuncEngine(BasePuncEngine):
         """为文本注入标点"""
         if not self.engine or not text:
             return text
-        try:
-            return self.engine.add_punctuation(text)
-        except Exception:
-            return text
+        return self.engine.add_punctuation(text)
 
     def cleanup(self):
         """释放资源"""
