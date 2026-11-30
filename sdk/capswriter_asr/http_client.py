@@ -6,7 +6,6 @@ import json
 import math
 import os
 import secrets
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -14,6 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from .client import AsrError, Transcript
+from .recovery_file import create_recovery, recovery_exists, replace_recovery
 
 _MAX_CHUNK_BYTES = 1024 * 1024
 _HASH_READ_BYTES = 64 * 1024
@@ -124,43 +124,6 @@ def _file_identity(path: Path) -> tuple[int, str]:
     if size <= 0:
         raise AsrError("invalid_source", "不能提交空文件")
     return size, digest.hexdigest()
-
-
-def _write_recovery(path: Path, payload: dict) -> None:
-    """以同目录临时文件、0600 和替换写入恢复信息。"""
-    directory = path.parent
-    directory.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=directory
-    )
-    temporary = Path(temporary_name)
-    try:
-        os.chmod(temporary, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(payload, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        if os.name != "nt":
-            directory_fd = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def _persist(payload: dict, recovery_path: Path) -> None:
-    try:
-        _write_recovery(recovery_path, payload)
-    except (OSError, TypeError, ValueError) as exc:
-        raise AsrError(
-            "recovery_write_failed",
-            "无法可靠写入恢复文件",
-            recovery_path=recovery_path,
-        ) from exc
 
 
 def _load_recovery(path: Path) -> dict:
@@ -356,7 +319,6 @@ def _upload_info(
     *,
     expected_size: int,
     recovery_path: Path,
-    token: str,
 ) -> tuple[str, str, int, str | None, str | None]:
     try:
         upload_id = _required_string(payload, "upload_id")
@@ -424,7 +386,7 @@ def _record_upload(
     )
     if job_id is not None:
         recovery["job_id"] = job_id
-    _persist(recovery, recovery_path)
+    replace_recovery(recovery_path, recovery)
 
 
 async def _create_upload(
@@ -451,7 +413,6 @@ async def _create_upload(
         payload,
         expected_size=recovery["size_bytes"],
         recovery_path=recovery_path,
-        token=recovery["token"],
     )
 
 
@@ -478,7 +439,6 @@ async def _get_upload(
         payload,
         expected_size=recovery["size_bytes"],
         recovery_path=recovery_path,
-        token=recovery["token"],
     )
     if upload_id != recovery["upload_id"]:
         raise AsrError("invalid_response", "服务端上传编号与恢复信息不一致", recovery_path=recovery_path)
@@ -530,8 +490,6 @@ async def _finish_upload(
         job_id=job_id,
     )
     if state == "COMMITTED":
-        if job_id is None:
-            raise AsrError("invalid_response", "已提交上传缺少任务编号", recovery_path=recovery_path)
         return _handle(recovery, recovery_path)
 
     try:
@@ -565,7 +523,7 @@ async def _finish_upload(
                     raise AsrError("invalid_response", "服务端确认了无效的上传位置", recovery_path=recovery_path)
                 offset = new_offset
                 recovery["confirmed_offset"] = offset
-                _persist(recovery, recovery_path)
+                replace_recovery(recovery_path, recovery)
     except (FileNotFoundError, IsADirectoryError, PermissionError, OSError) as exc:
         raise AsrError("source_unavailable", "上传期间无法读取本地源文件", recovery_path=recovery_path) from exc
 
@@ -575,7 +533,7 @@ async def _finish_upload(
     job_id, state = await _commit_upload(client, base_url, recovery, recovery_path)
     recovery["job_id"] = job_id
     recovery["state"] = state
-    _persist(recovery, recovery_path)
+    replace_recovery(recovery_path, recovery)
     return _handle(recovery, recovery_path)
 
 
@@ -593,12 +551,9 @@ async def submit_file_http(
 ) -> FileTaskHandle:
     """保存恢复凭据后提交原文件；返回受理句柄，不等待识别完成。"""
     recovery_path = _as_path(resume_path)
+    # 保留串行重复提交的报错优先级；路径所有权只由独占创建决定。
     if recovery_path.exists():
-        raise AsrError(
-            "recovery_exists",
-            "恢复文件已存在，请使用 resume_file_http",
-            recovery_path=recovery_path,
-        )
+        raise recovery_exists(recovery_path)
     source_path = _as_path(path)
     base = _base_url(base_url)
     chunk = _chunk_size(chunk_bytes)
@@ -613,7 +568,7 @@ async def submit_file_http(
         digest,
         options,
     )
-    _persist(recovery, recovery_path)
+    create_recovery(recovery_path, recovery)
     try:
         async with httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(retries=0),

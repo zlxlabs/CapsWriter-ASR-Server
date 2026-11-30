@@ -50,15 +50,26 @@ def write_srt(transcript: Transcript, path: Path) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def save_outputs(audio_path: Path, transcript: Transcript, out_dir: Path | None, formats: set[str]) -> None:
+def output_paths(audio_path: Path, out_dir: Path | None, formats: set[str]) -> dict[str, Path]:
+    """生成完整输出清单，不创建目录或文件。"""
     directory = out_dir if out_dir is not None else audio_path.parent
-    directory.mkdir(parents=True, exist_ok=True)
-    stem = audio_path.stem
-    if "srt" in formats:
-        write_srt(transcript, directory / f"{stem}.srt")
-    if "txt" in formats:
-        (directory / f"{stem}.txt").write_text(transcript.text, encoding="utf-8")
-    if "json" in formats:
-        (directory / f"{stem}.json").write_text(
-            json.dumps(transcript.raw, ensure_ascii=False), encoding="utf-8"
-        )
+    return {
+        fmt: directory / f"{audio_path.stem}.{fmt}"
+        for fmt in ("srt", "txt", "json")
+        if fmt in formats
+    }
+
+
+def write_outputs(transcript: Transcript, targets: dict[str, Path]) -> None:
+    for fmt, target in targets.items():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if fmt == "srt":
+            write_srt(transcript, target)
+        elif fmt == "txt":
+            target.write_text(transcript.text, encoding="utf-8")
+        elif fmt == "json":
+            target.write_text(json.dumps(transcript.raw, ensure_ascii=False), encoding="utf-8")
+
+
+def save_outputs(audio_path: Path, transcript: Transcript, out_dir: Path | None, formats: set[str]) -> None:
+    write_outputs(transcript, output_paths(audio_path, out_dir, formats))

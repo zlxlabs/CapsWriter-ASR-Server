@@ -26,7 +26,6 @@ from capswriter_asr import (  # noqa: E402
     resume_file_http,
     submit_file_http,
 )
-from capswriter_asr.http_client import _write_recovery  # noqa: E402
 
 
 class TcpRequest:
@@ -140,6 +139,11 @@ def recovery_payload(path: Path, base_url: str, *, offset: int = 0) -> dict:
     }
 
 
+def seed_recovery(path: Path, payload: dict) -> None:
+    """为读取和恢复测试落盘指定状态；真实提交的用例直接消费 CLI 写出的凭据。"""
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+
+
 @pytest.mark.asyncio
 async def test_submit_saves_recovery_before_real_binary_upload(tmp_path):
     source = tmp_path / "sample.mp3"
@@ -234,7 +238,7 @@ async def test_resume_queries_offset_and_only_sends_remaining_source_bytes(tmp_p
     source.write_bytes(b"abcdefghij")
     resume_path = tmp_path / "resume.json"
     async with TcpCapture(lambda _request: response(500, {"code": "unexpected"})) as unused:
-        _write_recovery(resume_path, recovery_payload(source, unused.url, offset=4))
+        seed_recovery(resume_path, recovery_payload(source, unused.url, offset=4))
 
         async def handler(request: TcpRequest):
             if request.target == "/v1/uploads/upload-1":
@@ -293,7 +297,7 @@ async def test_status_and_result_require_exact_fields_and_preserve_transcript(tm
     async with TcpCapture(lambda _request: response(500, {"code": "unexpected"})) as server:
         payload = recovery_payload(source, server.url)
         payload["job_id"] = "job-1"
-        _write_recovery(resume_path, payload)
+        seed_recovery(resume_path, payload)
 
         async def handler(request: TcpRequest):
             if request.target == "/v1/jobs/job-1":
@@ -346,7 +350,7 @@ async def test_source_mismatch_and_existing_recovery_make_zero_requests(tmp_path
     source.write_bytes(b"old")
     resume_path = tmp_path / "resume.json"
     async with TcpCapture(lambda _request: response(500, {"code": "must-not-request"})) as server:
-        _write_recovery(resume_path, recovery_payload(source, server.url))
+        seed_recovery(resume_path, recovery_payload(source, server.url))
         source.write_bytes(b"new")
         with pytest.raises(AsrError) as caught:
             await resume_file_http(source, server.url, resume_path=resume_path)
@@ -375,10 +379,9 @@ async def test_invalid_http_responses_are_visible(tmp_path, status, body, expect
         return response(status, body, Location="http://elsewhere.invalid")
 
     async with TcpCapture(handler) as server:
-        _write_recovery(resume_path, recovery_payload(source, server.url))
-        payload = json.loads(resume_path.read_text())
+        payload = recovery_payload(source, server.url)
         payload["job_id"] = "job-1"
-        _write_recovery(resume_path, payload)
+        seed_recovery(resume_path, payload)
         with pytest.raises(AsrError) as caught:
             await get_file_job_http(server.url, resume_path=resume_path)
     assert caught.value.code == expected
@@ -407,6 +410,98 @@ def test_cli_http_result_has_nonzero_failure_without_token_in_stderr(tmp_path):
     assert result.returncode != 0
     assert "not json" not in result.stderr
     assert "token-for-test-only" not in result.stderr
+
+
+async def start_http_cli(cwd, server, resume_path, *args, launcher=("-m", "capswriter_asr")):
+    return await asyncio.create_subprocess_exec(
+        sys.executable, *launcher, "http", *args,
+        "--url", server.url, "--resume-file", str(resume_path),
+        cwd=cwd,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "sdk")},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+
+async def run_http_cli(*args):
+    process = await start_http_cli(*args)
+    stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=15)
+    return process.returncode, stdout, stderr
+
+
+@pytest.fixture
+def cli_file_task(tmp_path):
+    source = tmp_path / "clip.aac"
+    source.write_bytes(b"audio")
+
+    async def handler(request):
+        match request.method, request.target:
+            case "POST", "/v1/uploads":
+                return response(201, {
+                    "upload_id": "upload-1", "state": "UPLOADING",
+                    "size_bytes": source.stat().st_size, "confirmed_offset": 0,
+                    "expires_at": "2026-10-08T00:00:00Z",
+                })
+            case "PATCH", "/v1/uploads/upload-1":
+                return response(204, b"", **{"Upload-Offset": str(len(request.body))})
+            case "POST", "/v1/uploads/upload-1/commit":
+                return response(202, {"job_id": "job-1", "state": "QUEUED"})
+            case "GET", "/v1/jobs/job-1":
+                return response(200, {
+                    "job_id": "job-1", "state": "DONE", "result_available": True,
+                    "source_available": True, "error_code": None, "time_start": None,
+                    "time_submit": None, "time_complete": None,
+                })
+            case "GET", "/v1/jobs/job-1/result":
+                return response(200, _complete_result(text="转录", text_accu="转录"))
+            case _:
+                raise AssertionError((request.method, request.target))
+
+    return source, TcpCapture(handler)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["default", "absolute", "dotdot", "symlink", "hardlink"])
+async def test_cli_output_cannot_overwrite_recovery(tmp_path, cli_file_task, alias):
+    source, server = cli_file_task
+    recovery = tmp_path / "result.json"
+    async with server:
+        code, _, stderr = await run_http_cli(tmp_path, server, recovery.name, "submit", source.name)
+        assert code == 0, stderr
+        before = recovery.read_bytes()
+        resume_arg = recovery.name
+        names = []
+        if alias == "absolute":
+            resume_arg = recovery
+            names = ["./result.wav"]
+        elif alias == "dotdot":
+            names = ["missing/../result.wav"]
+        elif alias in {"symlink", "hardlink"}:
+            link = tmp_path / "alias.json"
+            if alias == "symlink":
+                link.symlink_to(recovery.name)
+            else:
+                link.hardlink_to(recovery)
+            names = ["alias.wav"]
+        entries = set(tmp_path.iterdir())
+        formats = "json" if alias == "default" else "srt,txt,json"
+        code, _, stderr = await run_http_cli(
+            tmp_path, server, resume_arg, "result", *names, "--format", formats,
+        )
+        assert code != 0, stderr
+        assert b"output-collides-recovery-file" in stderr
+        assert recovery.read_bytes() == before
+        assert set(tmp_path.iterdir()) == entries
+        code, _, stderr = await run_http_cli(
+            tmp_path, server, recovery.name, "result", "--format", "json", "--out-dir", "exports",
+        )
+        assert code == 0, stderr
+        assert json.loads((tmp_path / "exports/result.json").read_bytes())["text"] == "转录"
+        assert recovery.read_bytes() == before
+    assert [(req.method, req.target) for req in server.requests] == [
+        ("POST", "/v1/uploads"), ("PATCH", "/v1/uploads/upload-1"),
+        ("POST", "/v1/uploads/upload-1/commit"), ("GET", "/v1/jobs/job-1/result"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -608,32 +703,17 @@ async def test_result_rejects_mismatched_job_and_non_bool_final(tmp_path, overri
     async with TcpCapture(handler) as server:
         payload = recovery_payload(source, server.url)
         payload["job_id"] = "job-1"
-        _write_recovery(resume_path, payload)
+        seed_recovery(resume_path, payload)
         before = resume_path.read_bytes()
         with pytest.raises(AsrError) as caught:
             await get_file_result_http(server.url, resume_path=resume_path)
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "capswriter_asr",
-            "http",
-            "result",
-            "--url",
-            server.url,
-            "--resume-file",
-            str(resume_path),
-            "--out-dir",
-            str(out_dir),
-            "--format",
-            "txt,json,srt",
-            env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "sdk")},
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        code, stdout, stderr = await run_http_cli(
+            tmp_path, server, resume_path, "result", "--out-dir", str(out_dir),
+            "--format", "txt,json,srt",
         )
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=15)
 
     assert caught.value.code == "invalid_response"
-    assert process.returncode != 0
+    assert code != 0
     assert not list(out_dir.iterdir())
     combined = stdout + stderr
     assert b"wrong task transcript" not in combined
@@ -665,7 +745,7 @@ async def test_resume_rejects_foreign_upload_id_without_patching(tmp_path):
         )
 
     async with TcpCapture(handler) as server:
-        _write_recovery(resume_path, recovery_payload(source, server.url))
+        seed_recovery(resume_path, recovery_payload(source, server.url))
         before = resume_path.read_bytes()
         with pytest.raises(AsrError) as caught:
             await resume_file_http(source, server.url, resume_path=resume_path)
@@ -699,7 +779,7 @@ async def test_resume_rejects_committed_short_offset(tmp_path):
         )
 
     async with TcpCapture(handler) as server:
-        _write_recovery(resume_path, recovery_payload(source, server.url))
+        seed_recovery(resume_path, recovery_payload(source, server.url))
         before = resume_path.read_bytes()
         with pytest.raises(AsrError) as caught:
             await resume_file_http(source, server.url, resume_path=resume_path)
