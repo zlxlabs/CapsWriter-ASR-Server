@@ -113,7 +113,9 @@ class QwenASREngine:
         # 1. Prefill
         self.ctx.clear_kv_cache()
         t_pre_start = time.time()
-        self.ctx.decode(batch)
+        prefill_status = self.ctx.decode(batch)
+        if prefill_status != 0:
+            raise RuntimeError(f"Qwen3 GGUF 预填充失败：返回码 {prefill_status}")
         prefill_time = time.time() - t_pre_start
         
         # 2. Generation Loop（使用新采样器和随机种子）
@@ -132,8 +134,9 @@ class QwenASREngine:
             if last_sampled_token in [self.model.eos_token, self.ID_IM_END]:
                 break
             
-            if self.ctx.decode_token(last_sampled_token) != 0:
-                    break
+            decode_status = self.ctx.decode_token(last_sampled_token)
+            if decode_status != 0:
+                raise RuntimeError(f"Qwen3 GGUF 逐词元解码失败：返回码 {decode_status}")
             
             display_queue.append(last_sampled_token)
             if len(display_queue) > rollback_num:
@@ -191,13 +194,13 @@ class QwenASREngine:
     ) -> DecodeResult:
         """带熔断加温重试的高层推理封装"""
         for i in range(4):
+            if i > 0:
+                print(f"\n\n[!] 触发重试 (Temp -> {temperature:.1f})\n")
             res = self._decode(full_embd, prefix_text, rollback_num, is_last_chunk, temperature, streaming=streaming)
             if not res.is_aborted:
-                break
+                return res
             temperature += 0.3
-            res.text += "====解码有误，强制熔断===="
-            print(f"\n\n[!] 触发重试 (Temp -> {temperature:.1f})\n")
-        return res 
+        raise RuntimeError("Qwen3 GGUF 熔断：4 轮解码均失败")
 
     def _print_stats(self, stats: dict, audio_duration: float, t_total: float):
         """打印转录过程的性能统计指标"""
@@ -221,11 +224,11 @@ class QwenASREngine:
         language: Optional[str] = None, 
         context: Optional[str] = None, 
         start_second: float = 0.0,
-        duration: float = 0.0,
+        duration: Optional[float] = None,
         temperature: float = 0.4,
         rollback_num: int = 5
     ) -> TranscribeResult:
-        """运行完整转录流水线 (从文件加载音频)"""
+        """转录音频文件；未指定 duration 时从 start_second 读到文件末尾。"""
         from .audio import load_audio
         audio = load_audio(audio_file, start_second=start_second, duration=duration)
         

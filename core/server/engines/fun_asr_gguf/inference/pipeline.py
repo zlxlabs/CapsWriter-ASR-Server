@@ -83,7 +83,6 @@ class InferencePipeline:
         n_input_tokens = full_embd.shape[0]
 
         # 5. LLM 解码循环：若熔断则加温重试（总共最多解码7次，最后的温度是2.1）
-        llm_res = None
         current_temp = temperature
         for retry_idx in range(7):
             if retry_idx > 0:
@@ -93,9 +92,11 @@ class InferencePipeline:
                 stream_output=verbose, reporter=reporter,
                 temperature=current_temp, top_p=top_p, top_k=top_k
             )
-            if not llm_res.is_aborted: break    # 正常解码就跳出循环
-            llm_res.text += "====解码有误，强制熔断===="
+            if not llm_res.is_aborted:
+                break
             current_temp += 0.3
+        else:
+            raise RuntimeError("FunASR GGUF 熔断：7 轮解码均失败")
         text = llm_res.text.strip()
         timings.inject = llm_res.t_inject
         timings.llm_generate = llm_res.t_gen
