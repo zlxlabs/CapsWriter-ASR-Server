@@ -9,7 +9,6 @@ class Config:
     listen_addr = "127.0.0.1"
     listen_port = 0
     max_connect_failures = 3
-    cooldown_seconds = 30
     backends = [
         "ws://plain",
         ("ws://tuple", 2.0),
@@ -25,7 +24,6 @@ def test_build_proxy_from_config_parses_backend_weights():
         ("ws://tuple", 2.0),
         ("ws://dict", 3.0),
     ]
-    assert proxy.cooldown_seconds == 30
 
 
 def test_build_proxy_from_config_rejects_non_positive_weight():

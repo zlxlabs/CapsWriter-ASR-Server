@@ -16,7 +16,7 @@ ASR 负载均衡代理 v3 已实现并部署（2026-06-30, PR#1 700e9b5 + PR#2 4
 - **EWMA 截断重置（2026-06-30 修复）**：`record_processing_latency` 中 latency > 300 被丢弃时，同时重置 `avg_latency=0` 和 `latency_samples=0`。之前截断不重置导致僵尸 avg_latency 永久惩罚后端。
 - **EWMA 样本过期**：`last_latency_time` 追踪最后一次样本时间，超过 `latency_ttl_seconds`（默认 300s）的旧样本视为过期，重置为冷启动状态（回退 peer median）。防止后端长时间空闲后旧延迟信号失真。
 - **网络感知诊断**：记录任务端到端延迟（`monotonic()` 从 `_open_task_session` 入口到收到 `is_final`）和推理延迟双指标日志。端到端延迟仅日志不喂 EWMA。
-- **Cooldown 恢复**：unhealthy 后端 cooldown_seconds（默认 60s）后自动重置 consecutive_failures=0 和 healthy=True。全部 unhealthy 时降级路由到 active_tasks 最少的后端。
+- **探活恢复**：后台定期探活成功后恢复后端健康状态并重置连续连接失败计数。没有可用的健康后端时不降级路由到不健康后端。
 - **不用 ping/pong 做健康检查**：Server 推理时可能阻塞 event loop，ping 超时会误杀正常工作的后端。
 - **max_size=None**：与 Server 保持一致，不限制 WS 消息大小。
 - **音频重发已 defer**：Codex 指出协议复杂度高（task_id 重写、部分结果去重、内存管理），待权重路由稳定后再做。详见 TODOS.md。

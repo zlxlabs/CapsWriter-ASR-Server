@@ -91,6 +91,67 @@ async def test_proxy_routes_different_tasks_to_least_loaded_backends():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_code", [1000, 1011])
+async def test_proxy_backend_close_errors_only_the_owning_task(close_code):
+    upgrades = []
+    parallel_started = asyncio.Event()
+
+    def track_upgrade(_connection, request):
+        if request.path == "/":
+            upgrades.append(request.path)
+
+    async def backend_handler(ws):
+        async for raw in ws:
+            audio = json.loads(raw)
+            task_id = audio["task_id"]
+            if task_id == "lost" and not audio["is_final"]:
+                await ws.close(code=close_code)
+                return
+            if audio["is_final"]:
+                await ws.send(make_recognition(task_id))
+                return
+            assert task_id == "parallel"
+            parallel_started.set()
+
+    async with websockets.serve(
+        backend_handler, "127.0.0.1", 0, process_request=track_upgrade,
+    ) as backend_server:
+        port = backend_server.sockets[0].getsockname()[1]
+        backend = BackendState(id="backend", url=f"ws://127.0.0.1:{port}")
+        proxy = ProxyServer("127.0.0.1", 0, [backend])
+        async with proxy.serve() as proxy_server:
+            url = f"ws://127.0.0.1:{proxy_server.sockets[0].getsockname()[1]}"
+            async with websockets.connect(url) as client, websockets.connect(url) as other:
+                await client.send(make_audio("parallel"))
+                await asyncio.wait_for(parallel_started.wait(), timeout=3)
+                await client.send(make_audio("lost"))
+                error = json.loads(await asyncio.wait_for(client.recv(), timeout=3))
+                assert error == {
+                    "type": "error",
+                    "task_id": "lost",
+                    "code": "inference_failed",
+                    "message": "识别后端在最终结果前断开",
+                    "retryable": True,
+                }
+                assert backend.active_tasks == 1
+
+                # 另一条客户端连接使用同一 ID，仍可拿到自己的 final。
+                await other.send(make_audio("lost", True))
+                assert json.loads(await asyncio.wait_for(other.recv(), timeout=3)) == json.loads(
+                    make_recognition("lost")
+                )
+                await client.send(make_audio("lost", True))
+                await client.send(make_audio("parallel", True))
+                assert json.loads(await asyncio.wait_for(client.recv(), timeout=3)) == json.loads(
+                    make_recognition("parallel")
+                )
+                # 同连接按顺序处理上行；收到 parallel 的 final 时，重开若发生必已握手。
+                assert len(upgrades) == 3
+
+    assert backend.active_tasks == 0
+
+
+@pytest.mark.asyncio
 async def test_status_endpoint_returns_backend_info():
     proxy = ProxyServer(
         "127.0.0.1",

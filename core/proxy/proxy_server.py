@@ -63,17 +63,13 @@ class ProxyServer:
         listen_addr: str,
         listen_port: int,
         backends: Iterable[BackendState],
-        cooldown_seconds: int = 60,
         log_level: str = "DEBUG",
         probe_interval: float = 30.0,
-        max_probe_interval: float = 300.0,
     ):
         self.listen_addr = listen_addr
         self.listen_port = listen_port
         self.backends = list(backends)
-        self.cooldown_seconds = cooldown_seconds
         self.probe_interval = probe_interval
-        self.max_probe_interval = max_probe_interval
         self.logger = setup_logger("proxy", level=log_level, log_filename="proxy")
         self.git_sha = get_git_sha()
         self._server = None
@@ -401,7 +397,6 @@ def build_proxy_from_config(config: Optional[object] = None) -> ProxyServer:
         config.listen_addr,
         config.listen_port,
         backends,
-        cooldown_seconds=getattr(config, "cooldown_seconds", 60),
         log_level=getattr(config, "log_level", "DEBUG"),
         probe_interval=getattr(config, "probe_interval", 30.0),
     )
