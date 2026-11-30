@@ -44,17 +44,20 @@ def qwen_config_consumer(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("pad_kwargs", "align_pad", "expected_asr", "expected_aligner"),
+    ("chunk_size", "pad_kwargs", "align_pad", "expected_asr", "expected_aligner"),
     [
-        pytest.param({}, None, 7, 7, id="omitted"),
-        pytest.param({"dml_pad_to": None}, None, 7, 7, id="none"),
-        pytest.param({"dml_pad_to": 7}, None, 7, 7, id="explicit-seven"),
-        pytest.param({"dml_pad_to": 11}, None, 11, 11, id="inherit-explicit"),
-        pytest.param({"dml_pad_to": 11}, 5, 11, 5, id="explicit-aligner"),
+        pytest.param(7, {}, None, 7, 7, id="omitted"),
+        pytest.param(5, {}, None, 5, 5, id="omitted-five"),
+        pytest.param(7, {"dml_pad_to": None}, None, 7, 7, id="none"),
+        pytest.param(12, {"dml_pad_to": None}, None, 12, 12, id="none-twelve"),
+        pytest.param(7, {"dml_pad_to": 7}, None, 7, 7, id="explicit-seven"),
+        pytest.param(7, {"dml_pad_to": 11}, None, 11, 11, id="inherit-explicit"),
+        pytest.param(7, {"dml_pad_to": 11}, 5, 11, 5, id="explicit-aligner"),
     ],
 )
 def test_qwen_padding_reaches_both_audio_encoders(
-    tmp_path, qwen_config_consumer, pad_kwargs, align_pad, expected_asr, expected_aligner,
+    tmp_path, qwen_config_consumer, chunk_size, pad_kwargs, align_pad,
+    expected_asr, expected_aligner,
 ):
     engine_class, config_class, _ = EngineFactory._load_qwen_asr()
     from core.server.engines.qwen_asr_gguf.inference import AlignerConfig
@@ -63,7 +66,7 @@ def test_qwen_padding_reaches_both_audio_encoders(
     if align_pad is not None:
         align_config = AlignerConfig(model_dir=str(tmp_path), dml_pad_to=align_pad, n_ctx=512)
     config = config_class(
-        model_dir=str(tmp_path), chunk_size=7, enable_aligner=True,
+        model_dir=str(tmp_path), chunk_size=chunk_size, enable_aligner=True,
         align_config=align_config, verbose=False, **pad_kwargs,
     )
     asr = engine_class(config).engine
