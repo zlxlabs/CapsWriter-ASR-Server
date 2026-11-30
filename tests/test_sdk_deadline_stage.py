@@ -168,9 +168,12 @@ class _ThreadedV2Server:
     后一直不回包（响应闸不放行），让调用方自己的 deadline 先烧完。
     """
 
-    def __init__(self, hold_health: bool):
+    def __init__(self, hold_health: bool, redirect_health: bool = False):
         self._hold_health = hold_health
+        self._redirect_health = redirect_health
         self.health_received = threading.Event()
+        # 重定向目标端点确实被请求过：仅断言首跳 302 不够，要锁「跟随」本身。
+        self.health_target_received = threading.Event()
         self._ready = threading.Event()
         self._stop: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -194,18 +197,20 @@ class _ThreadedV2Server:
             self._stop = asyncio.Event()
 
             async def process_request(connection, request):
-                path = request.path if hasattr(request, "path") else connection
+                path = request.path
+                if path == "/health-final":
+                    self.health_target_received.set()
+                    return _health_response()
                 if path != "/health":
                     return None
                 self.health_received.set()
                 if self._hold_health:
                     await self._stop.wait()  # 响应闸：测试收尾前不回包
-                headers = Headers()
-                headers["Content-Type"] = "application/json"
-                body = json.dumps(
-                    {"protocol_version": 2, "encodings": ["s16le"]}
-                ).encode()
-                return Response(200, HTTPStatus.OK.phrase, headers, body)
+                if self._redirect_health:
+                    headers = Headers()
+                    headers["Location"] = "/health-final"
+                    return Response(302, HTTPStatus.FOUND.phrase, headers, b"")
+                return _health_response()
 
             async def handle(ws):
                 while True:
@@ -213,6 +218,14 @@ class _ThreadedV2Server:
                     if frame["is_final"]:
                         break
                 await ws.send(_final_payload(frame["task_id"]))
+
+            def _health_response() -> Response:
+                headers = Headers()
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(
+                    {"protocol_version": 2, "encodings": ["s16le"]}
+                ).encode()
+                return Response(200, HTTPStatus.OK.phrase, headers, body)
 
             server = await websockets.serve(
                 handle,
@@ -285,6 +298,23 @@ def test_sync_entry_succeeds_when_health_replies_immediately(tmp_path):
     with _ThreadedV2Server(hold_health=False) as server:
         report = _run_sync_entry_subprocess(server.url, audio, 30.0)
     assert server.health_received.is_set()
+    assert report["outcome"] == "ok"
+    assert report["text"] == "好的。"
+
+
+def test_sync_entry_follows_health_redirect(tmp_path):
+    """返修（PR #149 终审）：/health 首跳 302 时跟随重定向，对齐 base urllib 的默认行为。
+
+    反代把 /health 重定向到实际端点时，旧 urllib 默认跟随；httpx 默认不跟随，
+    首跳 302 会被判为 server_too_old 中止识别。本例锁「跟随」本身：目标端点
+    必须真的收到请求，且识别流程照常成功。
+    """
+    audio = tmp_path / "sample.wav"
+    _write_pcm16_wav(audio)
+    with _ThreadedV2Server(hold_health=False, redirect_health=True) as server:
+        report = _run_sync_entry_subprocess(server.url, audio, 30.0)
+    assert server.health_received.is_set()
+    assert server.health_target_received.is_set()
     assert report["outcome"] == "ok"
     assert report["text"] == "好的。"
 

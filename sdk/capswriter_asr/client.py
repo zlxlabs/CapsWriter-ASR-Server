@@ -202,8 +202,12 @@ def _health_url(url: str) -> str:
 
 
 async def _get_health(url: str) -> tuple[int, bytes]:
-    """异步读取 /health：可取消，不在默认执行器留阻塞线程（issue #137）。"""
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    """异步读取 /health：可取消，不在默认执行器留阻塞线程（issue #137）。
+
+    follow_redirects=True 对齐 base 的 urllib 默认行为：反代把 /health 重定向到
+    实际端点时取最终响应做校验，不把首跳 3xx 误判为 server_too_old。
+    """
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
         response = await client.get(url)
     return response.status_code, response.content
 
