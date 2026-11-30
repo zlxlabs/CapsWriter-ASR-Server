@@ -66,7 +66,7 @@ async def test_wav_requires_complete_data_before_publishing_result(tmp_path, mon
             )[0]
             results = harness.read_db("SELECT payload FROM results WHERE job_id=?", (handle.job_id,))
             # 证明 FFmpeg 对两个真实上传输入都正常退出，坏件由容器完整性判据拒绝。
-            assert read_ffmpeg_starts(ffmpeg_log)[-1]["argv"][5] == str(persisted_source)
+            assert read_ffmpeg_starts(ffmpeg_log)[-1]["argv"][5:7] == ["-i", str(persisted_source)]
             assert read_ffmpeg_invocations(ffmpeg_log)[-1] == {"event": "end", "rc": 0}
             if name == "complete":
                 assert status.state == "DONE" and tuple(job) == ("DONE", None)
@@ -130,7 +130,8 @@ async def test_second_decode_waits_for_first_failure_commit(tmp_path, monkeypatc
             invocations = read_ffmpeg_invocations(ffmpeg_log)
             assert [entry["event"] for entry in invocations] == ["start", "end"]
             assert invocations[1]["rc"] != 0
-            assert invocations[0]["argv"][5] == str(harness.data_dir / "sources" / f"{a.upload_id}.bin")
+            a_source = harness.data_dir / "sources" / f"{a.upload_id}.bin"
+            assert invocations[0]["argv"][5:7] == ["-i", str(a_source)]
         finally:
             allow_commit.set()
 
@@ -143,8 +144,8 @@ async def test_second_decode_waits_for_first_failure_commit(tmp_path, monkeypatc
             (a.job_id, "FAILED", "decode_failed"), (b.job_id, "DONE", None),
         }
         assert b_acquired.is_set()
-        assert [entry["argv"][5] for entry in read_ffmpeg_starts(ffmpeg_log)] == [
-            str(harness.data_dir / "sources" / f"{handle.upload_id}.bin") for handle in (a, b)
+        assert [entry["argv"][5:7] for entry in read_ffmpeg_starts(ffmpeg_log)] == [
+            ["-i", str(harness.data_dir / "sources" / f"{handle.upload_id}.bin")] for handle in (a, b)
         ]
 
 
