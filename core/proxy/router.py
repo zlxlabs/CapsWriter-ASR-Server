@@ -340,14 +340,17 @@ class TaskRouter:
             while True:
                 try:
                     raw_message = await anext(messages, None)
+                    if raw_message is None:
+                        break
+                    payload = json.loads(raw_message)
                 except ConnectionClosed:
                     break
-                if raw_message is None:
+                except Exception:
+                    logger.warning("后端帧读取或解析失败: task_id=%s", task_id, exc_info=True)
                     break
                 session = self.task_sessions.get(task_id)
                 if session is None:
                     return
-                payload = json.loads(raw_message)
                 if not isinstance(payload, dict) or "task_id" not in payload or payload["task_id"] != task_id:
                     continue
                 if payload.get("type") == "error":
