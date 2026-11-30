@@ -156,9 +156,17 @@ def _offline_exhaustion(queue_in, queue_out, name, count, wav_path):
         engine = _make_engine(patch, name, native, [])
         try:
             if name == "fun":
+                from core.server.engines.fun_asr_gguf.inference.display import DisplayReporter
+                from core.server.engines.fun_asr_gguf.inference.schema import TranscriptionResult
                 from core.server.engines.fun_asr_gguf.inference.transcriber import AudioTranscriber
 
-                result = AudioTranscriber(engine.pipeline).transcribe(wav_path, verbose=False, srt=True)
+                # 从离线转录内部的 PCM 入口运行；CI 不安装外层读取使用的 pydub。
+                audio, sample_rate = sf.read(wav_path, dtype="float32")
+                result = TranscriptionResult()
+                AudioTranscriber(engine.pipeline, sample_rate)._process_audio(
+                    audio, result, None, None, False, 60.0, 2.0,
+                    DisplayReporter(verbose=False), 0.0,
+                )
             else:
                 result = engine.engine.transcribe(wav_path, duration=1.0)
         except RuntimeError as exc:
@@ -276,4 +284,3 @@ def test_offline_transcribe_cannot_return_aborted_text(non_silent_wav, name, cou
         status, payload = queue_out.get(timeout=10)
         assert status == "error", payload
         assert f"{count} 轮解码均失败" in payload
-    assert not path.with_suffix(".srt").exists()
