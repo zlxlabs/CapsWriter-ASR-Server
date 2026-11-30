@@ -16,6 +16,7 @@ import logging
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -48,16 +49,22 @@ def ctc_decoder_cls(monkeypatch):
         pkg.logger = logging.getLogger("ctc-blank-test")
         pkg.console = object()
         monkeypatch.setitem(sys.modules, "core.server.engines.fun_asr_gguf", pkg)
+    pkg = sys.modules["core.server.engines.fun_asr_gguf"]
+    monkeypatch.setattr(pkg, "inference", None, raising=False)
     if "core.server.engines.llama" not in sys.modules:
         llama = types.ModuleType("core.server.engines.llama")
         llama.llama = types.ModuleType("core.server.engines.llama.llama")
         monkeypatch.setitem(sys.modules, "core.server.engines.llama", llama)
-    for name in [
-        n for n in sys.modules
-        if n == INFERENCE_PREFIX or n.startswith(INFERENCE_PREFIX + ".")
-    ]:
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    return importlib.import_module(CTC_MODULE).CTCDecoder
+    for name in tuple(sys.modules):
+        if name == INFERENCE_PREFIX or name.startswith(INFERENCE_PREFIX + "."):
+            monkeypatch.delitem(sys.modules, name)
+    try:
+        yield importlib.import_module(CTC_MODULE).CTCDecoder
+    finally:
+        # 不留下引用 ONNX Runtime 或拼音桩的推理子模块。
+        for name in tuple(sys.modules):
+            if name == INFERENCE_PREFIX or name.startswith(INFERENCE_PREFIX + "."):
+                del sys.modules[name]
 
 
 def _write_vocab(path, entries):
@@ -110,3 +117,21 @@ def test_max_id_blank_vocab_unchanged(ctc_decoder_cls, tmp_path):
     text, results = decoder._greedy_decode(np.array([0, 2, 2, 1]))
     assert text == "你好"
     assert [r.text for r in results] == ["你", "好"]
+
+
+def test_decode_shares_non_max_blank_id_with_radar(ctc_decoder_cls, tmp_path):
+    decoder = _decoder(ctc_decoder_cls, tmp_path, NON_MAX_BLANK_VOCAB)
+    # 固定 ONNX Top-K 输出：[batch, frame, rank]；首列是 CTC 贪心帧。
+    indices = np.array([[[2, 0], [0, 2], [0, 2], [2, 0], [1, 2], [2, 1], [3, 2]]])
+    log_probs = np.broadcast_to(np.log([0.9, 0.1]), indices.shape)
+    decoder.sess = Mock()
+    decoder.sess.run.return_value = (log_probs, indices)
+    decoder.radar = Mock()
+    decoder.radar.scan.return_value = []
+    decoder.corrector = None
+
+    results, _, _ = decoder.decode(np.zeros((1, 7, 1)), enable_ctc=True, top_k=2)
+
+    decoder.radar.scan.assert_called_once()
+    assert decoder.radar.scan.call_args.kwargs["blank_id"] == 2
+    assert [r.text for r in results] == ["你", "好", "世"]

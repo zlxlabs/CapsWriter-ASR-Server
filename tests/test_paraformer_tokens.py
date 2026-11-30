@@ -15,7 +15,10 @@ import types
 
 import pytest
 
-ASR_ENGINE_MODULE = "core.server.engines.paraformer_onnx.asr_engine"
+from core.server import engines
+
+ASR_ENGINE_PACKAGE = "core.server.engines.paraformer_onnx"
+ASR_ENGINE_MODULE = f"{ASR_ENGINE_PACKAGE}.asr_engine"
 
 
 @pytest.fixture()
@@ -28,8 +31,11 @@ def paraformer_engine_cls(monkeypatch):
         # ParaformerStream.__init__ 形参注解在类体求值时需要该属性
         sherpa_stub.OfflineRecognizer = type("OfflineRecognizer", (), {})
         monkeypatch.setitem(sys.modules, "sherpa_onnx", sherpa_stub)
-        # 被测模块若已被导入过，先移出 sys.modules，确保在桩下重新导入
-        monkeypatch.delitem(sys.modules, ASR_ENGINE_MODULE, raising=False)
+        # 先登记包和子模块的原值，以便首次导入的缓存也能自动清除。
+        for name in (ASR_ENGINE_PACKAGE, ASR_ENGINE_MODULE):
+            monkeypatch.setitem(sys.modules, name, None)
+            del sys.modules[name]
+        monkeypatch.setattr(engines, "paraformer_onnx", None, raising=False)
     return importlib.import_module(ASR_ENGINE_MODULE).ParaformerEngine
 
 

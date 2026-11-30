@@ -1,5 +1,8 @@
 import time
 import json
+from bisect import bisect_right
+from dataclasses import replace
+from itertools import accumulate
 from pathlib import Path
 import numpy as np
 import onnxruntime as ort
@@ -186,28 +189,35 @@ class SenseVoiceInference:
             match = sm.find_longest_match(0, len(prev_overlap_text), 0, len(new_overlap_text))
             
             if match.size >= 1:
-                # 找到 prev 的截断位置
-                char_count = 0
-                prev_cut_idx = prev_overlap_indices[-1] + 1
-                for idx in prev_overlap_indices:
-                    char_count += len(merged_results[idx].text)
-                    if char_count > match.a + match.size // 2: # 在匹配中点截断
-                        # 保留包含中点的完整左侧 token（含其时间），右侧从对应 token 之后开始，
-                        # 避免跨中点的 token 两侧都被裁掉 (#121 D4)
-                        prev_cut_idx = idx + 1
-                        break
-                
-                # 找到 new 的起始位置
-                char_count = 0
-                new_start_idx = 0
-                for idx in new_overlap_indices:
-                    char_count += len(new_res[idx].text)
-                    if char_count > match.b + match.size // 2:
-                        new_start_idx = idx + 1
-                        break
-                
-                # 执行拼接
-                merged_results = merged_results[:prev_cut_idx] + new_res[new_start_idx:]
+                # 两侧 token 边界先投影到同一段匹配文本的字符坐标。
+                prev_edges = list(accumulate((len(merged_results[idx].text) for idx in prev_overlap_indices), initial=0))
+                new_edges = list(accumulate((len(new_res[idx].text) for idx in new_overlap_indices), initial=0))
+                midpoint = match.size // 2
+                shared_edges = (
+                    {edge - match.a for edge in prev_edges}
+                    & {edge - match.b for edge in new_edges}
+                )
+                shared_edges = [edge for edge in shared_edges if 0 <= edge <= match.size]
+                if shared_edges:
+                    # 优先选中点之后的最近共同边界，完整保留选中的 token 和时间。
+                    cut = min(shared_edges, key=lambda edge: (edge <= midpoint, abs(edge - midpoint)))
+                else:
+                    # 没有共同边界时，用左侧 token 末端（不越过匹配末端）切同一个字符位置。
+                    cut = min(prev_edges[bisect_right(prev_edges, match.a + midpoint)] - match.a, match.size)
+
+                prev_pos = bisect_right(prev_edges, match.a + cut) - 1
+                new_pos = bisect_right(new_edges, match.b + cut) - 1
+                prev_trim = match.a + cut - prev_edges[prev_pos]
+                new_trim = match.b + cut - new_edges[new_pos]
+                prev_idx = (prev_overlap_indices + [prev_overlap_indices[-1] + 1])[prev_pos]
+                new_idx = (new_overlap_indices + [new_overlap_indices[-1] + 1])[new_pos]
+                left = merged_results[:prev_idx]
+                right = new_res[new_idx:]
+                if prev_trim:
+                    left.append(replace(merged_results[prev_idx], text=merged_results[prev_idx].text[:prev_trim]))
+                if new_trim:
+                    right[0] = replace(right[0], text=right[0].text[new_trim:])
+                merged_results = left + right
             else:
                 # 兜底：基于时间戳硬拼接
                 last_t = merged_results[-1].start

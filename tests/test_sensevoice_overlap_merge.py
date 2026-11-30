@@ -6,67 +6,72 @@
 该 token 在两侧都被丢弃。修：选择并保留一个完整副本及其时间。
 测试经真实 recognize() 分片循环与合并逻辑，仅替换声学模型输出。
 """
+import importlib
 import sys
 import types
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
-# 本环境不装 onnxruntime/sentencepiece：合并逻辑不触碰推理会话，
-# 注入空模块绕开顶层依赖，真实导入被测 engine。
-sys.modules.setdefault("onnxruntime", types.ModuleType("onnxruntime"))
-sys.modules.setdefault("sentencepiece", types.ModuleType("sentencepiece"))
+from core.server import engines
 
-from core.server.engines.sensevoice_onnx.inference.engine import SenseVoiceInference
-from core.server.engines.sensevoice_onnx.inference.schema import (
-    RecognitionResult,
-    Timings,
-    TranscriptionResult,
-)
+SENSEVOICE_PACKAGE = "core.server.engines.sensevoice_onnx"
+
+
+@pytest.fixture()
+def sensevoice_modules(monkeypatch):
+    for dependency in ("onnxruntime", "sentencepiece"):
+        if dependency not in sys.modules:
+            monkeypatch.setitem(sys.modules, dependency, types.ModuleType(dependency))
+    for name in tuple(sys.modules):
+        if name == SENSEVOICE_PACKAGE or name.startswith(SENSEVOICE_PACKAGE + "."):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(engines, "sensevoice_onnx", None, raising=False)
+    try:
+        yield importlib.import_module(f"{SENSEVOICE_PACKAGE}.inference.engine")
+    finally:
+        # 先清掉桩下导入的整棵子树，再由 monkeypatch 恢复之前的缓存及父包属性。
+        for name in tuple(sys.modules):
+            if name == SENSEVOICE_PACKAGE or name.startswith(SENSEVOICE_PACKAGE + "."):
+                del sys.modules[name]
 
 # chunk_size=6s -> 100 LFR 帧/片；overlap=3s -> 50 帧；stride=50 帧（3.0s）
 CHUNK_SIZE, OVERLAP = 6, 3
 
 
-class _FakeFrontend:
-    """返回固定帧数的假特征：frames 控制分片数量。"""
-
-    def __init__(self, frames):
-        self.frames = frames
-
-    def extract(self, audio_data):
-        return np.zeros((self.frames, 80), dtype=np.float32)
-
-
-def _two_chunk_recognize(chunk_lfr, lid, itn, offset_sec, top_k):
-    """假声学模型输出：两片在重叠区同一时刻（全局 3.0s）都识别出「确认」。"""
-    if offset_sec < 3.0:
-        tokens = [("开始", 0.0), ("确认", 3.0), ("结束", 5.0)]
-    else:
-        tokens = [("确认", 3.0), ("后续", 6.0)]
-    results = [RecognitionResult(text=text, start=start) for text, start in tokens]
-    return TranscriptionResult(
+def _chunk_result(modules, tokens):
+    results = [modules.RecognitionResult(text=text, start=start) for text, start in tokens]
+    return modules.TranscriptionResult(
         text="".join(r.text for r in results),
         results=results,
         hotwords=[],
-        timings=Timings(),
+        timings=modules.Timings(),
     )
 
 
-def _engine(frames):
-    """绕过 ONNX/分词器加载，仅装配 recognize 所需的最小依赖。"""
-    engine = SenseVoiceInference.__new__(SenseVoiceInference)
+def _engine(modules):
+    """绕过 ONNX/分词器加载，使用真实前端和分片逻辑。"""
+    engine = modules.SenseVoiceInference.__new__(modules.SenseVoiceInference)
     engine.config = SimpleNamespace(top_k=10)
-    engine.frontend = _FakeFrontend(frames)
-    engine._recognize_lfr = _two_chunk_recognize
+    engine.frontend = modules.NumPyMelExtractor()
+
+    def recognize_chunk(chunk_lfr, lid, itn, offset_sec, top_k):
+        if offset_sec < 3.0:
+            tokens = [("开始", 0.0), ("确认", 3.0), ("结束", 5.0)]
+        else:
+            tokens = [("确认", 3.0), ("后续", 6.0)]
+        return _chunk_result(modules, tokens)
+
+    engine._recognize_lfr = recognize_chunk
     return engine
 
 
-def test_overlap_token_survives_exactly_once_with_time():
-    # 101 帧 > stride 50 -> 两片，第二片 offset = 50 * 0.06 = 3.0s
-    engine = _engine(101)
+def test_overlap_token_survives_exactly_once_with_time(sensevoice_modules):
+    # 6 秒音频产生 101 帧 -> 两片，第二片 offset = 3.0s。
+    engine = _engine(sensevoice_modules)
     result = engine.recognize(
-        np.zeros(16000, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
+        np.zeros(96000, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
     )
     hits = [r for r in result.results if r.text == "确认"]
     assert len(hits) == 1  # 两侧各自识别一次，合并后恰保留一份
@@ -74,11 +79,44 @@ def test_overlap_token_survives_exactly_once_with_time():
     assert result.text == "开始确认后续"
 
 
-def test_single_chunk_result_passes_through_unchanged():
-    # 100 帧 == chunk_frames -> 只有一片，合并路径原样返回
-    engine = _engine(100)
+def test_single_chunk_result_passes_through_unchanged(sensevoice_modules):
+    # 5.99 秒音频产生 100 帧 -> 只有一片，合并路径原样返回。
+    engine = _engine(sensevoice_modules)
     result = engine.recognize(
-        np.zeros(16000, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
+        np.zeros(95840, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
     )
     assert result.text == "开始确认结束"
     assert [r.start for r in result.results] == [0.0, 3.0, 5.0]
+
+
+@pytest.mark.parametrize("left, right, expected", [
+    (
+        [("开始", 0.0), ("请确认", 3.0), ("结束", 5.0)],
+        [("请", 3.0), ("确", 3.06), ("认", 3.12), ("后续", 6.0)],
+        [("开始", 0.0), ("请确认", 3.0), ("后续", 6.0)],
+    ),
+    (
+        [("开始", 0.0), ("请", 3.0), ("确", 3.06), ("认", 3.12), ("结束", 5.0)],
+        [("请确认", 3.0), ("后续", 6.0)],
+        [("开始", 0.0), ("请", 3.0), ("确", 3.06), ("认", 3.12), ("后续", 6.0)],
+    ),
+    (
+        [("开始请", 0.0), ("确认结束", 3.0)],
+        [("请确", 3.0), ("认后", 3.12), ("续", 6.0)],
+        [("开始请", 0.0), ("确认", 3.0), ("后", 3.12), ("续", 6.0)],
+    ),
+], ids=["left-whole", "right-whole", "no-shared-boundary"])
+def test_overlap_with_different_token_boundaries_keeps_one_copy(
+    sensevoice_modules, left, right, expected,
+):
+    engine = _engine(sensevoice_modules)
+
+    def recognize_chunk(chunk_lfr, lid, itn, offset_sec, top_k):
+        return _chunk_result(sensevoice_modules, left if offset_sec == 0.0 else right)
+
+    engine._recognize_lfr = recognize_chunk
+    result = engine.recognize(
+        np.zeros(96000, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
+    )
+    assert result.text == "开始请确认后续"
+    assert [(r.text, r.start) for r in result.results] == expected
