@@ -28,6 +28,7 @@ import asyncio
 import json
 import os
 import shutil
+import struct
 import time
 from pathlib import Path
 from typing import Optional
@@ -154,7 +155,7 @@ class FileSourceDecoder:
             )
 
     async def finish(self) -> None:
-        """读尽输出后确认 ffmpeg 正常退出；非零退出即整 Job 失败。"""
+        """读尽输出后检查 ffmpeg 退出码与 WAV 容器完整性。"""
         if self._finished:
             return
         self._finished = True
@@ -165,6 +166,32 @@ class FileSourceDecoder:
                 "decode_failed",
                 f"ffmpeg 解码源文件退出码 {returncode}" + self._stderr_detail(),
             )
+        # ffmpeg 可能把截断 WAV 的有效前缀当成成功；提交末段前单独校验。
+        await asyncio.to_thread(self._validate_wav_data)
+
+    def _validate_wav_data(self) -> None:
+        """只读 RIFF/WAVE 的 chunk 头，跳过载荷，不二次解码。"""
+        with self.path.open("rb") as source:
+            header = source.read(12)
+            if header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return
+            riff_size = struct.unpack_from("<I", header, 4)[0]
+            end = min(8 + riff_size, os.fstat(source.fileno()).st_size)
+            offset = 12
+            while offset + 8 <= end:
+                source.seek(offset)
+                tag, size = struct.unpack("<4sI", source.read(8))
+                payload = offset + 8
+                if tag == b"data":
+                    # data 声明不含 pad，且其后可以有其他合法 chunk。
+                    if payload + size > end:
+                        raise JobFailure(
+                            "decode_failed",
+                            f"wav-data-truncated: WAV data 声明 {size} 字节，最多可读 {end - payload} 字节",
+                        )
+                    return
+                offset = payload + size + (size & 1)
+            raise JobFailure("decode_failed", "RIFF/WAVE 缺少完整的 data chunk 头")
 
     def kill(self) -> None:
         """同步杀掉解码进程：即使协程正在被取消，ffmpeg 也一定被回收。"""
@@ -461,15 +488,33 @@ class HttpFileRunner:
         self.http.report_fatal(error)
 
     async def _run_job(self, job_id: str) -> None:
+        # 同一时刻只允许一个 HTTP Job 进入解码；未获闸时取消无需释放。
+        await self._run_gate.acquire()
+        release_gate = True
         try:
-            await self._execute(job_id)
+            try:
+                await self._run_under_gate(job_id)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                expected = isinstance(exc, (JobFailure, HttpStoreError))
+                if expected:
+                    code, message = exc.code, exc.message
+                else:
+                    code, message = "internal", f"{type(exc).__name__}: {exc}"
+                # 终态持久化失败时保留闸门，由既有非零退出语义收敛。
+                release_gate = False
+                await self.fail_job(job_id, code, message)
+                release_gate = True
+                if not expected:
+                    raise
         except asyncio.CancelledError:
+            # 正常收尾仍只取消任务，不写 FAILED；也不遗留运行闸门。
+            release_gate = True
             raise
-        except (JobFailure, HttpStoreError) as exc:
-            await self.fail_job(job_id, exc.code, exc.message)
-        except BaseException as exc:
-            await self.fail_job(job_id, "internal", f"{type(exc).__name__}: {exc}")
-            raise
+        finally:
+            if release_gate:
+                self._run_gate.release()
 
     async def fail_job(self, job_id: str, code: str, message: str) -> bool:
         """可靠提交整 Job FAILED，然后释放运行态；已是终态时不覆盖。
@@ -531,14 +576,6 @@ class HttpFileRunner:
             max_cut=Config.seg_max_cut,
         )
         return segmenter
-
-    async def _execute(self, job_id: str) -> None:
-        # 先拿全局运行闸门：同一时刻只允许一个 HTTP Job 进入解码
-        await self._run_gate.acquire()
-        try:
-            await self._run_under_gate(job_id)
-        finally:
-            self._run_gate.release()
 
     async def _run_under_gate(self, job_id: str) -> None:
         state = self.state
