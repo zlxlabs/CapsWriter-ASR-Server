@@ -1,5 +1,6 @@
 import pytest
 
+from core.server.merger.overlap_merge import merge_overlapping_tokens
 from core.server.merger.token_merger import merge_tokens_by_sequence_matcher
 
 
@@ -46,3 +47,30 @@ def test_time_handoff_keeps_space_in_whole_multi_character_token():
     )
     assert "chalk? Just" in "".join(tokens)
     assert tokens.count("chalk") == 1
+
+
+def test_question_mark_keeps_space_on_both_sides_of_cut():
+    # 4 秒窗的 cut 为 62，6 秒窗的 cut 为 63.4；问号始终在 62.5。
+    for overlap in (4.0, 6.0):
+        tokens, timestamps = merge_tokens_by_sequence_matcher(
+            ["chalk", "?"], [62.0, 62.5], ["? ", "Just"], [2.5, 3.4],
+            offset=60.0, overlap=overlap,
+        )
+        assert "".join(tokens) == "chalk? Just", f"overlap={overlap}"
+        assert tokens == ["chalk", "? ", "Just"]
+        assert timestamps == [62.0, 62.5, 63.4]
+
+
+def test_space_selection_uses_selected_neighbors_and_keeps_cut_on_ties():
+    # 只有前片的 b 自带前空格，只有后片的 a 自带尾空格；相邻块不能把对侧的空格算成已输出。
+    # c 前后的分隔均需它自己提供；其片内相邻 token 却不是实际输出的相邻 token。
+    left = [("a", 2), (" b", 3), (" c ", 4)]
+    right = [("zero ", 1), ("a ", 2), ("b", 3), ("extra", 3.5), ("c", 4), ("end", 5)]
+    assert merge_overlapping_tokens(left, right, 0, 7) == [
+        ("zero ", 1), ("a", 2), (" b", 3), ("extra", 3.5), (" c ", 4), ("end", 5),
+    ]
+
+    # 两侧各只能满足一端；相邻文本都没有空格时，仍用 cut 选后片。
+    assert merge_overlapping_tokens(
+        [("before", 1), (" a", 3)], [("a ", 3), ("after", 4)], 0, 6,
+    ) == [("before", 1), ("a ", 3), ("after", 4)]

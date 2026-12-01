@@ -1,12 +1,20 @@
+import asyncio
+import json
 from collections import Counter
+from queue import Queue
 from random import Random
+from types import SimpleNamespace
 
 import pytest
 
+from core.server.connection.ws_send import ws_send
 from core.server.merger import logger as merge_logger
 from core.server.merger.overlap_merge import merge_overlapping_tokens
 from core.server.schema import Task
+from core.server.state import ServerState, TaskLifecycle, task_key_from_result
 from core.server.worker import pipeline as pipeline_module
+from sdk.capswriter_asr.client import _transcript
+from sdk.capswriter_asr.outputs import write_srt
 from tests.harness.fake_engine import ProgrammableFakeEngine
 
 
@@ -195,6 +203,53 @@ def test_file_final_keeps_old_sentence_before_the_overlap(monkeypatch):
     assert result.text == result.text_accu == left + right, "Final lost text outside overlap"
     assert result.tokens == list(left + right)
     assert result.timestamps == left_times + [15 + t for t in right_times]
+
+
+def test_file_final_preserves_the_only_space_before_next_word(monkeypatch):
+    pieces = [(["we ", "go"], [15.1, 15.4]), (["go ", "home"], [0.5, 2.1])]
+    result = _process_segments(monkeypatch, pieces, "file")
+
+    assert result.is_final is True
+    assert result.text == result.text_accu == "we go home"
+    assert result.tokens == ["we ", "go ", "home"]
+    assert result.timestamps == [15.1, 15.5, 17.1]
+
+
+@pytest.mark.asyncio
+async def test_file_final_websocket_payload_exports_positive_srt_cues(monkeypatch, tmp_path):
+    pieces = [(["甲", "。", "后句"], [16.02, 16.04, 16.06]), (["甲", "。", "续"], [1.19, 1.22, 2.2])]
+    result = _process_segments(monkeypatch, pieces, "file")
+    state = ServerState(queue_out=Queue())
+    state.tasks[task_key_from_result(result)] = TaskLifecycle(status="RUNNING")
+    state.sockets["socket"] = object()
+    outbound = state.out_queues["socket"] = asyncio.Queue()
+    state.queue_out.put_nowait(result)
+    state.queue_out.put_nowait(None)
+    await asyncio.wait_for(ws_send(SimpleNamespace(state=state)), timeout=2)
+    payload = json.loads(outbound.get_nowait())
+    assert payload["type"] == "result" and payload["task_id"] == "overlap"
+    assert payload["is_final"] is True
+    assert payload["text"] == payload["text_accu"] == "甲。后句续"
+    assert payload["tokens"] == ["甲", "。", "后句", "续"]
+    assert payload["timestamps"] == [16.19, 16.22, 16.06, 17.2]
+
+    target = tmp_path / "final.srt"
+    write_srt(_transcript(payload), target)
+    assert target.read_bytes().decode("utf-8") == (
+        "1\n00:00:16,190 --> 00:00:16,220\n甲。\n\n"
+        "2\n00:00:16,220 --> 00:00:17,700\n后句续\n"
+    )
+
+
+def test_sdk_srt_preserves_millisecond_positive_duration_after_rounding(tmp_path):
+    transcript = _transcript({"text": "先。再续", "tokens": ["先", "。", "再", "续"],
+                              "timestamps": [1.2346, 1.2348, 1.2349, 2.6789]})
+    target = tmp_path / "same-millisecond.srt"
+    write_srt(transcript, target)
+    assert target.read_text(encoding="utf-8") == (
+        "1\n00:00:01,235 --> 00:00:01,236\n先。\n\n"
+        "2\n00:00:01,236 --> 00:00:03,179\n再续\n"
+    )
 
 
 @pytest.mark.parametrize("offset,left_start,right_start", [

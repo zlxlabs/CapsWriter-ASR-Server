@@ -118,6 +118,39 @@ def _merge_gap(left: Sequence[tuple[Token, float]], right: Sequence[tuple[Token,
     yield from right[j:]
 
 
+def _select_blocks(
+    chunks: list[tuple[Sequence[tuple[Token, float]], ...]],
+    content_key: Callable[[Token], str],
+) -> list[tuple[Token, float]]:
+    # 相邻匹配块的择边互相影响。只对输出边界做线性后缀评分：
+    # 先保住更多实际分隔，再尽量沿用交接择边（各组选项 0）。
+    next_starts = [""]
+    next_scores = [(0, 0)]
+    decisions = []
+    for options in reversed(chunks):
+        starts, scores, choices = [], [], []
+        for side, block in enumerate(options):
+            starts.append(content_key(block[0][0])[:1])
+            last = content_key(block[-1][0])[-1:]
+            candidates = [
+                (spaces + bool(last and first and (last.isspace() or first.isspace())),
+                 handoffs + (side == 0))
+                for first, (spaces, handoffs) in zip(next_starts, next_scores)
+            ]
+            choice = max(range(len(candidates)), key=candidates.__getitem__)
+            scores.append(candidates[choice])
+            choices.append(choice)
+        decisions.append(choices)
+        next_starts, next_scores = starts, scores
+
+    result = []
+    side = max(range(len(next_scores)), key=next_scores.__getitem__)
+    for options, choices in zip(chunks, reversed(decisions)):
+        result.extend(options[side])
+        side = choices[side]
+    return result
+
+
 def merge_overlapping_tokens(
     previous: Sequence[tuple[Token, float]],
     current: Sequence[tuple[Token, float]],
@@ -143,16 +176,21 @@ def merge_overlapping_tokens(
     left_offset, left_keys = window(previous)
     right_offset, right_keys = window(current)
     cut = _handoff(previous, current, overlap_start, overlap_end)
-    result = []
+    chunks: list[tuple[Sequence[tuple[Token, float]], ...]] = []
     p = q = 0
     for i, j, i_end, j_end in _common_blocks(left_keys, right_keys):
         i, i_end = i + left_offset, i_end + left_offset
         j, j_end = j + right_offset, j_end + right_offset
-        result.extend(_merge_gap(previous[p:i], current[q:j]))
-        # 用块首尾实测起点的中心选择保留侧；偏好冲突时保留前片。
+        gap = list(_merge_gap(previous[p:i], current[q:j]))
+        if gap:
+            chunks.append((gap,))
+        # 用块首尾实测起点的中心选择交接优先侧；偏好冲突时保留前片。
         left_center = (previous[i][1] + previous[i_end - 1][1]) / 2
         right_center = (current[j][1] + current[j_end - 1][1]) / 2
-        result.extend(current[j:j_end] if left_center >= cut and right_center >= cut else previous[i:i_end])
+        left, right = previous[i:i_end], current[j:j_end]
+        chunks.append((right, left) if left_center >= cut and right_center >= cut else (left, right))
         p, q = i_end, j_end
-    result.extend(_merge_gap(previous[p:], current[q:]))
-    return result
+    tail = list(_merge_gap(previous[p:], current[q:]))
+    if tail:
+        chunks.append((tail,))
+    return _select_blocks(chunks, content_key)

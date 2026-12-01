@@ -9,10 +9,12 @@
 import importlib
 import sys
 import types
+from datetime import timedelta
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import srt
 
 from core.server import engines
 
@@ -65,6 +67,26 @@ def _engine(modules):
 
     engine._recognize_lfr = recognize_chunk
     return engine
+
+
+def test_srt_clamps_reversed_and_submillisecond_cues_without_dropping_text(sensevoice_modules):
+    exporters = importlib.import_module(f"{SENSEVOICE_PACKAGE}.inference.exporters")
+    tokens = [("甲", 16.19), ("。", 16.22), ("后句", 16.06), ("续", 17.2)]
+    result = _chunk_result(sensevoice_modules, tokens)
+    cues = list(srt.parse(exporters.results_to_srt(result.results)))
+    assert [cue.content for cue in cues] == ["甲", "后句续"]
+    assert [(cue.start, cue.end) for cue in cues] == [
+        (timedelta(milliseconds=16190), timedelta(milliseconds=16220)),
+        (timedelta(milliseconds=16220), timedelta(milliseconds=17700)),
+    ]
+
+    result = _chunk_result(sensevoice_modules, [("先。", 1.2348), ("再", 1.2349), ("续", 2.6789)])
+    cues = list(srt.parse(exporters.results_to_srt(result.results)))
+    assert [cue.content for cue in cues] == ["先", "再续"]
+    assert [(cue.start, cue.end) for cue in cues] == [
+        (timedelta(milliseconds=1234), timedelta(milliseconds=1235)),
+        (timedelta(milliseconds=1235), timedelta(milliseconds=3178)),
+    ]
 
 
 def test_overlap_token_survives_exactly_once_with_time(sensevoice_modules):
