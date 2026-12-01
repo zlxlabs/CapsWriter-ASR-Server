@@ -7,6 +7,13 @@ import json
 from .schema import TranscriptionResult, RecognitionResult
 from .chinese_itn import chinese_to_num as itn
 
+_MILLISECOND = timedelta(milliseconds=1)
+
+
+def _srt_ms(seconds: float) -> int:
+    # 沿用 srt 对 timedelta 的毫秒截断，而不是改变正常字幕的舍入规则。
+    return timedelta(seconds=seconds) // _MILLISECOND
+
 def results_to_srt(items: List[RecognitionResult], max_chars: int = 40) -> str:
     """
     将 RecognitionResult 列表转换为 SRT 格式内容。
@@ -17,51 +24,42 @@ def results_to_srt(items: List[RecognitionResult], max_chars: int = 40) -> str:
 
     subtitles = []
     current_texts = []
-    start_time = None
-    
+    start_ms = prev_end_ms = None
+
     # 匹配分割符号：中文全角标点、英文半角标点、以及可能存在的换行符
     split_pattern = re.compile(r'[，。？！、\n]|[,.?!]\s*')
-    
+
     for i, item in enumerate(items):
-        if start_time is None:
-            start_time = item.start
-        
+        timestamp_ms = _srt_ms(item.start)
+        if start_ms is None:
+            start_ms = max_token_ms = timestamp_ms
+        max_token_ms = max(max_token_ms, timestamp_ms)
+
         current_texts.append(item.text)
         current_content = "".join(current_texts)
-        
-        # 触发分割的条件：存在标点或超过最大字数
-        if split_pattern.search(item.text) or len(current_content) >= max_chars:
+
+        # 触发分割的条件：存在标点或超过最大字数；末尾一并写出。
+        split_here = split_pattern.search(item.text) or len(current_content) >= max_chars
+        last = i == len(items) - 1
+        if split_here or last:
             content = current_content.strip()
             if content:
-                # 移除末尾标点用于 ITN 处理（可选，保持原样也行）
-                clean_content = content.rstrip("，。？！、,.?!")
-                itn_content = itn(clean_content)
-                
-                # 预测结束时间
-                end_time_val = items[i+1].start if (i+1) < len(items) else item.start + 0.5
-                
+                clean_content = content.rstrip("，。？！、,.?!" if split_here else "，。？！：、,.?!")
+                raw_end = item.start + 0.5 if last else items[i + 1].start
+                # 只钳制字幕区间，不重排识别项或改动原始时间戳。
+                if prev_end_ms is not None:
+                    start_ms = max(start_ms, prev_end_ms)
+                end_ms = max(_srt_ms(raw_end), max_token_ms, start_ms + 1)
                 subtitles.append(srt.Subtitle(
                     index=len(subtitles) + 1,
-                    start=timedelta(seconds=start_time),
-                    end=timedelta(seconds=end_time_val),
-                    content=itn_content
+                    start=start_ms * _MILLISECOND,
+                    end=end_ms * _MILLISECOND,
+                    content=itn(clean_content)
                 ))
+                prev_end_ms = end_ms
             current_texts = []
-            start_time = None
-            
-    # 处理剩余文本
-    if current_texts:
-        content = "".join(current_texts).strip()
-        if content:
-            itn_content = itn(content.rstrip("，。？！：、,.?!"))
-            end_time_val = items[-1].start + 0.5
-            subtitles.append(srt.Subtitle(
-                index=len(subtitles) + 1,
-                start=timedelta(seconds=start_time),
-                end=timedelta(seconds=end_time_val),
-                content=itn_content
-            ))
-            
+            start_ms = None
+
     return srt.compose(subtitles)
 
 def export_to_srt(path: str, result: TranscriptionResult):
