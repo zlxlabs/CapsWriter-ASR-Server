@@ -98,8 +98,9 @@ def _handoff(previous: Sequence[tuple[Token, float]], current: Sequence[tuple[To
     midpoint = (start + end) / 2
     for a, b in occupied:
         if a < midpoint < b:
+            # 两个边界等距时取后者，让前片在同样接近中点时保留原表示。
             return min((t for t in (a, b) if start <= t <= end),
-                       key=lambda t: abs(t - midpoint), default=midpoint)
+                       key=lambda t: (abs(t - midpoint), -t), default=midpoint)
     return midpoint
 
 
