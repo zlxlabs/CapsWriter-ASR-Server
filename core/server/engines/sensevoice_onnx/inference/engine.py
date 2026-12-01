@@ -163,6 +163,7 @@ class SenseVoiceInference:
         for result, start, end in chunks[1:]:
             merged = merge_overlapping_tokens(
                 merged, [(r, r.start) for r in result.results], start, min(prev_end, end),
+                content_key=lambda r: r.text,
             )
             prev_end = end
         merged_results = [r for r, _ in merged]

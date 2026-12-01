@@ -76,7 +76,7 @@ def test_overlap_token_survives_exactly_once_with_time(sensevoice_modules):
     hits = [r for r in result.results if r.text == "确认"]
     assert len(hits) == 1  # 两侧各自识别一次，合并后恰保留一份
     assert hits[0].start == 3.0
-    assert result.text == "开始确认后续"
+    assert result.text == "开始确认结束后续"
 
 
 def test_single_chunk_result_passes_through_unchanged(sensevoice_modules):
@@ -121,12 +121,14 @@ def test_recognize_keeps_sentences_after_the_actual_overlap(sensevoice_modules, 
     (
         [("开始", 0.0), ("请确认", 3.0), ("结束", 4.5)],
         [("请", 3.0), ("确", 3.06), ("认", 3.12), ("后续", 4.5)],
-        [("开始", 0.0), ("请确认", 3.0), ("后续", 4.5)],
+        [("开始", 0.0), ("请确认", 3.0), ("请", 3.0), ("确", 3.06), ("认", 3.12),
+         ("结束", 4.5), ("后续", 4.5)],
     ),
     (
         [("开始", 0.0), ("请", 3.0), ("确", 3.06), ("认", 3.12), ("结束", 5.0)],
         [("请确认", 3.0), ("后续", 6.0)],
-        [("开始", 0.0), ("请确认", 3.0), ("后续", 6.0)],
+        [("开始", 0.0), ("请", 3.0), ("请确认", 3.0), ("确", 3.06), ("认", 3.12),
+         ("结束", 5.0), ("后续", 6.0)],
     ),
     (
         [("开始请", 0.0), ("确认结束", 2.94)],
@@ -151,9 +153,10 @@ def test_overlap_with_different_token_boundaries_keeps_whole_tokens(
 
 
 @pytest.mark.parametrize("left, right", [
-    ([("好，", 0.0), ("明天", 2.94)], [("天见", 3.0), ("！", 3.24)]),
-    ([("好，", 0.0), ("明天再说", 3.24)], [("天见", 6.0), ("！", 6.0)]),
-], ids=["left-before-window", "right-at-window-end"])
+    ([("好，", 0.0), ("明天", 3.12)], [("天见", 3.0), ("！", 3.24)]),
+    ([("好，", 0.0), ("明天再说", 3.24)], [("天", 3.0), ("见", 3.12), ("！", 3.24)]),
+    ([("好，", 0.0), ("明天", 3.24)], [("天见", 3.0), ("！", 3.12)]),
+], ids=["original-right", "original-left", "review-crossed-starts"])
 def test_single_character_overlap_keeps_times_in_order(sensevoice_modules, left, right):
     engine = _engine(sensevoice_modules)
 
@@ -165,7 +168,8 @@ def test_single_character_overlap_keeps_times_in_order(sensevoice_modules, left,
         np.zeros(96000, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
     )
 
-    assert result.text == "".join(text for text, _ in left + right)
-    assert [(r.text, r.start) for r in result.results] == left + right
+    kept = sorted(left + right, key=lambda token: token[1])
+    assert result.text == "".join(text for text, _ in kept)
+    assert [(r.text, r.start) for r in result.results] == kept
     starts = [r.start for r in result.results]
     assert starts == sorted(starts)

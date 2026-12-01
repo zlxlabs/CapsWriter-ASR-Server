@@ -35,7 +35,7 @@ def test_time_handoff_keeps_space_in_whole_multi_character_token():
         offset=60.0, overlap=4.0,
     )
 
-    assert tokens == prev_tokens[:12] + new_tokens[9:]
-    assert timestamps == prev_timestamps[:12] + [60 + t for t in new_timestamps[9:]]
-    assert "chalk? Just" in "".join(tokens)
+    assert tokens == prev_tokens[:12] + ["chalk", "?"] + new_tokens[10:]
+    assert timestamps == prev_timestamps[:12] + [62, 62.5] + [60 + t for t in new_timestamps[10:]]
+    assert "chalk?? Just" in "".join(tokens)  # 两个标点 token 内容不同，整 token 均保留。
     assert tokens.count("chalk") == 1

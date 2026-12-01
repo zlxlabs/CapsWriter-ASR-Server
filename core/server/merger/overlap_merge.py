@@ -1,11 +1,13 @@
-"""两个片段的时间交接，不以文本相似度决定删到哪里。"""
+"""在已知重叠窗内配对完整 token，再按时间交接去重。"""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from operator import itemgetter
 from typing import TypeVar
 
 
 Token = TypeVar("Token")
+# 仅把起点相差至多 250 毫秒的同内容 token 视作候选副本。
+_MAX_START_DELTA = 0.25
 
 
 def _spans(tokens: Sequence[tuple[Token, float]]) -> list[tuple[Token, float, float]]:
@@ -25,8 +27,10 @@ def merge_overlapping_tokens(
     current: Sequence[tuple[Token, float]],
     overlap_start: float,
     overlap_end: float,
+    *,
+    content_key: Callable[[Token], object] = lambda token: token,
 ) -> list[tuple[Token, float]]:
-    """合并全局起点已排序的 token；仅允许删除落在半开重叠窗内的完整 token。"""
+    """合并全局起点已排序的 token；仅删除半开重叠窗内已配对的副本。"""
     if overlap_end <= overlap_start or not previous or not current:
         return [*previous, *current]
 
@@ -59,12 +63,42 @@ def merge_overlapping_tokens(
             )
             break
 
-    retained = []
-    for is_left, side in ((True, left), (False, right)):
-        for token, start, end in side:
-            center = (start + end) / 2
-            if (not in_window(start) or end > overlap_end or start < cut < end
-                    or (center < cut) == is_left):
-                retained.append((token, start))
-    # 窗外和跨边界 token 可能来自两侧；同起点保留输入顺序，不重写时间戳。
+    left_window, right_window = (
+        [(i, content_key(token), start) for i, (token, start, _) in enumerate(side)
+         if in_window(start)]
+        for side in (left, right)
+    )
+    candidates = []
+    for i, text, start in left_window:
+        for j, other, other_start in right_window:
+            delta = abs(start - other_start)
+            if delta <= _MAX_START_DELTA and text == other:
+                candidates.append((delta, i, j))
+
+    def can_drop(start: float, end: float) -> bool:
+        return end <= overlap_end and not start < cut < end
+
+    paired_left, paired_right = set(), set()
+    drop_left, drop_right = set(), set()
+    # 最近起点优先，每个副本最多参与一对，不能用一个副本抵消多个 token。
+    for _, i, j in sorted(candidates):
+        if i in paired_left or j in paired_right:
+            continue
+        paired_left.add(i)
+        paired_right.add(j)
+        _, left_start, left_end = left[i]
+        _, right_start, right_end = right[j]
+        left_can_drop = can_drop(left_start, left_end)
+        right_can_drop = can_drop(right_start, right_end)
+        left_prefers_keep = (left_start + left_end) / 2 < cut
+        right_prefers_keep = (right_start + right_end) / 2 >= cut
+        # 跨界副本不能删；其余按交接点偏好。两边偏好相同则留前片，避免双删。
+        if left_can_drop and (not right_can_drop or (right_prefers_keep and not left_prefers_keep)):
+            drop_left.add(i)
+        elif right_can_drop:
+            drop_right.add(j)
+
+    retained = [item for i, item in enumerate(previous) if i not in drop_left]
+    retained.extend(item for j, item in enumerate(current) if j not in drop_right)
+    # 同起点保留输入顺序，不重写时间戳。
     return sorted(retained, key=itemgetter(1))
