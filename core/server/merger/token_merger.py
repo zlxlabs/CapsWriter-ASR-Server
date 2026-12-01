@@ -12,7 +12,7 @@ def merge_tokens_by_sequence_matcher(
     overlap: float,
     is_first_segment: bool = False,
 ) -> tuple[list[str], list[float]]:
-    """沿用导出名称；仅配对重叠窗内内容相同、起点邻近的整 token。"""
+    """沿用导出名称；按重叠窗内无歧义的完整 token 块去重。"""
     previous = list(zip(prev_tokens, prev_timestamps, strict=True))
     current = [(token, offset + t) for token, t in zip(new_tokens, new_timestamps, strict=True)]
     merged = current if is_first_segment else merge_overlapping_tokens(

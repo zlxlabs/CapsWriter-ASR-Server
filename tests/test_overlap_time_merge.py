@@ -4,36 +4,45 @@ from random import Random
 import pytest
 
 from core.server.merger import logger as merge_logger
+from core.server.merger.overlap_merge import merge_overlapping_tokens
 from core.server.schema import Task
 from core.server.worker import pipeline as pipeline_module
 from tests.harness.fake_engine import ProgrammableFakeEngine
 
 
-def test_window_exterior_is_conserved_with_multiplicity_and_order():
-    from core.server.merger.overlap_merge import merge_overlapping_tokens
+def _tagged(sides):
+    return [
+        [((side, index, text), t) for index, (text, t) in enumerate(tokens)]
+        for side, tokens in enumerate(sides)
+    ]
 
+
+def test_window_exterior_is_conserved_with_multiplicity_and_order():
     rng = Random(156157)
-    for _ in range(500):
+    for trial in range(500):
         start = rng.randrange(-10, 11)
-        end = start + rng.randrange(9)
-        segments = [
-            [(rng.choice("abc"), rng.randrange(-12, 22)) for _ in range(rng.randrange(25))]
-            for _ in range(2)
-        ]
-        left, right = (sorted(segment, key=lambda item: item[1]) for segment in segments)
-        merged = merge_overlapping_tokens(left, right, start, end)
-        outside = [item for item in left + right if not start <= item[1] < end]
-        assert Counter(item for item in merged if not start <= item[1] < end) == Counter(outside)
+        end = start + (0 if trial % 4 == 0 else rng.randrange(1, 9))
+        segments = []
+        for side in range(2):
+            tokens = [(rng.choice("abc"), rng.randrange(-12, 22)) for _ in range(rng.randrange(25))]
+            tokens += [("s", start), ("e", end)]
+            if trial % 4 == side + 1:
+                tokens = []
+            segments.append(sorted(tokens, key=lambda item: item[1]))
+        left, right = _tagged(segments)
+        merged = merge_overlapping_tokens(left, right, start, end, content_key=lambda token: token[2])
         assert Counter(merged) <= Counter(left + right)
+        for side, original in enumerate((left, right)):
+            assert [item for item in merged if item[0][0] == side and not start <= item[1] < end] == [
+                item for item in original if not start <= item[1] < end
+            ]
         if start == end or not left or not right:
             assert merged == left + right
-        else:
-            assert merged == sorted(merged, key=lambda item: item[1])
+        elif trial % 4 == 3:
+            assert sum(token[2] == "s" for token, _ in merged) == 1
 
 
 def test_window_merge_keeps_at_least_one_side_of_each_content():
-    from core.server.merger.overlap_merge import merge_overlapping_tokens
-
     rng = Random(158)
     for _ in range(500):
         left, right = (
@@ -45,6 +54,72 @@ def test_window_merge_keeps_at_least_one_side_of_each_content():
         required = Counter(text for text, _ in left) | Counter(text for text, _ in right)
         actual = Counter(text for text, _ in merge_overlapping_tokens(left, right, 0, 2))
         assert required <= actual
+
+
+def test_each_deleted_character_has_a_distinct_retained_witness_in_order():
+    rng = Random(15602)
+    for _ in range(200):
+        a, b, c = rng.sample("abcdefgh", 3)
+        start = rng.uniform(1, 1.25)
+        pieces = [
+            [(a, start), (b, start + 0.04), (" ", start + 0.08), (c * 2, start + 0.12)],
+            [(b, start), (a, start + 0.04), ("\t", start + 0.08), (c, start + 0.12), (c, start + 0.16)],
+        ]
+        sides = _tagged(pieces)
+        merged = merge_overlapping_tokens(*sides, 0, 3, content_key=lambda token: token[2])
+        assert Counter(merged) <= Counter(sides[0] + sides[1])
+        for side, original in enumerate(sides):
+            kept = [item for item in merged if item[0][0] == side]
+            assert kept == [item for item in original if item in merged]
+            witnesses = iter("".join(token[2] for token, _ in merged if token[0] != side and token[2].strip()))
+            for token, t in original:
+                if (token, t) not in merged:
+                    chars = "".join(token[2].split())
+                    assert chars and all(char in witnesses for char in chars), "Missing ordered retained witness"
+        assert sum(token[2].count(c) for token, _ in merged) == 2
+
+
+def test_random_different_token_boundaries_keep_one_copy():
+    rng = Random(15603)
+    for _ in range(200):
+        text = "".join(rng.sample("abcdefghijklmnop", rng.randrange(4, 17)))
+        cuts = list(range(1, len(text)))
+        left_cuts = set(rng.sample(cuts, rng.randrange(len(cuts) + 1)))
+        right_cuts = left_cuts ^ set(rng.sample(cuts, rng.randrange(1, len(cuts) + 1)))
+        sides = []
+        for breaks, start in ((left_cuts, 3.0), (right_cuts, rng.uniform(3.0, 3.24))):
+            edges = [0, *sorted(breaks), len(text)]
+            sides.append([(text[i:j], start + i * 0.01) for i, j in zip(edges, edges[1:])])
+        merged = merge_overlapping_tokens(*sides, 3, 4)
+        assert "".join(token for token, _ in merged) == text, "Different cuts changed the copy count"
+        assert Counter(merged) <= Counter(sides[0] + sides[1])
+
+
+def test_both_unmatched_sides_stay_before_and_after_the_common_anchor():
+    rng = Random(15604)
+    for _ in range(200):
+        a, b, c, d, anchor = rng.sample("abcdefgh", 5)
+        t = rng.uniform(1.4, 1.6)
+        left = [(a, t - 0.3), (anchor, t), (c, t + 0.05)]
+        right = [(b, t + 0.1), (anchor, t + 0.2), (d, t + 0.3)]
+        assert merge_overlapping_tokens(left, right, 0, 4) == [
+            left[0], right[0], left[1], left[2], right[2],
+        ]
+
+
+def test_random_repeats_keep_ambiguous_occurrences_but_merge_unique_alignment():
+    rng = Random(15605)
+    for symbol in "哈!?":
+        for _ in range(100):
+            n = rng.randrange(3, 8)
+            t = rng.uniform(0.9, 1.1)
+            for extra in (0, rng.randrange(1, 4)):
+                left = [("a", t - 0.3), *[(symbol, t + i * 0.01) for i in range(n)], ("b", t + 0.4)]
+                right = [("a", t - 0.3), *[(symbol, t + 0.003 + i * 0.01) for i in range(n + extra)],
+                         ("b", t + 0.4)]
+                merged = merge_overlapping_tokens(left, right, 0, 4)
+                expected = sorted(left[1:-1] + right[1:-1], key=lambda item: item[1]) if extra else left[1:-1]
+                assert merged == [left[0], *expected, left[-1]], "Wrong unique or ambiguous repeat alignment"
 
 
 @pytest.mark.parametrize("left,right,window,expected", [
@@ -62,20 +137,32 @@ def test_window_merge_keeps_at_least_one_side_of_each_content():
     # 不裁开横跨重叠区末端的 token，即便它的起点在重叠区内。
     ([("wide", 4), ("after", 9)], [("a", 4), ("new", 8)],
      (3, 7), [("wide", 4), ("a", 4), ("new", 8), ("after", 9)]),
-    # 两个可配对的副本都跨越窗末端，仍保留两份。
+    # 起点都在窗内；后续 token 距离远不是本 token 跨窗的证据。
     ([("wide", 4), ("after", 9)], [("wide", 4), ("new", 8)],
-     (3, 7), [("wide", 4), ("wide", 4), ("new", 8), ("after", 9)]),
+     (3, 7), [("wide", 4), ("new", 8), ("after", 9)]),
     # 同内容但相隔太远，不能确认是同一个词。
     ([("a", 5.2)], [("a", 5.8)], (3, 7), [("a", 5.2), ("a", 5.8)]),
-    # 一个右侧副本只能配对一个左侧 token；先配对时间最接近的。
-    ([("a", 5.6), ("a", 5.8)], [("a", 5.8)], (3, 7), [("a", 5.6), ("a", 5.8)]),
+    # 近一些不打破等分竞争；两个左侧位置都能匹配右侧位置。
+    ([("a", 5.6), ("a", 5.8)], [("a", 5.8)], (3, 7), [("a", 5.6), ("a", 5.8), ("a", 5.8)]),
+    # 目标是字符数而非块数：四字块胜过与之交叉的两个单字块。
+    ([("abcd", 1), ("x", 1.05), ("y", 1.06)], [("x", 0.95), ("y", 0.96), ("abcd", 1)],
+     (0, 2), [("x", 0.95), ("y", 0.96), ("abcd", 1), ("x", 1.05), ("y", 1.06)]),
+    # 250 毫秒只约束块首，不能按后续 token 起点另加限制。
+    ([("ab", 1), ("c", 1.65)], [("a", 1.25), ("bc", 1.3)], (1, 2), [("ab", 1), ("c", 1.65)]),
+    # 不能借用末端窗外的字来凑出窗内块，也不能跨过独立的空白 token。
+    ([("ab", 3.09)], [("a", 3.08), ("b", 3.11)], (3, 3.11), [("a", 3.08), ("ab", 3.09), ("b", 3.11)]),
+    ([("ab", 3)], [("a", 3), (" ", 3.01), ("b", 3.02)],
+     (3, 4), [("ab", 3), ("a", 3), (" ", 3.01), ("b", 3.02)]),
+    # 一次合并后的序列可以有时间戳倒序；再合并也不能跳过中间的窗外 token。
+    ([("a", 3), ("x", 4), ("b", 3.1)], [("ab", 3.1)],
+     (3, 4), [("a", 3), ("ab", 3.1), ("x", 4), ("b", 3.1)]),
     # 即使对侧有邻近同词，窗外的 token 也不能参与配对。
     ([("a", 6.95)], [("other", 3), ("a", 7)], (3, 7), [("other", 3), ("a", 6.95), ("a", 7)]),
-], ids=["nearest-common-gap", "ambiguous-midpoint", "short-tail", "straddles-window",
-        "both-straddle-window", "far-apart", "nearest-one-to-one", "outside-not-a-pair"])
+], ids=["nearest-common-gap", "no-matching-token", "short-tail", "different-token",
+        "long-gap-is-not-duration", "far-apart", "ambiguous-one-to-one", "weighted-crossing",
+        "block-start-tolerance", "split-at-window-end", "blank-is-a-barrier", "unsorted-window-barrier",
+        "outside-not-a-pair"])
 def test_time_handoff_keeps_whole_tokens(left, right, window, expected):
-    from core.server.merger.overlap_merge import merge_overlapping_tokens
-
     assert merge_overlapping_tokens(left, right, *window) == expected
 
 

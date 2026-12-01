@@ -35,7 +35,14 @@ def test_time_handoff_keeps_space_in_whole_multi_character_token():
         offset=60.0, overlap=4.0,
     )
 
-    assert tokens == prev_tokens[:12] + ["chalk", "?"] + new_tokens[10:]
-    assert timestamps == prev_timestamps[:12] + [62, 62.5] + [60 + t for t in new_timestamps[10:]]
-    assert "chalk?? Just" in "".join(tokens)  # 两个标点 token 内容不同，整 token 均保留。
+    # 单独的空白 token 不是匹配证据，原样保留；带尾空格的问号整枚保留。
+    assert tokens == [
+        "hairpiece", "?", " ", "Wait", ",", " ", " ", "does", " ", " ",
+        "he", " ", " ", "eat", " ", " ", "chalk", "? ", *new_tokens[11:],
+    ]
+    assert timestamps == (
+        [58, 58.5, 59] + [60] * 4 + [60.5] * 3 + [61] * 3 + [61.5] * 3
+        + [62, 62.5] + [60 + t for t in new_timestamps[11:]]
+    )
+    assert "chalk? Just" in "".join(tokens)
     assert tokens.count("chalk") == 1

@@ -1,25 +1,120 @@
-"""在已知重叠窗内配对完整 token，再按时间交接去重。"""
+"""在已知重叠窗内对齐完整 token 块，只删除没有位置歧义的副本。"""
 
-from collections.abc import Callable, Sequence
-from operator import itemgetter
+from collections.abc import Callable, Iterator, Sequence
 from typing import TypeVar
 
 
 Token = TypeVar("Token")
-# 仅把起点相差至多 250 毫秒的同内容 token 视作候选副本。
+# 容差只约束块首的实测起点，不推算 token 内的字符时间。
 _MAX_START_DELTA = 0.25
 
 
-def _spans(tokens: Sequence[tuple[Token, float]]) -> list[tuple[Token, float, float]]:
-    # 两个消费者都只提供起点。用下一不同起点作保守跨度，末组只有点时间。
+def _matching_block(left: list[str], right: list[str], i: int, j: int) -> tuple[int, int, int] | None:
+    """在首次共同边界返回两侧排他终点和字符数；空键是障碍。"""
+    a = b = size = 0
+    while i < len(left) and j < len(right) and left[i] and right[j]:
+        count = min(len(left[i]) - a, len(right[j]) - b)
+        if left[i][a:a + count] != right[j][b:b + count]:
+            break
+        size += count
+        a += count
+        b += count
+        left_boundary = a == len(left[i])
+        right_boundary = b == len(right[j])
+        if left_boundary and right_boundary:
+            return i + 1, j + 1, size
+        if left_boundary:
+            i, a = i + 1, 0
+        if right_boundary:
+            j, b = j + 1, 0
+    return None
+
+
+def _common_blocks(left: list[tuple[str, float]], right: list[tuple[str, float]]) -> Iterator[tuple[int, int, int, int]]:
+    """找出所有最大字符覆盖的对齐都采用的块（按原位置）。"""
+    n, m = len(left), len(right)
+    left_keys = [key for key, _ in left]
+    right_keys = [key for key, _ in right]
+    blocks = {}
+    for i, (key, t) in enumerate(left):
+        for j, (other_key, u) in enumerate(right):
+            if key and other_key and abs(t - u) <= _MAX_START_DELTA:
+                block = _matching_block(left_keys, right_keys, i, j)
+                if block is not None:
+                    blocks[i, j] = block
+    if not blocks:
+        return
+
+    # 网格边：跳过任一侧 token，或同步走完一个候选块。先算每点的最优后缀：分数和路径数。
+    score = [[0] * (m + 1) for _ in range(n + 1)]
+    suffixes = [[1] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            edges = [(i + 1, j, 0), (i, j + 1, 0)]
+            if (i, j) in blocks:
+                edges.append(blocks[i, j])
+            best = max(size + score[p][q] for p, q, size in edges)
+            score[i][j] = best
+            suffixes[i][j] = sum(suffixes[p][q] for p, q, size in edges if size + score[p][q] == best)
+
+    # 只沿最优边传播前缀数。经过某块的完整路径数 = 前缀数 × 后缀数。
+    # 同一组块可能有多种跳过次序，但每条路径是否经过某块只取决于块的位置。
+    prefixes = [[0] * (m + 1) for _ in range(n + 1)]
+    prefixes[0][0] = 1
+    total = suffixes[0][0]
+    for i in range(n):
+        for j in range(m):
+            count = prefixes[i][j]
+            if not count:
+                continue
+            best = score[i][j]
+            if best == score[i + 1][j]:
+                prefixes[i + 1][j] += count
+            if best == score[i][j + 1]:
+                prefixes[i][j + 1] += count
+            if (i, j) in blocks:
+                p, q, size = blocks[i, j]
+                if best == size + score[p][q]:
+                    prefixes[p][q] += count
+                    if count * suffixes[p][q] == total:
+                        yield i, j, p, q
+
+
+def _handoff(previous: Sequence[tuple[Token, float]], current: Sequence[tuple[Token, float]],
+             start: float, end: float) -> float:
+    # 相邻起点只用于估计共同间隙，不作为 token 的结束时间或裁切依据。
     spans = []
-    end = next_start = tokens[-1][1]
-    for token, start in reversed(tokens):
-        if start != next_start:
-            end = max(start, next_start)
-        spans.append((token, start, end))
-        next_start = start
-    return spans[::-1]
+    for side in (previous, current):
+        times = sorted({t for _, t in side})
+        spans.extend((a, b) for a, b in zip(times, times[1:]) if a < end and b > start)
+    occupied: list[tuple[float, float]] = []
+    for a, b in sorted(spans):
+        # 相接而不相交的跨度之间允许交接。
+        if occupied and a < occupied[-1][1]:
+            occupied[-1] = (occupied[-1][0], max(b, occupied[-1][1]))
+        else:
+            occupied.append((a, b))
+
+    midpoint = (start + end) / 2
+    for a, b in occupied:
+        if a < midpoint < b:
+            return min((t for t in (a, b) if start <= t <= end),
+                       key=lambda t: abs(t - midpoint), default=midpoint)
+    return midpoint
+
+
+def _merge_gap(left: Sequence[tuple[Token, float]], right: Sequence[tuple[Token, float]]) -> Iterator[tuple[Token, float]]:
+    """按队首时间归并；即使某侧有时间倒序，也不改变其内部顺序。"""
+    i = j = 0
+    while i < len(left) and j < len(right):
+        if left[i][1] <= right[j][1]:
+            yield left[i]
+            i += 1
+        else:
+            yield right[j]
+            j += 1
+    yield from left[i:]
+    yield from right[j:]
 
 
 def merge_overlapping_tokens(
@@ -28,77 +123,35 @@ def merge_overlapping_tokens(
     overlap_start: float,
     overlap_end: float,
     *,
-    content_key: Callable[[Token], object] = lambda token: token,
+    content_key: Callable[[Token], str] = str,
 ) -> list[tuple[Token, float]]:
-    """合并全局起点已排序的 token；仅删除半开重叠窗内已配对的副本。"""
+    """按片内顺序合并全局时间 token；只有半开重叠窗内的共同块可去重。"""
     if overlap_end <= overlap_start or not previous or not current:
         return [*previous, *current]
 
-    def in_window(start: float) -> bool:
-        return overlap_start <= start < overlap_end
+    def window(side: Sequence[tuple[Token, float]]) -> tuple[int, list[tuple[str, float]]]:
+        indices = [i for i, (_, t) in enumerate(side) if overlap_start <= t < overlap_end]
+        if not indices:
+            return 0, []
+        first, last = indices[0], indices[-1]
+        # 已合并的片内可能有时间倒序；中间遇到窗外 token 时必须中断比较。
+        keys = [("".join(content_key(token).split()) if overlap_start <= t < overlap_end else "", t)
+                for token, t in side[first:last + 1]]
+        return first, keys
 
-    if not all(any(in_window(start) for _, start in side) for side in (previous, current)):
-        # 任侧没有窗口内的识别证据，不替另一侧删字。
-        return sorted([*previous, *current], key=itemgetter(1))
-
-    left, right = _spans(previous), _spans(current)
-    occupied: list[tuple[float, float]] = []
-    for start, end in sorted(
-        (start, end) for _, start, end in left + right
-        if start < min(end, overlap_end) and end > overlap_start
-    ):
-        # 相接而不相交的跨度之间允许交接。
-        if occupied and start < occupied[-1][1]:
-            occupied[-1] = (occupied[-1][0], max(end, occupied[-1][1]))
-        else:
-            occupied.append((start, end))
-
-    midpoint = (overlap_start + overlap_end) / 2
-    cut = midpoint
-    for start, end in occupied:
-        if start < midpoint < end:
-            cut = min(
-                (edge for edge in (start, end) if overlap_start <= edge <= overlap_end),
-                key=lambda edge: abs(edge - midpoint), default=midpoint,
-            )
-            break
-
-    left_window, right_window = (
-        [(i, content_key(token), start) for i, (token, start, _) in enumerate(side)
-         if in_window(start)]
-        for side in (left, right)
-    )
-    candidates = []
-    for i, text, start in left_window:
-        for j, other, other_start in right_window:
-            delta = abs(start - other_start)
-            if delta <= _MAX_START_DELTA and text == other:
-                candidates.append((delta, i, j))
-
-    def can_drop(start: float, end: float) -> bool:
-        return end <= overlap_end and not start < cut < end
-
-    paired_left, paired_right = set(), set()
-    drop_left, drop_right = set(), set()
-    # 最近起点优先，每个副本最多参与一对，不能用一个副本抵消多个 token。
-    for _, i, j in sorted(candidates):
-        if i in paired_left or j in paired_right:
-            continue
-        paired_left.add(i)
-        paired_right.add(j)
-        _, left_start, left_end = left[i]
-        _, right_start, right_end = right[j]
-        left_can_drop = can_drop(left_start, left_end)
-        right_can_drop = can_drop(right_start, right_end)
-        left_prefers_keep = (left_start + left_end) / 2 < cut
-        right_prefers_keep = (right_start + right_end) / 2 >= cut
-        # 跨界副本不能删；其余按交接点偏好。两边偏好相同则留前片，避免双删。
-        if left_can_drop and (not right_can_drop or (right_prefers_keep and not left_prefers_keep)):
-            drop_left.add(i)
-        elif right_can_drop:
-            drop_right.add(j)
-
-    retained = [item for i, item in enumerate(previous) if i not in drop_left]
-    retained.extend(item for j, item in enumerate(current) if j not in drop_right)
-    # 同起点保留输入顺序，不重写时间戳。
-    return sorted(retained, key=itemgetter(1))
+    left_offset, left_keys = window(previous)
+    right_offset, right_keys = window(current)
+    cut = _handoff(previous, current, overlap_start, overlap_end)
+    result = []
+    p = q = 0
+    for i, j, i_end, j_end in _common_blocks(left_keys, right_keys):
+        i, i_end = i + left_offset, i_end + left_offset
+        j, j_end = j + right_offset, j_end + right_offset
+        result.extend(_merge_gap(previous[p:i], current[q:j]))
+        # 用块首尾实测起点的中心选择保留侧；偏好冲突时保留前片。
+        left_center = (previous[i][1] + previous[i_end - 1][1]) / 2
+        right_center = (current[j][1] + current[j_end - 1][1]) / 2
+        result.extend(current[j:j_end] if left_center >= cut and right_center >= cut else previous[i:i_end])
+        p, q = i_end, j_end
+    result.extend(_merge_gap(previous[p:], current[q:]))
+    return result
