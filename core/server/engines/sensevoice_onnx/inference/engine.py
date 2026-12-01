@@ -1,13 +1,11 @@
 import time
 import json
-from bisect import bisect_right
-from dataclasses import replace
-from itertools import accumulate
 from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 import sentencepiece as spm
 from typing import List
+from core.server.merger.overlap_merge import merge_overlapping_tokens
 from .audio import NumPyMelExtractor, load_audio
 from .encoder import SenseVoiceEncoder
 from .decoder import SenseVoiceDecoder
@@ -89,17 +87,16 @@ class SenseVoiceInference:
             chunk_lfr = lfr_feat[start:end]
             
             # 执行单段识别 (从 config 同步 Top-K)
-            offset_sec = (start * 6 * 0.01) # 1帧 = 0.06s
+            offset_sec = start * 6 / 100  # 1 帧 = 0.06s
             res = self._recognize_lfr(chunk_lfr, lid=lid, itn=itn, offset_sec=offset_sec, top_k=self.config.top_k)
-            all_results.append(res)
+            all_results.append((res, offset_sec, end * 6 / 100))
             
             # 如果已经到达末尾，跳出
             if end == len(lfr_feat):
                 break
                 
-        # 3. 结果流式拼接 (基于 SequenceMatcher)
-        # 如果只有一片结果，_merge_results 会直接返回原对象，保留完整耗时统计。
-        return self._merge_results(all_results, overlap)
+        # 3. 以实际 LFR 帧的交集拼接；单片仍原样返回，保留耗时统计。
+        return self._merge_results(all_results)
 
     def transcribe(self, audio_file: str, lid="auto", itn=True, chunk_size=40, overlap=5, start_second=None, duration=None):
         """运行完整转录流水线 (从文件加载音频)"""
@@ -154,91 +151,21 @@ class SenseVoiceInference:
             timings=Timings(frontend=0, encoder=t_encoder, decoder=t_decoder, radar=t_radar, integrate=t_integrate, total=t_total)
         )
 
-    def _merge_results(self, results_list: List[TranscriptionResult], overlap_sec: float):
-        """
-        基于 SequenceMatcher 的结果拼接算法
-        """
-        if not results_list: return None
-        if len(results_list) == 1: return results_list[0]
-        
-        import difflib
-        
-        merged_results = list(results_list[0].results)
-        
-        for i in range(1, len(results_list)):
-            new_res = results_list[i].results
-            if not new_res: continue
-            if not merged_results:
-                merged_results.extend(new_res)
-                continue
-            
-            # 1. 提取重叠文本进行比对
-            # 取旧结果末尾 2 倍 overlap 时间段内的内容
-            # 取新结果开头 2 倍 overlap 时间段内的内容
-            overlap_window = overlap_sec * 2.0
-            
-            last_time = merged_results[-1].start
-            prev_overlap_indices = [idx for idx, r in enumerate(merged_results) if r.start >= last_time - overlap_window]
-            new_overlap_indices = [idx for idx, r in enumerate(new_res) if r.start <= new_res[0].start + overlap_window]
-            
-            prev_overlap_text = "".join([merged_results[idx].text for idx in prev_overlap_indices])
-            new_overlap_text = "".join([new_res[idx].text for idx in new_overlap_indices])
-            
-            # 2. 寻找最长公共子序列
-            sm = difflib.SequenceMatcher(None, prev_overlap_text, new_overlap_text)
-            match = sm.find_longest_match(0, len(prev_overlap_text), 0, len(new_overlap_text))
-            
-            if match.size >= 1:
-                # 两侧 token 边界先投影到同一段匹配文本的字符坐标。
-                prev_edges = list(accumulate((len(merged_results[idx].text) for idx in prev_overlap_indices), initial=0))
-                new_edges = list(accumulate((len(new_res[idx].text) for idx in new_overlap_indices), initial=0))
-                midpoint = match.size // 2
-                shared_edges = (
-                    {edge - match.a for edge in prev_edges}
-                    & {edge - match.b for edge in new_edges}
-                )
-                shared_edges = [edge for edge in shared_edges if 0 <= edge <= match.size]
-                if shared_edges:
-                    # 优先选中点之后的最近共同边界，完整保留选中的 token 和时间。
-                    cut = min(shared_edges, key=lambda edge: (edge <= midpoint, abs(edge - midpoint)))
-                else:
-                    # 没有共同边界时，用左侧 token 末端（不越过匹配末端）切同一个字符位置。
-                    cut = min(prev_edges[bisect_right(prev_edges, match.a + midpoint)] - match.a, match.size)
+    def _merge_results(self, chunks: list[tuple[TranscriptionResult, float, float]]):
+        """根据实际分片边界进行时间交接，不截断识别 token。"""
+        if not chunks:
+            return None
+        if len(chunks) == 1:
+            return chunks[0][0]
 
-                prev_pos = bisect_right(prev_edges, match.a + cut) - 1
-                new_pos = bisect_right(new_edges, match.b + cut) - 1
-                prev_trim = match.a + cut - prev_edges[prev_pos]
-                new_trim = match.b + cut - new_edges[new_pos]
-                prev_idx = (prev_overlap_indices + [prev_overlap_indices[-1] + 1])[prev_pos]
-                new_idx = (new_overlap_indices + [new_overlap_indices[-1] + 1])[new_pos]
-                left = merged_results[:prev_idx]
-                right = new_res[new_idx:]
-                if prev_trim or new_trim:
-                    # 只调整裁出的片段；完整 token 的时间是拼接处的边界。
-                    earliest = left[-1].start if left else float("-inf")
-                    next_whole = int(new_trim > 0)
-                    latest = right[next_whole].start if next_whole < len(right) else float("inf")
-                    if prev_trim:
-                        token = merged_results[prev_idx]
-                        start = min(max(token.start, earliest), latest)
-                        left.append(replace(token, text=token.text[:prev_trim], start=start))
-                        earliest = start
-                    if new_trim:
-                        token = right[0]
-                        start = min(max(token.start, earliest), latest)
-                        right[0] = replace(token, text=token.text[new_trim:], start=start)
-                merged_results = left + right
-            else:
-                # 兜底：基于时间戳硬拼接
-                last_t = merged_results[-1].start
-                new_start_idx = 0
-                for idx, r in enumerate(new_res):
-                    if r.start > last_t:
-                        new_start_idx = idx
-                        break
-                else:
-                    new_start_idx = len(new_res)
-                merged_results.extend(new_res[new_start_idx:])
+        first, _, prev_end = chunks[0]
+        merged = [(r, r.start) for r in first.results]
+        for result, start, end in chunks[1:]:
+            merged = merge_overlapping_tokens(
+                merged, [(r, r.start) for r in result.results], start, min(prev_end, end),
+            )
+            prev_end = end
+        merged_results = [r for r, _ in merged]
         
         # 对合并结果做空格切分，让空格本身成为独立 token
         expanded_results = []
@@ -261,7 +188,7 @@ class SenseVoiceInference:
 
         # 汇聚所有分段中发现的热词并去重
         all_hotwords = []
-        for r in results_list:
+        for r, _, _ in chunks:
             all_hotwords.extend(r.hotwords)
         unique_hotwords = list(dict.fromkeys(all_hotwords)) # 保持插入顺序的去重
         

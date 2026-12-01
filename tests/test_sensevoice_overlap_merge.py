@@ -89,24 +89,52 @@ def test_single_chunk_result_passes_through_unchanged(sensevoice_modules):
     assert [r.start for r in result.results] == [0.0, 3.0, 5.0]
 
 
+@pytest.mark.parametrize("seconds", [41, 50, 80], ids=["short-tail", "two-chunks", "three-chunks"])
+def test_recognize_keeps_sentences_after_the_actual_overlap(sensevoice_modules, seconds):
+    engine = _engine(sensevoice_modules)
+    calls = []
+
+    def recognize_chunk(chunk_lfr, lid, itn, offset_sec, top_k):
+        calls.append(offset_sec)
+        if len(calls) == 1:
+            tokens = [("前片", 32.0), ("会", 38.25)]
+        elif len(calls) == 2:
+            tokens = [("后片重叠窗外整句", 40.2), ("会", 40.5)]
+            if seconds == 80:
+                tokens.append(("尾", 74.1))
+        else:
+            tokens = [("末片重叠窗外整句", 75.2), ("尾", 75.4)]
+        return _chunk_result(sensevoice_modules, tokens)
+
+    engine._recognize_lfr = recognize_chunk
+    result = engine.recognize(np.zeros(seconds * 16_000, dtype=np.float32))
+
+    assert calls == pytest.approx([0.0, 34.98, 69.96] if seconds == 80 else [0.0, 34.98])
+    kept = [(r.text, r.start) for r in result.results]
+    assert ("后片重叠窗外整句", 40.2) in kept, "Second chunk lost a sentence outside overlap"
+    if seconds == 80:
+        assert ("末片重叠窗外整句", 75.2) in kept, "Third chunk lost a sentence outside overlap"
+    assert result.text == "".join(r.text for r in result.results)
+
+
 @pytest.mark.parametrize("left, right, expected", [
     (
-        [("开始", 0.0), ("请确认", 3.0), ("结束", 5.0)],
-        [("请", 3.0), ("确", 3.06), ("认", 3.12), ("后续", 6.0)],
-        [("开始", 0.0), ("请确认", 3.0), ("后续", 6.0)],
+        [("开始", 0.0), ("请确认", 3.0), ("结束", 4.5)],
+        [("请", 3.0), ("确", 3.06), ("认", 3.12), ("后续", 4.5)],
+        [("开始", 0.0), ("请确认", 3.0), ("后续", 4.5)],
     ),
     (
         [("开始", 0.0), ("请", 3.0), ("确", 3.06), ("认", 3.12), ("结束", 5.0)],
         [("请确认", 3.0), ("后续", 6.0)],
-        [("开始", 0.0), ("请", 3.0), ("确", 3.06), ("认", 3.12), ("后续", 6.0)],
+        [("开始", 0.0), ("请确认", 3.0), ("后续", 6.0)],
     ),
     (
-        [("开始请", 0.0), ("确认结束", 3.0)],
+        [("开始请", 0.0), ("确认结束", 2.94)],
         [("请确", 3.0), ("认后", 3.12), ("续", 6.0)],
-        [("开始请", 0.0), ("确认", 3.0), ("后", 3.12), ("续", 6.0)],
+        [("开始请", 0.0), ("确认结束", 2.94), ("请确", 3.0), ("认后", 3.12), ("续", 6.0)],
     ),
-], ids=["left-whole", "right-whole", "no-shared-boundary"])
-def test_overlap_with_different_token_boundaries_keeps_one_copy(
+], ids=["left-whole", "right-whole", "preserve-outside-window"])
+def test_overlap_with_different_token_boundaries_keeps_whole_tokens(
     sensevoice_modules, left, right, expected,
 ):
     engine = _engine(sensevoice_modules)
@@ -118,25 +146,15 @@ def test_overlap_with_different_token_boundaries_keeps_one_copy(
     result = engine.recognize(
         np.zeros(96000, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
     )
-    assert result.text == "开始请确认后续"
+    assert result.text == "".join(text for text, _ in expected)
     assert [(r.text, r.start) for r in result.results] == expected
 
 
-@pytest.mark.parametrize("left, right, suffix_latest", [
-    (
-        [("好，", 0.0), ("明天", 3.12)],
-        [("天见", 3.0), ("！", 3.24)],
-        3.24,
-    ),
-    (
-        [("好，", 0.0), ("明天再说", 3.24)],
-        [("天", 3.0), ("见", 3.12), ("！", 3.24)],
-        3.12,  # 「见」是完整 token，时间不变。
-    ),
-], ids=["trimmed-right", "trimmed-left"])
-def test_single_character_overlap_keeps_times_in_order(
-    sensevoice_modules, left, right, suffix_latest,
-):
+@pytest.mark.parametrize("left, right", [
+    ([("好，", 0.0), ("明天", 2.94)], [("天见", 3.0), ("！", 3.24)]),
+    ([("好，", 0.0), ("明天再说", 3.24)], [("天见", 6.0), ("！", 6.0)]),
+], ids=["left-before-window", "right-at-window-end"])
+def test_single_character_overlap_keeps_times_in_order(sensevoice_modules, left, right):
     engine = _engine(sensevoice_modules)
 
     def recognize_chunk(chunk_lfr, lid, itn, offset_sec, top_k):
@@ -147,11 +165,7 @@ def test_single_character_overlap_keeps_times_in_order(
         np.zeros(96000, dtype=np.float32), chunk_size=CHUNK_SIZE, overlap=OVERLAP,
     )
 
-    assert result.text == "好，明天见！"
-    assert [r.text for r in result.results] == ["好，", "明天", "见", "！"]
+    assert result.text == "".join(text for text, _ in left + right)
+    assert [(r.text, r.start) for r in result.results] == left + right
     starts = [r.start for r in result.results]
-    assert starts[0] == 0.0
-    assert starts[1] == 3.12
-    assert 3.12 <= starts[2] <= suffix_latest
-    assert starts[3] == 3.24
     assert starts == sorted(starts)
