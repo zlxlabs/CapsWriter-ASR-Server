@@ -17,7 +17,7 @@ def test_zero_overlap_appends_tokens_even_at_close_boundary(new_tokens):
     assert timestamps == [4.5, 4.95, 5.0, 5.04]
 
 
-def test_merge_keeps_space_when_cut_splits_multi_character_token():
+def test_time_handoff_keeps_space_in_whole_multi_character_token():
     prev_tokens = [
         "hairpiece", "?", " ", "Wait", ",", " ", "does", " ",
         "he", " ", "eat", " ", "chalk", "?",
@@ -27,14 +27,15 @@ def test_merge_keeps_space_when_cut_splits_multi_character_token():
         "chalk", "? ", "Just", " ", "'", "cause", " ", "I", " ",
         "don", "'", "t",
     ]
-    prev_timestamps = [float(i) for i in range(len(prev_tokens))]
-    new_timestamps = [i * 0.1 for i in range(len(new_tokens))]
+    prev_timestamps = [58, 58.5, 59, 60, 60, 60, 60.5, 60.5, 61, 61, 61.5, 61.5, 62, 62.5]
+    new_timestamps = [t - 60 for t in prev_timestamps[3:]] + [4 + i * 0.1 for i in range(10)]
 
-    tokens, _ = merge_tokens_by_sequence_matcher(
+    tokens, timestamps = merge_tokens_by_sequence_matcher(
         prev_tokens, prev_timestamps, new_tokens, new_timestamps,
         offset=60.0, overlap=4.0,
     )
 
-    merged_text = "".join(tokens)
-    assert "chalk? Just" in merged_text
+    assert tokens == prev_tokens[:12] + new_tokens[9:]
+    assert timestamps == prev_timestamps[:12] + [60 + t for t in new_timestamps[9:]]
+    assert "chalk? Just" in "".join(tokens)
     assert tokens.count("chalk") == 1

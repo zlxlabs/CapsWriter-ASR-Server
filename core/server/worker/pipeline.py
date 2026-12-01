@@ -32,6 +32,10 @@ from core.server.merger import (
 )
 
 
+def _normalize_display(text: str) -> str:
+    return re.sub(r'\s+', ' ', text.replace('@@', '').strip())
+
+
 class TaskPipeline:
     """
     语音识别处理流水线
@@ -47,16 +51,13 @@ class TaskPipeline:
         self.formatter = TextFormatter(punc_model)
         self.state = state or WorkerState()
 
-    def _process_simple_merge(self, result: Result, stream_result_text: str, overlap: float) -> None:
+    def _process_simple_merge(self, result: Result, segment_text: str, overlap: float) -> None:
         """处理简单文本拼接，仅对有重叠的片段去重。"""
-        segment_text = stream_result_text.replace('@@', '').strip()
-        segment_text = re.sub(r'\s+', ' ', segment_text)
-
         prev_len = len(result.text)
         if overlap == 0:
             result.text += segment_text
         else:
-            result.text = merge_by_text(result.text, segment_text)
+            result.text = merge_by_text(result.text, segment_text, overlap)
         added_chars = len(result.text) - prev_len
 
         logger.debug(f"简单拼接: +{added_chars} 字符, 片段={len(segment_text)}, 总={len(result.text)}")
@@ -100,11 +101,10 @@ class TaskPipeline:
             result.time_start, result.time_submit = task.time_start, task.time_submit
             result.time_complete = time.time()
 
-            # 4. 路径 A: 简单文本拼接 (主要用于实时回显)
+            # 4. 读取引擎文本；有时间戳时在 token 交接后生成回显。
             asr_raw_text = stream.result.text
             logger.info(f'模型输出：{asr_raw_text}')
             console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
-            self._process_simple_merge(result, asr_raw_text, task.overlap)
 
             # 5. 路径 B: 对齐增强 (仅针对文件任务)
             # 门控：仅在“文件任务”且“引擎不支持时间戳”时，才调用外部 Aligner
@@ -133,18 +133,33 @@ class TaskPipeline:
             # 6. 精确 Token 级拼接 (即便没有对齐器，原生支持时间戳的模型也会走这里)
             new_tokens = process_tokens_safely(stream.result.tokens)
             new_timestamps = list(stream.result.timestamps)
-            
+            had_tokens = bool(result.tokens)
+            overlap_samples = min(round(task.overlap * task.samplerate), len(samples))
+            overlap = overlap_samples / task.samplerate
+
             result.tokens, result.timestamps = merge_tokens_by_sequence_matcher(
                 prev_tokens=result.tokens,
                 prev_timestamps=result.timestamps,
                 new_tokens=new_tokens,
                 new_timestamps=new_timestamps,
                 offset=task.offset,
-                overlap=task.overlap,
+                overlap=overlap,
             )
-            
-            # 7. 生成精确文本结果 (text_accu)
+
+            # 7. 回显与字幕共用保留的 token，但不能用 token 覆盖未映射的引擎正文。
+            display_text = _normalize_display(asr_raw_text)
+            timed_display = (
+                overlap > 0 and had_tokens and bool(new_tokens)
+                and result.text == _normalize_display(result.text_accu)
+                and display_text == _normalize_display(tokens_to_text(new_tokens))
+            )
             result.text_accu = tokens_to_text(result.tokens)
+            if timed_display:
+                result.text = _normalize_display(result.text_accu)
+            else:
+                # 纯文本才做端点匹配；部分文本不能对齐时不裁回显。
+                text_overlap = overlap if not had_tokens and not new_tokens else 0.0
+                self._process_simple_merge(result, display_text, text_overlap)
 
             # 8. 最终阶段处理 (任务结束时的格式化)
             if not task.is_final:
