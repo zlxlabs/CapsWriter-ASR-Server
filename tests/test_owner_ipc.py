@@ -64,6 +64,10 @@ class ObservingQueue:
             })
         return task
 
+    def get_nowait(self):
+        # drain_queue 缓冲非空时走 get_nowait（卡 1），转发语义与 get 一致
+        return self.get(block=False)
+
 
 def run_owner_worker(queue_in, queue_out, sockets_id, active_http_jobs, observed):
     handler = TaskHandler(

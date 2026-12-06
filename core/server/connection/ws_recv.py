@@ -233,8 +233,8 @@ async def _consume_compressed_pcm(websocket, msg, cache, app) -> bool:
     async for pcm in cache.decoder.pcm_chunks():
         note_ws_progress(app.state, key, PROGRESS_DECODE)
         data = pcm.astype('<f4', copy=False).tobytes()
-        cache.chunks += data
-        cache.byte_count += len(data)
+        # 走 append 增量扩展内部缓冲，避免经 chunks property 快照来回复制
+        cache.append(data)
         record = app.state.tasks[key]
         record.samples_total = cache.byte_count // AudioFormat.BYTES_PER_SAMPLE
         _check_task_duration(record.samples_total)
@@ -352,8 +352,8 @@ async def message_handler(websocket, msg: AudioMessage, cache: AudioCache, app) 
             data = pcm.astype('<f4', copy=False).tobytes()
         samples = len(data) // AudioFormat.BYTES_PER_SAMPLE
         _check_task_duration(cache.byte_count // AudioFormat.BYTES_PER_SAMPLE + samples)
-        cache.chunks += data
-        cache.byte_count += len(data)
+        # 走 append 增量扩展内部缓冲，避免经 chunks property 快照来回复制
+        cache.append(data)
         record.samples_total = cache.byte_count // AudioFormat.BYTES_PER_SAMPLE
         if not msg.is_final:
             if msg.source == 'mic':
