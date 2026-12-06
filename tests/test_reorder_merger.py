@@ -210,6 +210,32 @@ async def test_invalid_seq_seals_with_reorder_invalid_seq(shape):
 
 
 @pytest.mark.asyncio
+async def test_final_lower_than_buffered_later_seq_seals_immediately():
+    """逆序越界：先收 seq=3 非 final 缓冲，后收 seq=2 final 立即封口清缓冲。
+
+    final 序号小于已缓冲的更晚段号说明上游流序错乱；若不封口，final 会永远
+    等不到 0..1 前缀而把任务悬挂到段超时。
+    """
+    merger = ReorderMerger()
+    try:
+        assert await merger.ingest(_segment(3, text="丁")) == []
+        assert merger._entries[KEY].buffered.keys() == {3}
+
+        ready = await merger.ingest(_segment(2, text="丙", is_final=True))
+        assert len(ready) == 1
+        error = ready[0]
+        assert error.error_code == "inference_failed"
+        assert error.error_message.startswith("REORDER_INVALID_SEQ"), error
+        assert error.seq_no == 2
+        assert error.is_final is False
+        # 封口：缓冲被清空，迟到段全部丢弃
+        assert merger._entries == {}
+        assert await merger.ingest(_segment(4, text="戊", is_final=True)) == []
+    finally:
+        merger.close()
+
+
+@pytest.mark.asyncio
 async def test_empty_eof_and_short_tail_finalize_accumulated_content():
     """空 EOF / 短尾 final：只更新时序并收尾累计内容，不计重复时长。"""
     merger = ReorderMerger()

@@ -47,12 +47,19 @@ def test_worker_emits_model_loaded_signal_with_aligner(aligner_status):
     output = RecordingQueue()
     worker = RecognizerWorker.__new__(RecognizerWorker)
     worker._setup_environment = lambda: None
+    load_calls = []
+
+    def load(*, load_punc: bool = True):
+        # 卡 3：worker 不加载外置标点，必须以 load_punc=False 调用
+        load_calls.append(load_punc)
+
     worker.loader = SimpleNamespace(
-        load=lambda: None,
+        load=load,
         recognizer=object(),
         punc_model=None,
         aligner=None,
         aligner_status=aligner_status,
+        needs_punc=False,
     )
     worker.handler = SimpleNamespace(
         queue_out=output,
@@ -61,7 +68,10 @@ def test_worker_emits_model_loaded_signal_with_aligner(aligner_status):
 
     worker.initialize()
 
-    assert output.messages == [{"loaded": True, "aligner": aligner_status}]
+    assert load_calls == [False]
+    assert output.messages == [
+        {"loaded": True, "aligner": aligner_status, "needs_punc": False}
+    ]
 
 
 def test_health_payload_reports_unavailable_when_worker_is_dead():

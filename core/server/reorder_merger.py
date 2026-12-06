@@ -97,6 +97,12 @@ class ReorderMerger:
                 and seg.seq_no != entry.final_seq
             )
             or (entry.final_seq is not None and seg.seq_no > entry.final_seq)
+            # 逆序越界：final 序号小于已缓冲的更晚段号，说明流序错乱（如先收
+            # seq=3 非 final 后收 seq=2 final），立即封口清缓冲
+            or (
+                seg.is_final
+                and any(buffered_seq > seg.seq_no for buffered_seq in entry.buffered)
+            )
         ):
             self._seal(key)
             return [self._error_result(
