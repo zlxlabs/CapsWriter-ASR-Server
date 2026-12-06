@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.server.schema import Result, Task
+from core.server.schema import Result, SegmentResult, Task
 from core.server.state import (
     ServerState,
     TaskLifecycle,
@@ -19,6 +19,7 @@ from core.server.state import (
     begin_task,
     make_task_key,
     register_http_job,
+    register_segment_submission,
     release_terminal_task,
     task_key_from_result,
     transition_terminal,
@@ -27,7 +28,7 @@ from core.server.connection.ws_send import ws_send
 from core.server.worker.pipeline import TaskPipeline
 from core.server.worker.task_handler import TaskHandler
 from tests.harness.fake_engine import ProgrammableFakeEngine
-from tests.harness.worker import result_payload
+from tests.harness.worker import result_payload, segment_payload
 
 # 大于管道容量（Linux 默认 64KiB、上限通常 1MiB），保证 feeder 线程在父进程
 # 读取前一直阻塞在管道写入上，后续 put 的 Result 只进内存缓冲、尚未序列化。
@@ -90,25 +91,13 @@ def run_backlog_worker(queue_in, queue_out, sockets_id, control):
     queue_out.put(_BACKLOG_FILLER)
     real_put = queue_out.put
     published = 0
-    source_lists = None
 
     def gating_put(obj, *args, **kwargs):
-        nonlocal published, source_lists
+        nonlocal published
         outcome = real_put(obj, *args, **kwargs)
-        if isinstance(obj, Result):
+        if isinstance(obj, SegmentResult):
             published += 1
-            if published == 1:
-                # 留住首段发布时刻会话的两个源列表引用。pipeline 处理后续段
-                # 时给会话赋新列表，若发布对象漏拷贝列表就仍引用这两个旧列表。
-                key = task_key_from_result(obj)
-                session_result = handler.state.sessions[key].result
-                source_lists = (session_result.tokens, session_result.timestamps)
-            elif published == 2:
-                # 末段交付后、开闸前就地改写源列表：发布对象若与会话共享列表
-                # 引用，父端第一条反序列化结果即被污染；快照拷贝了列表则免疫。
-                tokens_src, timestamps_src = source_lists
-                tokens_src.append("MUTATED")
-                timestamps_src.append(-1.0)
+            if published == 2:
                 # 事件闸：两段结果均已交付队列（但不保证已序列化）后
                 # 通知父进程开始读取，不依赖 sleep。
                 control.put("done")
@@ -118,7 +107,7 @@ def run_backlog_worker(queue_in, queue_out, sockets_id, control):
     handler.loop()
 
 
-def make_mic_segment(data: bytes, *, offset: float, is_final: bool) -> Task:
+def make_mic_segment(data: bytes, *, offset: float, is_final: bool, seq_no: int = 0) -> Task:
     """足长（>=1600 采样点）麦克风片段，保证走真实推理与合并路径。"""
     return Task(
         type="mic",
@@ -130,12 +119,13 @@ def make_mic_segment(data: bytes, *, offset: float, is_final: bool) -> Task:
         is_final=is_final,
         time_start=2.0,
         time_submit=3.0,
+        seq_no=seq_no,
     )
 
 
-def wire_snapshot(result) -> dict:
-    """线上负载快照：跨线语义字段原样拷贝，排除墙钟字段 time_complete。"""
-    payload = result_payload(result)
+def wire_segment_snapshot(segment) -> dict:
+    """单段增量线上负载快照：排除墙钟字段 time_complete。"""
+    payload = segment_payload(segment)
     payload.pop("time_complete")
     return payload
 
@@ -265,23 +255,22 @@ def test_http_owner_gate_crosses_real_queue(active):
         manager.shutdown()
 
 
-def test_result_snapshot_survives_queue_backlog():
-    """积压下连续两次发布：父进程反序列化出的第一条必须保持发布时内容。
+def test_segment_snapshot_survives_queue_backlog():
+    """积压下连续两次发布：父进程反序列化出的每条 SegmentResult 保持发布时内容。
 
-    会话累计 Result 被 pipeline 就地改写；若 put 交付的是同一引用，feeder
-    延迟序列化后两条消息都会变成 final 状态。事件闸（control 队列）保证
+    两段均经真实 multiprocessing 队列（feeder 线程异步序列化）；事件闸保证
     父进程只在两段都交付后才开始读取，不依赖 sleep。
     """
     # 首段采样全 0、次段首采样 1.0：假引擎把首采样编进正文，两段内容可区分。
     silence = b"\x00" * (4 * 16000)
     marked = b"\x00\x00\x80?" + b"\x00" * (4 * 16000 - 4)
-    task1 = make_mic_segment(silence, offset=0.0, is_final=False)
-    task2 = make_mic_segment(marked, offset=1.0, is_final=True)
+    task1 = make_mic_segment(silence, offset=0.0, is_final=False, seq_no=0)
+    task2 = make_mic_segment(marked, offset=1.0, is_final=True, seq_no=1)
 
     # 进程内同步参考运行：同代码同输入逐步快照，给出发布时刻的期望负载。
     reference = TaskPipeline(TimestampFakeEngine(), None, None, WorkerState())
-    expected_first = wire_snapshot(reference.process(task1))
-    expected_second = wire_snapshot(reference.process(task2))
+    expected_first = wire_segment_snapshot(reference.process_segment(task1))
+    expected_second = wire_segment_snapshot(reference.process_segment(task2))
     assert expected_first["is_final"] is False
     assert expected_second["is_final"] is True
     assert expected_first != expected_second
@@ -306,18 +295,18 @@ def test_result_snapshot_survives_queue_backlog():
         first = outgoing.get(timeout=30)
         second = outgoing.get(timeout=30)
 
-        actual_first = wire_snapshot(first)
-        actual_second = wire_snapshot(second)
-        # final 唯一：第一条仍是发布时的中间结果，不被后续段改写成 final。
+        actual_first = wire_segment_snapshot(first)
+        actual_second = wire_segment_snapshot(second)
+        # final 唯一：第一条仍是发布时的中间段，不被后续段改写成 final。
         assert actual_first["is_final"] is False
         assert actual_second["is_final"] is True
-        # 列表独立性分字段锁：夹具已在开闸前就地改写会话源列表，发布对象
-        # 漏拷贝哪项列表，对应断言即变红。
-        assert actual_first["tokens"] == expected_first["tokens"]
-        assert actual_first["timestamps"] == expected_first["timestamps"]
         assert actual_first == expected_first
         assert actual_second == expected_second
         assert first.time_complete <= second.time_complete
+        # 增量边界：每段只携带本段自身 token（跨进程序列化后仍不合并）
+        assert actual_first["seq_no"] == 0
+        assert actual_second["seq_no"] == 1
+        assert actual_second["tokens"] == expected_second["tokens"]
 
         # 断言完成后才让子进程收哨兵退出：提前送 None 会被 drain 批量吞掉，
         # 导致缓冲中的两段永远不被处理。
@@ -335,6 +324,86 @@ def test_result_snapshot_survives_queue_backlog():
         incoming.close()
         outgoing.close()
         control.close()
+        manager.shutdown()
+
+
+def run_recording_incremental_worker(queue_in, queue_out, sockets_id, received):
+    """三段任务的真实 TaskHandler 子进程：逐条记录真实发出的 SegmentResult。"""
+    handler = TaskHandler(queue_in, queue_out, sockets_id, WorkerState())
+    handler.set_engine(TimestampFakeEngine())
+    real_put = queue_out.put
+
+    def recording_put(item, *args, **kwargs):
+        if isinstance(item, SegmentResult):
+            received.append({"event": "segment", **segment_payload(item)})
+        return real_put(item, *args, **kwargs)
+
+    queue_out.put = recording_put
+    handler.loop()
+
+
+@pytest.mark.asyncio
+async def test_third_segment_payload_carries_only_its_own_tokens():
+    """增量 IPC：三段任务中第 3 段回传的 SegmentResult.tokens 仅为第 3 段自身 token。
+
+    旧协议在子进程累计整篇（第 3 段回传全篇 token，随段数二次方膨胀）；
+    新协议每段只回传本段增量。经真实 spawn 子进程 + 真实 Queue 序列化验证。
+    """
+    segments = [
+        make_mic_segment(
+            b"\x00" * (4 * 16000),
+            offset=float(offset),
+            is_final=(offset == 2.0),
+            seq_no=index,
+        )
+        for index, offset in enumerate((0.0, 1.0, 2.0))
+    ]
+    reference = TaskPipeline(TimestampFakeEngine(), None, None, WorkerState())
+    expected = [wire_segment_snapshot(reference.process_segment(task)) for task in segments]
+
+    ctx = multiprocessing.get_context("spawn")
+    manager = ctx.Manager()
+    incoming = ctx.Queue()
+    outgoing = ctx.Queue()
+    sockets_id = manager.list(["socket-1"])
+    received = manager.list()
+    process = ctx.Process(
+        target=run_recording_incremental_worker,
+        args=(incoming, outgoing, sockets_id, received),
+        daemon=True,
+    )
+    try:
+        process.start()
+        for task in segments:
+            incoming.put(task)
+        deadline = asyncio.get_running_loop().time() + 30
+        while len(received) < 3:
+            assert asyncio.get_running_loop().time() < deadline, list(received)
+            await asyncio.sleep(0.05)
+
+        payloads = [
+            {key: value for key, value in entry.items() if key != "event"}
+            for entry in received if entry["event"] == "segment"
+        ]
+        assert [entry["seq_no"] for entry in payloads] == [0, 1, 2]
+        for index, payload in enumerate(payloads):
+            expected_entry = expected[index]
+            payload.pop("time_complete")
+            # 核心断言：第 3 段只带自己那段 token（["x"]），不是累计的全篇
+            assert payload["tokens"] == expected_entry["tokens"] == ["x"], (
+                f"第 {index} 段载荷不是单段增量: {payload!r}"
+            )
+            assert payload == expected_entry
+
+        incoming.put(None)
+        process.join(10)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+        incoming.close()
+        outgoing.close()
         manager.shutdown()
 
 

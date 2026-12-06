@@ -8,7 +8,6 @@
 from __future__ import annotations
 import asyncio
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing import Queue, Process
 from multiprocessing.managers import ListProxy
@@ -218,7 +217,12 @@ class ServerState:
     # 它，而不是只关 socket：关 socket 解不开解码阶段的互等，会留下泄漏的
     # 协程与 ffmpeg 子进程。
     handler_tasks: Dict[str, asyncio.Task] = field(default_factory=dict)
-    pending_segments: Dict[TaskKey, deque] = field(default_factory=dict)
+    # (TaskKey, seq_no) 在途段：seq_no -> submitted_at（兼容旧单测手造的 deque 夹具）
+    pending_segments: Dict[TaskKey, dict] = field(default_factory=dict)
+    # 父进程单份外置标点模型（ProcessManager 按就绪负载 needs_punc 按需加载）
+    punc_model: object = None
+    # 父进程有序重排合并器（ws_send 启动时按需创建；测试骨架可预置）
+    reorder_merger: object = None
     # HTTP runner 注册的稳定 job_id；由 Manager().list() 跨进程共享。
     active_http_jobs: Optional[ListProxy] = None
     # E3 注入持久结果消费者；E1 不实现其存储语义。
@@ -308,6 +312,8 @@ def ensure_server_runtime(state) -> None:
         'active_http_jobs': None,
         'http_result_sink': None,
         'http_active_job_counter': None,
+        'punc_model': None,
+        'reorder_merger': None,
     }
     for name, value in defaults.items():
         if not hasattr(state, name):
@@ -341,7 +347,10 @@ def begin_task(state, key: TaskKey, max_inflight_segments: int = 4) -> None:
     )
     if owner_kind == 'ws':
         state.connection_tasks[owner_id] = key
-    state.pending_segments[key] = deque()
+    state.pending_segments[key] = {}
+    merger = getattr(state, 'reorder_merger', None)
+    if merger is not None:
+        merger.drop_task(key)
 
 
 def register_http_job(state, job_id: str) -> None:
@@ -387,6 +396,9 @@ def transition_terminal(state, key: TaskKey, status: str, code: str | None = Non
         if key[2] in state.active_http_jobs:
             state.active_http_jobs.remove(key[2])
     state.pending_segments.pop(key, None)
+    merger = getattr(state, 'reorder_merger', None)
+    if merger is not None:
+        merger.drop_task(key)
     from . import logger
     logger.info(
         f"task_end owner_kind={key[0]} owner={key[1]} task={key[2]} "
@@ -419,23 +431,39 @@ def set_ws_phase(state, key: TaskKey, phase: str) -> None:
         record.phase = phase
 
 
-def register_segment_submission(state, key: TaskKey, submitted_at: float) -> None:
+def register_segment_submission(state, key: TaskKey, submitted_at: float,
+                                seq_no: Optional[int] = None) -> None:
+    """登记一个在途段：dict 按 seq_no 精确登记（无 seq_no 时退化为顺序键），
+    兼容旧单测手动塞入的 deque 夹具。"""
     ensure_server_runtime(state)
-    state.pending_segments.setdefault(key, deque()).append(submitted_at)
+    pending = state.pending_segments.setdefault(key, {})
+    if isinstance(pending, dict):
+        pending[seq_no if seq_no is not None else len(pending)] = submitted_at
+    else:
+        pending.append(submitted_at)
     if key[0] == 'ws':
         note_ws_progress(state, key, PROGRESS_SUBMIT)
 
 
-def acknowledge_segment_result(state, key: TaskKey) -> None:
+def acknowledge_segment_result(state, key: TaskKey, seq_no: Optional[int] = None) -> None:
+    """确认一个在途段：dict 优先按 seq_no 精确弹出（无 seq_no 时弹最早一段），
+    命中后才释放在途名额；deque 夹具保持 popleft() 兼容。"""
     ensure_server_runtime(state)
     pending = state.pending_segments.get(key)
     if pending:
-        pending.popleft()
-        record = state.tasks.get(key)
-        if record is not None and record.segment_slots is not None:
-            record.segment_slots.release()
-        if not pending:
-            state.pending_segments.pop(key, None)
+        if isinstance(pending, dict):
+            if seq_no is not None:
+                hit = pending.pop(seq_no, None)
+            else:
+                hit = pending.pop(min(pending)) if pending else None
+        else:
+            hit = pending.popleft()
+        if hit is not None:
+            record = state.tasks.get(key)
+            if record is not None and record.segment_slots is not None:
+                record.segment_slots.release()
+            if not pending:
+                state.pending_segments.pop(key, None)
     if key[0] == 'ws':
         note_ws_progress(state, key, PROGRESS_RESULT)
 

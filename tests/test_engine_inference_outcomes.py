@@ -1,5 +1,6 @@
 """实测 GGUF 已知失败跨 worker 进程边界的发布结果，不需要模型文件。"""
 
+import asyncio
 import ctypes
 import multiprocessing as mp
 import queue
@@ -12,7 +13,9 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from core.server.schema import Result, Task
+from config_server import ServerConfig
+from core.server.reorder_merger import ReorderMerger
+from core.server.schema import SegmentResult, Task
 from tests import test_llama_binding as binding_fixture
 
 
@@ -206,6 +209,16 @@ def _task(task_id, kind, *, final=True, samples=16000, offset=0.0):
     )
 
 
+def _merge_final(segment):
+    """经真实父进程 ReorderMerger 合并单段 final，验证既有最终 Result 契约。"""
+    merger = ReorderMerger()
+    try:
+        (final,) = asyncio.run(merger.ingest(segment))
+    finally:
+        merger.close()
+    return final
+
+
 @pytest.mark.parametrize(
     "name,attempt,count,message",
     [
@@ -217,7 +230,9 @@ def _task(task_id, kind, *, final=True, samples=16000, offset=0.0):
     ],
     ids=["fun-exhaust", "fun-token", "qwen-prefill", "qwen-token", "qwen-exhaust"],
 )
-def test_known_failure_is_not_published_as_final(name, attempt, count, message):
+def test_known_failure_is_not_published_as_final(name, attempt, count, message, monkeypatch):
+    monkeypatch.setattr(ServerConfig, "format_num", False)
+    monkeypatch.setattr(ServerConfig, "format_spell", False)
     # 文件用 FunASR 原生时间戳；Qwen 用麦克风路径，不引入外挂对齐器。
     kind = "file" if name == "fun" else "mic"
     late_eof = name == "fun" and attempt == "exhaust"
@@ -229,29 +244,36 @@ def test_known_failure_is_not_published_as_final(name, attempt, count, message):
     with _child(_worker, name, attempts) as (queue_in, queue_out):
         queue_in.put(_task("bad", kind, final=not late_eof, offset=1.0 if late_eof else 0.0))
         error = queue_out.get(timeout=10)
-        assert isinstance(error, Result)
+        # 卡 3：worker 回传无状态单段 SegmentResult，不再产出全量正文
+        assert isinstance(error, SegmentResult)
         assert (error.task_id, error.socket_id, error.type, error.owner_kind) == (
             "bad", "socket", kind, "ws",
         )
         assert error.error_code == "inference_failed", error
         assert error.is_final is False
         assert f"RuntimeError: {message}" in error.error_message
-        assert (error.text, error.text_accu, error.tokens, error.timestamps) == ("", "", [], [])
+        assert (error.raw_text, error.tokens, error.timestamps) == ("", [], [])
 
         if late_eof:
             # 在父端实际收到失败后才入队 EOF；后续正常任务的结果标记 EOF 已被消费。
             assert "offset=1.000s" in error.error_message
             queue_in.put(_task("bad", kind, samples=0, offset=2.0))
         queue_in.put(_task("good", kind))
-        good = queue_out.get(timeout=10)
-        assert good.task_id == "good", good
+        good_segment = queue_out.get(timeout=10)
+        assert isinstance(good_segment, SegmentResult)
+        assert good_segment.task_id == "good", good_segment
+        assert good_segment.is_final is True and not good_segment.error_code
+        # good/silent 经真实 ReorderMerger 合并验证最终 Result 既有契约不回退
+        good = _merge_final(good_segment)
         assert good.is_final is True and not good.error_code
         assert good.text == good.text_accu == "".join(good.tokens) == TRANSCRIPT
         assert len(good.timestamps) == len(good.tokens) > 0
 
         queue_in.put(_task("silent", kind))
-        silent = queue_out.get(timeout=10)
-        assert silent.task_id == "silent"
+        silent_segment = queue_out.get(timeout=10)
+        assert silent_segment.task_id == "silent"
+        assert silent_segment.is_final is True and not silent_segment.error_code
+        silent = _merge_final(silent_segment)
         assert silent.is_final is True and not silent.error_code
         assert (silent.text, silent.text_accu, silent.tokens, silent.timestamps) == ("", "", [], [])
 

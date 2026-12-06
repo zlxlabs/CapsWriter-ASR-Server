@@ -29,6 +29,7 @@ class Task:
         time_start: 录音/音频开始时间戳
         time_submit: 任务提交时间戳
         samplerate: 采样率，默认 16000 Hz
+        seq_no: 任务内单调递增段序号（0 起），父进程 ReorderMerger 按它有序重排
     """
     type: str
     data: bytes
@@ -44,6 +45,7 @@ class Task:
     samplerate: int = 16000
     command: str = ''           # 特殊命令，如 'gpu_boost' / 'gpu_unboost'
     owner_kind: str = 'ws'
+    seq_no: int = 0
 
 
 @dataclass
@@ -69,6 +71,7 @@ class Result:
         timestamps: 字级时间戳列表（秒）
         
         is_final: 是否已完成所有片段识别
+        seq_no: 该结果对应的段序号；非负整数时父进程按它精确确认在途段
     """
     task_id: str
     socket_id: str
@@ -88,6 +91,48 @@ class Result:
     timestamps: List[float] = field(default_factory=list)
     
     is_final: bool = False
+    error_code: str = ''
+    error_message: str = ''
+    owner_kind: str = 'ws'
+    seq_no: Optional[int] = None
+
+
+@dataclass
+class SegmentResult:
+    """
+    单段增量识别结果
+
+    Worker 侧无状态推理的回传载荷：只携带本段自身的 tokens/timestamps 与
+    原始文本，不再在子进程累计整篇内容；跨段有序合并与最终格式化由父进程
+    ReorderMerger 完成。
+
+    Attributes:
+        task_id / socket_id / type / owner_kind: 与 Task 对应的归属字段
+        seq_no: 任务内单调递增段序号（与 Task.seq_no 对应）
+        offset / overlap: 本段偏移与（扣除实际采样数后的）有效重叠秒数
+        duration_delta: 本段对总时长的增量贡献（秒）
+        time_start / time_submit / time_complete: 本段时序字段
+        raw_text: 引擎本段原始输出文本（未拼接、未格式化）
+        tokens / timestamps: 本段自身 token 与时间戳（独立拷贝）
+        is_final: 仅在输入流末段置 True（父进程据此确定 final_seq）
+        skipped_empty: 本段空/过短被跳过推理
+        error_code / error_message: 本段推理失败时的错误信息
+    """
+    task_id: str
+    socket_id: str
+    type: str
+    seq_no: int = 0
+    offset: float = 0.0
+    overlap: float = 0.0
+    duration_delta: float = 0.0
+    time_start: float = 0.0
+    time_submit: float = 0.0
+    time_complete: float = 0.0
+    raw_text: str = ''
+    tokens: List[str] = field(default_factory=list)
+    timestamps: List[float] = field(default_factory=list)
+    is_final: bool = False
+    skipped_empty: bool = False
     error_code: str = ''
     error_message: str = ''
     owner_kind: str = 'ws'

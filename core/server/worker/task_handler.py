@@ -9,12 +9,11 @@
 """
 
 from collections import OrderedDict, deque
-from dataclasses import replace
 from multiprocessing import Queue
 from multiprocessing.managers import ListProxy
 import queue
 from .pipeline import TaskPipeline
-from ..schema import Result
+from ..schema import SegmentResult
 from ..state import TaskKey, WorkerState, task_key_from_task
 from .gpu_boost import GpuBoostManager
 from . import logger
@@ -22,23 +21,16 @@ from config_server import ServerConfig as Config
 
 
 class TaskBuffer:
-    """按 task_id 分组缓冲，支持跨 session 轮转出队。"""
+    """按 task_id 分组缓冲，支持跨任务轮转出队（无状态：不预创建跨段会话）。"""
     def __init__(self, state: WorkerState):
         self.state = state
         self._buffers: OrderedDict[tuple[str, str], deque] = OrderedDict()
 
     def enqueue(self, task):
-        """将任务放入对应 task_id 的缓冲尾部（同 session 内 FIFO）。
-        首次遇到新 task_id 时预创建 session。"""
+        """将任务放入对应 task_id 的缓冲尾部（同任务内 FIFO）。"""
         key = task_key_from_task(task)
         if key not in self._buffers:
             self._buffers[key] = deque()
-            self.state.get_session(
-                task.task_id,
-                task.socket_id,
-                task.type,
-                task.owner_kind,
-            )
         self._buffers[key].append(task)
 
     def pop(self):
@@ -60,11 +52,11 @@ class TaskBuffer:
 
         return task
 
-    def cleanup_tasks(self):
-        """清理已断开连接的 session 的缓冲任务。"""
+    def cleanup_tasks(self, active_checker) -> None:
+        """按活跃 owner 清理缓冲任务（worker 无状态后不再有 session 可查）。"""
         for key in list(self._buffers):
-            if key not in self.state.sessions:
-                logger.debug(f"清理断开连接的 session: {key[1][:8]}")
+            if not active_checker(key):
+                logger.debug(f"清理非活跃 owner 的缓冲任务: {key[1][:8]}")
                 del self._buffers[key]
 
     def discard(self, key):
@@ -159,7 +151,7 @@ class TaskHandler:
     def cleanup(self):
         """清理失活 owner 的缓冲任务和 session。"""
         self.state.cleanup_sessions(self.sockets_id, self.active_http_jobs)
-        self.buffer.cleanup_tasks()
+        self.buffer.cleanup_tasks(self._owner_is_active)
         self.failed_tasks = {
             key for key in self.failed_tasks if self._owner_is_active(key)
         }
@@ -186,20 +178,20 @@ class TaskHandler:
         self.gpu_boost.handle_command(task)
 
     def handle_audio_task(self, task):
-        """处理音频识别任务。"""
+        """处理音频识别任务：无状态单段推理，回传单段增量 SegmentResult。"""
         key = task_key_from_task(task)
         if key in self.failed_tasks:
             return
         try:
-            result = self.pipeline.process(task)
+            segment = self.pipeline.process_segment(task)
         except Exception as e:
-            self.state.sessions.pop(key, None)
             self.failed_tasks.add(key)
             self.buffer.discard(key)
-            result = Result(
+            segment = SegmentResult(
                 task_id=task.task_id,
                 socket_id=task.socket_id,
                 type=task.type,
+                seq_no=task.seq_no,
                 owner_kind=task.owner_kind,
                 error_code='inference_failed',
                 error_message=(
@@ -207,17 +199,9 @@ class TaskHandler:
                     f"{type(e).__name__}: {e}"
                 ),
             )
-        # 发布点独立快照：result 是会话累计对象，pipeline 对后续片段仍会就地
-        # 改写 tokens/timestamps 等成员；multiprocessing 队列由 feeder 线程异步
-        # 序列化，交付前必须断开共享引用，否则父进程读到的中间结果会被改写成
-        # 后续片段（含 final）的内容（#135）。
-        self.queue_out.put(replace(
-            result,
-            tokens=list(result.tokens),
-            timestamps=list(result.timestamps),
-        ))
-        if result.is_final:
-            self.state.sessions.pop(key, None)
+        # process_segment 每次新建 SegmentResult（tokens/timestamps 为独立拷贝），
+        # multiprocessing 队列由 feeder 线程异步序列化，交付前无需再快照。
+        self.queue_out.put(segment)
 
     def loop(self):
         """核心任务循环：drain 队列 → 清理断连 → 轮转执行一个。"""

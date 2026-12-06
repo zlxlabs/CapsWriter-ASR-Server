@@ -2,7 +2,7 @@
 """测试识别子进程入口：构造真实 TaskHandler 并注入假引擎。"""
 import hashlib
 
-from core.server.schema import Result
+from core.server.schema import Result, SegmentResult
 from core.server.state import WorkerState
 from core.server.worker.task_handler import TaskHandler
 from tests.harness.fake_engine import ProgrammableFakeEngine
@@ -68,7 +68,7 @@ def received_task_record(task) -> dict:
 
 
 def result_payload(result) -> dict:
-    """识别子进程**真实发出**的 Result 字段（父进程消费前的原样字段）。"""
+    """父进程 ReorderMerger **真实产出**的 Result 字段（sink 消费前的原样字段）。"""
     assert isinstance(result, Result), type(result)
     return {
         "task_id": result.task_id,
@@ -86,6 +86,31 @@ def result_payload(result) -> dict:
         "is_final": result.is_final,
         "error_code": result.error_code,
         "error_message": result.error_message,
+    }
+
+
+def segment_payload(segment) -> dict:
+    """识别子进程**真实发出**的单段增量 SegmentResult 字段（父进程消费前的原样字段）。"""
+    assert isinstance(segment, SegmentResult), type(segment)
+    return {
+        "task_id": segment.task_id,
+        "socket_id": segment.socket_id,
+        "owner_kind": segment.owner_kind,
+        "type": segment.type,
+        "seq_no": segment.seq_no,
+        "offset": segment.offset,
+        "overlap": segment.overlap,
+        "duration_delta": segment.duration_delta,
+        "time_start": segment.time_start,
+        "time_submit": segment.time_submit,
+        "time_complete": segment.time_complete,
+        "raw_text": segment.raw_text,
+        "tokens": list(segment.tokens),
+        "timestamps": list(segment.timestamps),
+        "is_final": segment.is_final,
+        "skipped_empty": segment.skipped_empty,
+        "error_code": segment.error_code,
+        "error_message": segment.error_message,
     }
 
 
@@ -114,10 +139,13 @@ def run_recording_worker(
             received.append({"event": "task", **received_task_record(task)})
         return task
 
-    def recording_put(result, *args, **kwargs):
-        if isinstance(result, Result):
-            received.append({"event": "result", **result_payload(result)})
-        return real_put(result, *args, **kwargs)
+    def recording_put(item, *args, **kwargs):
+        if isinstance(item, SegmentResult):
+            # 真实跨队列单段增量载荷：Worker 不再累计整篇，只回传本段自身 token
+            received.append({"event": "segment", **segment_payload(item)})
+        elif isinstance(item, Result):
+            received.append({"event": "result", **result_payload(item)})
+        return real_put(item, *args, **kwargs)
 
     queue_in.get = recording_get
     queue_out.put = recording_put
