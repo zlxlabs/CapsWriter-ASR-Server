@@ -24,6 +24,7 @@ import pytest
 
 import config_server
 from core.constants import AudioFormat
+from core.server import engines
 
 # 文件导入时刻记录的原始类身份：任何用例都不得替换 config_server 模块属性
 ORIGINAL_SERVER_CONFIG = config_server.ServerConfig
@@ -96,6 +97,10 @@ KO_LEADING_SPACE = dict(
 )
 
 
+SENSEVOICE_SHERPA_PACKAGE = "core.server.engines.sensevoice_sherpa"
+SENSEVOICE_SHERPA_MODULE = f"{SENSEVOICE_SHERPA_PACKAGE}.asr_engine"
+
+
 def _load_config_isolated():
     """把 config_server 源码 exec 到独立临时 module，不触碰 sys.modules。
 
@@ -119,6 +124,36 @@ def config_module_identity_unchanged(monkeypatch):
     assert config_server.ServerConfig is ORIGINAL_SERVER_CONFIG
     assert config_server.ModelPaths is ORIGINAL_MODEL_PATHS
     assert dict(vars(config_server)) == before
+
+
+@pytest.fixture(autouse=True)
+def ensure_sherpa_onnx_available(monkeypatch):
+    """sherpa_onnx 未导入时注入模块桩并登记引擎缓存清理。
+
+    CI（py3.12）只装 requirements-dev.txt，不含 sherpa_onnx；本机装有真依赖。
+    桩注入收敛在 monkeypatch 作用域，严禁模块顶层改 sys.modules
+    （tests/test_paraformer_tokens.py 记录的 CI 46499250776 教训）：
+    - sys.modules 已有非 None 的 sherpa_onnx（同会话先前用例导入的真模块）
+      → 原样使用，不替换；
+    - 未导入（无论本机是否安装）→ 注入带 OfflineRecognizer 注解属性的桩，
+      使有/无依赖两种环境行为一致；并按 test_paraformer_tokens.py 相同方式
+      登记 sensevoice_sherpa 包/子模块缓存原值，teardown 自动清除首次导入缓存，
+      保证同进程零污染。
+    ModelLoader.load() 内的 ``import sherpa_onnx`` 同样由该桩覆盖。
+    """
+    if sys.modules.get("sherpa_onnx") is not None:
+        yield
+        return
+    sherpa_stub = types.ModuleType("sherpa_onnx")
+    # SenseVoiceSherpaStream.__init__ 形参注解在类体求值时需要该属性
+    sherpa_stub.OfflineRecognizer = type("OfflineRecognizer", (), {})
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", sherpa_stub)
+    # 先登记包和子模块的原值，以便首次导入的缓存也能在 teardown 自动清除。
+    for name in (SENSEVOICE_SHERPA_PACKAGE, SENSEVOICE_SHERPA_MODULE):
+        monkeypatch.setitem(sys.modules, name, None)
+        del sys.modules[name]
+    monkeypatch.setattr(engines, "sensevoice_sherpa", None, raising=False)
+    yield
 
 
 class _FakeOfflineStream:
