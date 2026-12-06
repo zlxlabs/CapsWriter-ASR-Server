@@ -171,7 +171,9 @@ class ProcessManager:
                       state.sockets_id,
                       stdin_fn,
                       state.active_http_jobs),
-                kwargs={'drain_batch': drain_batch},
+                # 单 Worker 保持原 5 参数调用签名（既有探针 stub 不收 drain_batch）；
+                # 仅多 Worker 池才传 kwargs，drain_batch=1 单段取用
+                **({'kwargs': {'drain_batch': drain_batch}} if drain_batch is not None else {}),
                 daemon=True
             )
             for _ in range(num_workers)

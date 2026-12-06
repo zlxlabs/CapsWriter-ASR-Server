@@ -37,6 +37,7 @@ from core.server.dispatcher import TaskDispatcher
 from core.server.schema import Task
 from core.server.state import WorkerState, make_task_key
 from core.server.worker import start_worker
+from core.server.worker.process_manager import ProcessManager
 from core.server.worker.task_handler import TaskHandler
 from core.server.worker.worker import RecognizerWorker
 from tests.harness.fake_engine import ProgrammableFakeEngine
@@ -328,6 +329,81 @@ def test_drain_batch_is_backward_compatible_trailing_optional():
         assert param.name == "drain_batch"
         assert param.default is None
         assert param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+
+
+def test_single_worker_start_keeps_legacy_five_arg_signature(monkeypatch):
+    """num_workers == 1 时按原 5 参数签名调用 start_worker。
+
+    回归护栏：既有探针 stub（tests/fixtures/http_fatal_exit_probe.py）不收
+    drain_batch，start() 恒传 kwargs={'drain_batch': None} 会令单 Worker 启动
+    即 TypeError 退出（PR #164 CI test_http_cleanup 8 例全红的根因）。
+    """
+    import sys
+
+    from core.server.worker import process_manager as pm_module
+
+    recorded = []
+
+    class RecordingProcess:
+        def __init__(self, *, target, args, kwargs=None, daemon=None):
+            recorded.append((target, args, dict(kwargs or {})))
+            self.pid = 4321
+            self.daemon = daemon
+
+        def start(self):
+            return None
+
+        def is_alive(self):
+            return False
+
+    class StubManager:
+        def list(self):
+            return []
+
+        def shutdown(self):
+            return None
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: 0))
+    monkeypatch.setattr(ServerConfig, "num_workers", 1)
+    monkeypatch.setattr(pm_module, "Process", RecordingProcess)
+    monkeypatch.setattr(pm_module, "Manager", StubManager)
+    monkeypatch.setattr(pm_module, "check_model", lambda: None)
+
+    def make_state():
+        return SimpleNamespace(
+            queue_in=object(),
+            queue_out=object(),
+            sockets_id=None,
+            active_http_jobs=None,
+            recognize_process=None,
+            recognize_processes=[],
+            punc_model=None,
+        )
+
+    manager = ProcessManager(SimpleNamespace(state=make_state()))
+    manager._wait_for_models = lambda: None
+    manager.start()
+
+    assert len(recorded) == 1
+    target, args, kwargs = recorded[0]
+    assert target is start_worker
+    assert kwargs == {}, f"单 Worker 不得传 drain_batch: {kwargs}"
+    assert len(args) == 5
+
+    # 多 Worker 路径必须仍显式传 drain_batch=1（单段取用不变式）
+    monkeypatch.setattr(ServerConfig, "num_workers", 2)
+    recorded.clear()
+    pool = ProcessManager(SimpleNamespace(state=make_state()))
+    pool._wait_for_models = lambda: None
+    try:
+        pool.start()
+    finally:
+        if pool._dispatcher is not None:
+            pool._dispatcher.close()
+            pool._dispatcher = None
+    target, args, kwargs = recorded[0]
+    assert target is start_worker
+    assert kwargs == {"drain_batch": 1}
 
 
 # --------------------------------------------- 真实多 Worker 进程池端到端
@@ -770,15 +846,14 @@ async def test_mic_jumps_queued_file_segments_under_full_pool():
             await asyncio.sleep(0.02)
         calls = handle.decode_calls()
         assert {c["task_id"] for c in calls[:3]} == {"task-file"}
-        # 在途段（队列内）先消化；mic 必须压过 M 到达时仍在缓冲的 file 段
-        # （合法位次：紧跟在途段之后 [3,4,0,...] 或连 F4 也压过 [3,0,4,...]）。
-        # 若退化为纯 FIFO，mic 会被压到 F5 之后 → [3,4,5,0,6]，断言变红
+        # 在途段 {3,4}（有界队列内 + 调度器在途）被两个 Worker 几乎同时抢走，
+        # 跨进程 calls 记录先后可能是 [3,4] 也可能是 [4,3]，不钉其顺序；
+        # 必须钉死的是：mic(0) 严格压过 M 到达时仍在缓冲的 file 段 5/6。
+        # 若退化为纯 FIFO，5 会落入前三、0 会落到后二，断言必然变红
         seqs = [c["start_sample"] // 1600 for c in calls[3:]]
-        assert seqs in ([3, 4, 0, 5, 6], [3, 0, 4, 5, 6]), (
-            f"mic 未抢先缓冲中的 file 段: {seqs}"
-        )
-        mic_calls = calls[3:][seqs.index(0) + 1:]
-        assert mic_calls == [] or mic_calls[0]["task_id"] != "task-mic"
+        assert set(seqs[:3]) == {0, 3, 4}, f"mic 或在途段落入缓冲 file 段之后: {seqs}"
+        assert set(seqs[3:]) == {5, 6}, f"缓冲 file 段被 mic 提前: {seqs}"
+        assert calls[3:][seqs.index(0)]["task_id"] == "task-mic"
 
         deadline = time.monotonic() + 15
         finals = []
