@@ -30,7 +30,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_LLM_USE_GPU            GGUF LLM 是否用 GPU：0(默认)/1       —— FunASR/Qwen
 #   CW_VULKAN_FORCE_FP32      Vulkan 强制 FP32：0(默认)/1          —— FunASR
 #   CW_ALIGNER_ONNX_PROVIDER  对齐器 ONNX 后端：CPU(默认)/...      —— ForceAligner
-#   CW_ALIGNER_LLM_USE_GPU    对齐器 GGUF 是否用 GPU：0(默认)/1    —— ForceAligner
+#   CW_ALIGNER_LLM_USE_GPU    对齐器 GGUF 是否用 GPU：0(默认)/1       —— ForceAligner
+#   --- Paraformer / 标点模型 ---
+#   CW_PARAFORMER_MODEL       Paraformer 模型路径：默认 model.onnx，可直指 model.int8.onnx
+#   CW_PARAFORMER_TOKENS      Paraformer 词表路径：默认模型目录下 tokens.txt
+#   CW_PARAFORMER_THREADS     Paraformer ONNX 推理线程数：4(默认)，正整数
+#   CW_PUNC_THREADS           CT-Transformer 标点模型 ONNX 线程数：4(默认)，正整数
 # 示例（Linux GPU 部署）：export CW_ONNX_PROVIDER=CUDA CW_LLM_USE_GPU=1
 # 示例（Mac MLX 部署到 6017）：export CW_MODEL_TYPE=qwen_asr_mlx CW_PORT=6017 CW_ALIGNER_LLM_USE_GPU=1
 # ---------------------------------------------------------------------------
@@ -49,6 +54,20 @@ def _env_bool(key: str, default: bool = False) -> bool:
     return val.strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _env_positive_int(key: str, default: int) -> int:
+    """读取正整数型环境变量，未设置或为空时返回默认值；非法值 fail-fast 上抛。"""
+    val = _env_str(key, '')
+    if not val:
+        return default
+    try:
+        num = int(val)
+    except ValueError as exc:
+        raise ValueError(f"{key} 必须是正整数，当前值: {val}") from exc
+    if num <= 0:
+        raise ValueError(f"{key} 必须是正整数，当前值: {val}")
+    return num
+
+
 # 服务端配置
 class ServerConfig:
     addr = _env_str('CW_ADDR', '0.0.0.0')   # 监听地址，环境变量可覆盖
@@ -57,6 +76,9 @@ class ServerConfig:
     max_tasks = int(_env_str('CW_MAX_TASKS', '8'))
     drain_batch = int(_env_str('CW_DRAIN_BATCH', '16'))
     upload_idle_seconds = float(_env_str('CW_UPLOAD_IDLE_SECONDS', '300'))
+
+    # 标点模型 ONNX 推理线程数（CW_PUNC_THREADS 可覆盖）
+    punc_num_threads = _env_positive_int('CW_PUNC_THREADS', 4)
 
     # 语音模型选择：'qwen_asr', 'qwen_asr_mlx', 'fun_asr_nano', 'sensevoice', 'paraformer'
     #   'qwen_asr_mlx' 为 Apple MLX 版 Qwen3-ASR，仅 Apple Silicon (arm64 macOS) 可用
@@ -177,11 +199,17 @@ class ModelPaths:
 
 
 class ParaformerArgs:
-    """Paraformer 模型参数配置"""
+    """Paraformer 模型参数配置
 
-    paraformer = ModelPaths.paraformer_model.as_posix()
-    tokens = ModelPaths.paraformer_tokens.as_posix()
-    num_threads = 4
+    公开类属性集合与 ParaformerConfig dataclass 字段严格对应（EngineFactory
+    会原样展开 __dict__）。模型/词表/线程数可用环境变量覆盖：部署 int8
+    量化模型时把 CW_PARAFORMER_MODEL 直指 model.int8.onnx 即可，
+    check_model 与加载器读取同一来源，不会出现「检查通过、加载才失败」。
+    """
+
+    paraformer = _env_str('CW_PARAFORMER_MODEL', ModelPaths.paraformer_model.as_posix())
+    tokens = _env_str('CW_PARAFORMER_TOKENS', ModelPaths.paraformer_tokens.as_posix())
+    num_threads = _env_positive_int('CW_PARAFORMER_THREADS', 4)
     sample_rate = 16000
     feature_dim = 80
     decoding_method = 'greedy_search'

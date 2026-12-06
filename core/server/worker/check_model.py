@@ -44,10 +44,13 @@ def check_model() -> None:
             ModelPaths.sensevoice_tokenizer,
         ]
     elif model_type == 'paraformer':
-        model_dir = ModelPaths.paraformer_dir
+        # 路径以 ParaformerArgs 为准（CW_PARAFORMER_MODEL/TOKENS 可覆盖），
+        # 与加载器检查同一真实路径；错放上级目录提示也基于实际模型父目录。
+        from config_server import ParaformerArgs
+        model_dir = Path(ParaformerArgs.paraformer).parent
         required_files = [
-            ModelPaths.paraformer_model,
-            ModelPaths.paraformer_tokens,
+            Path(ParaformerArgs.paraformer),
+            Path(ParaformerArgs.tokens),
         ]
     elif model_type == 'qwen_asr':
         model_dir = ModelPaths.qwen3_asr_gguf_dir

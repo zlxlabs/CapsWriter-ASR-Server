@@ -177,8 +177,13 @@ class TaskPipeline:
         最终正文拼接等式只约束 file 任务。
         """
         raw_text = result.text
-        result.text = self.formatter.format(result.text)
-        result.text_accu = self.formatter.format(result.text_accu)
+        # text 与 text_accu 相等时只格式化一次，避免双倍标点推理开销；
+        # 二者不同时仍各跑一次，保持独立的回显/字幕语义
+        if result.text == result.text_accu:
+            result.text = result.text_accu = self.formatter.format(result.text)
+        else:
+            result.text = self.formatter.format(result.text)
+            result.text_accu = self.formatter.format(result.text_accu)
         console.print(f'  片段拼接：[purple]{raw_text}', soft_wrap=True)
         console.print(f'  格式化后：[green]{result.text}\n', soft_wrap=True)
 

@@ -1,5 +1,4 @@
 # coding: utf-8
-from typing import Any
 from ..base import BasePuncEngine
 
 
@@ -8,9 +7,10 @@ class CTTransformerPuncEngine(BasePuncEngine):
     基于 CT-Transformer 的标点补全引擎 (使用 sherpa-onnx 实现)
     """
 
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: str, num_threads: int = 4):
         super().__init__(model_path)
         self.model_path = model_path
+        self.num_threads = num_threads
         self.engine = None
         self._initialize()
 
@@ -19,7 +19,8 @@ class CTTransformerPuncEngine(BasePuncEngine):
         import sherpa_onnx
         punc_cfg = sherpa_onnx.OfflinePunctuationConfig(
             model=sherpa_onnx.OfflinePunctuationModelConfig(
-                ct_transformer=self.model_path
+                ct_transformer=self.model_path,
+                num_threads=self.num_threads,
             ),
         )
         self.engine = sherpa_onnx.OfflinePunctuation(punc_cfg)

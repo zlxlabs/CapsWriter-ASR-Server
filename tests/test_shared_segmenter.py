@@ -334,3 +334,66 @@ def test_shared_segment_params_rule_accepts_decimal_and_snap_budget(monkeypatch)
     monkeypatch.setattr(shared_segmenter.Config, "seg_cut_snap", True)
     shared_segmenter.validate_segment_params(70.0, 5.0)
     shared_segmenter.validate_segment_params(5.00001, 0.50001)
+
+
+def test_chunks_assignment_copies_into_internal_buffer():
+    """对外 chunks 赋值（bytes/bytearray）必须转存，外部后续修改不得影响内部。"""
+    segmenter = PcmSegmenter()
+    external = bytearray(b"abcd")
+
+    segmenter.chunks = external
+    external.extend(b"efgh")
+
+    assert segmenter.chunks == b"abcd"
+
+
+def test_final_segment_and_property_return_detached_bytes():
+    """final_segment 与 chunks 读取必须返回独立不可变 bytes，不得暴露活引用。"""
+    segmenter = PcmSegmenter()
+    segmenter.append(b"abcdef")
+
+    final = segmenter.final_segment(0.0)
+
+    assert final.data == b"abcdef"
+    assert type(final.data) is bytes
+    assert final.data is not segmenter.chunks
+    # getter 每次须生成新快照；返回缓存/内部缓冲对象会让 bytearray 视图逃逸
+    first_read = segmenter.chunks
+    second_read = segmenter.chunks
+    assert first_read is not second_read
+
+
+@pytest.mark.asyncio
+async def test_cut_finder_receives_detached_snapshot():
+    """传给 cut_finder.find 的必须是独立 bytes 快照，不携带活引用进线程池。"""
+
+    class _RecordingFinder:
+        def __init__(self):
+            self.received = []
+
+        def find(self, chunks, lo, hi, nominal):
+            self.received.append((chunks, chunks is segmenter.chunks))
+            return 5.12, True
+
+    finder = _RecordingFinder()
+    segmenter = PcmSegmenter()
+    segmenter.configure(
+        cut_finder=finder,
+        engine_segment_limit=80.0,
+        cut_snap=True,
+        search_before=5.0,
+        search_after=5.0,
+        max_cut=72.0,
+    )
+    total_bytes = 12 * AudioFormat.BYTES_PER_SECOND
+    segmenter.append(b"x" * total_bytes)
+
+    segments = await segmenter.drain_ready(source="ws", nominal=5.0, overlap=1.0)
+
+    assert len(segments) == 1
+    assert len(finder.received) == 1
+    snapshot, was_live_reference = finder.received[0]
+    assert type(snapshot) is bytes
+    assert len(snapshot) == total_bytes
+    # 传入当刻不得是内部缓冲的活引用（否则线程池读到并发变更的缓冲）
+    assert was_live_reference is False

@@ -74,10 +74,15 @@ class PcmSegment:
 
 
 class PcmSegmenter:
-    """复用 WS/HTTP 的 PCM 分段状态与提交前段预算。"""
+    """复用 WS/HTTP 的 PCM 分段状态与提交前段预算。
+
+    内部缓冲用 bytearray 增量扩展（append 走 extend，不再反复 bytes += 拷贝）;
+    对外通过 chunks property 冻结为独立 bytes 快照，bytearray 视图不会逃逸到
+    异步队列或 cut_finder 线程池。
+    """
 
     def __init__(self):
-        self.chunks: bytes = b''
+        self._chunks: bytearray = bytearray()
         self.offset: float = 0.0
         self.byte_count: int = 0
         self.search_to: float = 0.0
@@ -89,9 +94,19 @@ class PcmSegmenter:
         self.max_cut = 0.0
 
     @property
+    def chunks(self) -> bytes:
+        """当前缓冲的不可变 bytes 快照；每次读取都生成新对象，杜绝活引用。"""
+        return bytes(self._chunks)
+
+    @chunks.setter
+    def chunks(self, value: bytes | bytearray) -> None:
+        # 转存为新 bytearray：外部持有对象后续修改不得影响内部缓冲
+        self._chunks = bytearray(value)
+
+    @property
     def duration(self) -> float:
         """当前有界 PCM 缓冲时长。"""
-        return AudioFormat.bytes_to_seconds(len(self.chunks))
+        return AudioFormat.bytes_to_seconds(len(self._chunks))
 
     @property
     def total_duration(self) -> float:
@@ -118,12 +133,12 @@ class PcmSegmenter:
 
     def append(self, data: bytes) -> None:
         """追加 PCM 并保留累计字节数。"""
-        self.chunks += data
+        self._chunks.extend(data)
         self.byte_count += len(data)
 
     def reset(self) -> None:
         """清空当前任务的 PCM 与切点状态。"""
-        self.chunks = b''
+        self._chunks.clear()
         self.offset = 0.0
         self.byte_count = 0
         self.search_to = 0.0
@@ -153,7 +168,7 @@ class PcmSegmenter:
     def final_segment(self, overlap: float) -> PcmSegment:
         """返回剩余 PCM 作为唯一最终段，不伪造额外片段。"""
         segment = PcmSegment(
-            data=self.chunks,
+            data=bytes(self._chunks),
             offset=self.offset,
             overlap=overlap,
             is_final=True,
@@ -214,7 +229,7 @@ class PcmSegmenter:
             cut, confident = await loop.run_in_executor(
                 None,
                 self.cut_finder.find,
-                self.chunks,
+                bytes(self._chunks),
                 lo,
                 hi,
                 nominal,
@@ -247,7 +262,7 @@ class PcmSegmenter:
         overlap_samples = round(overlap * AudioFormat.SAMPLE_RATE)
         stride_bytes = stride_samples * AudioFormat.BYTES_PER_SAMPLE
         segment_bytes = (stride_samples + overlap_samples) * AudioFormat.BYTES_PER_SAMPLE
-        segment_data = self.chunks[:segment_bytes]
+        segment_data = bytes(self._chunks[:segment_bytes])
         self._assert_within_limit(segment_data)
         segment = PcmSegment(
             data=segment_data,
@@ -255,7 +270,7 @@ class PcmSegmenter:
             overlap=overlap,
             is_final=False,
         )
-        self.chunks = self.chunks[stride_bytes:]
+        del self._chunks[:stride_bytes]
         self.offset += stride_bytes / AudioFormat.BYTES_PER_SECOND
         return segment
 
