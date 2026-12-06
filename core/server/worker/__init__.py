@@ -16,14 +16,16 @@ def start_worker(
     sockets_id: ListProxy,
     stdin_fn: int,
     active_http_jobs: ListProxy = None,
+    drain_batch: int | None = None,
 ):
-    """识别子进程启动入口"""
+    """识别子进程启动入口（drain_batch=None 沿用 Config.drain_batch）"""
     worker = RecognizerWorker(
         queue_in,
         queue_out,
         sockets_id,
         stdin_fn,
         active_http_jobs,
+        drain_batch,
     )
     worker.run()
 

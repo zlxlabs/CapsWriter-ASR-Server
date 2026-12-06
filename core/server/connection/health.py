@@ -20,12 +20,20 @@ def _encodings() -> list[str]:
 
 def build_health_payload(state, process_manager) -> dict:
     """从主进程的任务与子进程状态组装协议 §5 负载。"""
-    process = state.recognize_process
-    worker_alive = bool(
-        process_manager.models_ready
-        and process is not None
-        and process.is_alive()
-    )
+    processes = getattr(state, "recognize_processes", None)
+    if processes:
+        # 多 Worker 池：全部 N 个 Worker 均存活才算可用，任一死亡即 503
+        worker_alive = bool(
+            process_manager.models_ready
+            and all(p.is_alive() for p in processes)
+        )
+    else:
+        process = state.recognize_process
+        worker_alive = bool(
+            process_manager.models_ready
+            and process is not None
+            and process.is_alive()
+        )
     active_tasks = sum(
         record.status not in {"DONE", "FAILED"}
         for record in state.tasks.values()

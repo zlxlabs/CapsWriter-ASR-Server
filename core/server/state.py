@@ -203,7 +203,8 @@ class ServerState:
     queue_in: Queue = field(default_factory=Queue)
     queue_out: Queue = field(default_factory=Queue)
 
-    # 识别子进程
+    # 识别子进程（多 Worker 池下为全池列表；recognize_process 保留兼容单进程消费者）
+    recognize_processes: list[Process] = field(default_factory=list)
     recognize_process: Optional[Process] = None
 
     # 服务启动时读取的代码版本，供 /health 报告。
@@ -314,6 +315,7 @@ def ensure_server_runtime(state) -> None:
         'http_active_job_counter': None,
         'punc_model': None,
         'reorder_merger': None,
+        'recognize_processes': [],
     }
     for name, value in defaults.items():
         if not hasattr(state, name):

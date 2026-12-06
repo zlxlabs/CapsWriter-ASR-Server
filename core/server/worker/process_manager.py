@@ -10,13 +10,14 @@ import sys
 import os
 import queue
 import time
-from multiprocessing import Process, Manager
+from multiprocessing import Process, Manager, Queue
 from typing import TYPE_CHECKING
 from ..state import console
 from ..state import PHASE_LABELS, PROGRESS_LABELS
 from ..engines.factory import EngineFactory
 from config_server import ServerConfig as Config
 from . import start_worker
+from ..dispatcher import TaskDispatcher
 from .check_model import check_model
 from . import logger
 if TYPE_CHECKING:
@@ -103,6 +104,8 @@ class ProcessManager:
     """
     def __init__(self, app: CapsWriterServer):
         self._process = None
+        self._processes: list = []
+        self._dispatcher = None
         self._manager = None
         self.app = app
         self.is_alive = False
@@ -111,10 +114,14 @@ class ProcessManager:
 
     def start(self):
         """
-        启动识别子进程并等待模型加载完成
+        启动识别子进程池并等待全部模型加载完成
+
+        num_workers == 1 保持既有单进程直连行为；num_workers > 1 时装配
+        TaskDispatcher 为 state.queue_in（mic 优先 + 轮转 + 派发前过滤），
+        Worker 经共享的 maxsize=1 有界队列以 drain_batch=1 逐段取任务。
 
         Returns:
-            Process: 启动成功的子进程对象
+            Process: 首个识别子进程对象（兼容既有调用方）
         """
         # 防连续触发
         if self.is_alive: return
@@ -128,6 +135,12 @@ class ProcessManager:
         # 2. 初始化共享资源
         # 使用 Manager 管理共享列表，用于追踪活动连接
         state = self.app.state
+        num_workers = int(Config.num_workers)
+        if num_workers < 1:
+            raise ValueError(
+                f"CW_NUM_WORKERS 必须是正整数，当前值: {Config.num_workers}"
+            )
+
         self._manager = Manager()
         state.sockets_id = self._manager.list()
         state.active_http_jobs = self._manager.list()
@@ -135,32 +148,58 @@ class ProcessManager:
         # 获取标准输入文件描述符，用于 Windows 下的信号传递补丁
         stdin_fn = sys.stdin.fileno()
 
-        # 3. 创建并启动进程
-        self._process = Process(
-            target=start_worker,
-            args=(state.queue_in,
-                  state.queue_out,
-                  state.sockets_id,
-                  stdin_fn,
-                  state.active_http_jobs),
-            daemon=True
+        # 3. 创建并启动进程池；多 Worker 时父进程统一调度
+        drain_batch = None
+        worker_queue_in = state.queue_in
+        if num_workers > 1:
+            worker_queue_in = Queue(maxsize=1)
+            self._dispatcher = TaskDispatcher(
+                worker_queue_in,
+                state=state,
+                sockets_id=state.sockets_id,
+                active_http_jobs=state.active_http_jobs,
+            )
+            # 调用方（ws_recv / http_file_runner）零改动：duck-type .put(task)
+            state.queue_in = self._dispatcher
+            drain_batch = 1
+
+        self._processes = [
+            Process(
+                target=start_worker,
+                args=(worker_queue_in,
+                      state.queue_out,
+                      state.sockets_id,
+                      stdin_fn,
+                      state.active_http_jobs),
+                kwargs={'drain_batch': drain_batch},
+                daemon=True
+            )
+            for _ in range(num_workers)
+        ]
+        for process in self._processes:
+            process.start()
+
+        # 存入状态以便其他模块引用（recognize_process 保留兼容单进程消费者）
+        state.recognize_processes = self._processes
+        state.recognize_process = self._processes[0]
+        logger.info(
+            f"识别子进程池已拉起 ({num_workers} 个, "
+            f"PIDs: {[p.pid for p in self._processes]})"
         )
-        self._process.start()
 
-        # 存入状态以便其他模块引用
-        state.recognize_process = self._process
-        logger.info(f"识别子进程已拉起 (PID: {self._process.pid})")
-
-        # 4. 等待模型加载完成 (轮询方式)
+        # 4. 等待全部 Worker 模型加载完成 (轮询方式)
         self._wait_for_models()
 
-        return self._process
+        return self._processes[0]
 
     def _wait_for_models(self):
-        """轮询队列直到收到模型加载完成状态或发生错误"""
-        logger.info("正在等待子进程加载模型...")
+        """轮询队列直到全部 Worker 上报模型加载完成，或任一进程提前死亡"""
+        total = len(self._processes) or 1
+        logger.info(f"正在等待 {total} 个识别子进程加载模型...")
 
-        while self.is_alive:
+        ready = 0
+        needs_punc = False
+        while self.is_alive and ready < total:
             try:
                 # 阻塞最多 100ms
                 status = self.app.state.queue_out.get(timeout=0.1)
@@ -168,28 +207,63 @@ class ProcessManager:
                     self.aligner_status = status["aligner"]
                     # worker 不再各自复制外置标点：父进程按需单份加载后供
                     # ReorderMerger 共享（多 worker 时也只有这一份）
-                    if bool(status.get("needs_punc", False)):
-                        logger.info("引擎不自带标点，父进程单份加载外置标点模型...")
-                        self.app.state.punc_model = EngineFactory.create_punc_engine()
-                    self.models_ready = True
-                    break
+                    needs_punc = needs_punc or bool(status.get("needs_punc", False))
+                    ready += 1
             except (queue.Empty, OSError):
-                if self._process and not self._process.is_alive():
+                if self._dead_processes():
                     self._handle_unexpected_exit()
                     return
                 continue
 
         if not self.is_alive: return
+        if needs_punc:
+            logger.info("引擎不自带标点，父进程单份加载外置标点模型...")
+            self.app.state.punc_model = EngineFactory.create_punc_engine()
+        self.models_ready = True
         logger.info("模型加载完成，ASR 服务就绪")
         console.rule('[green3]开始服务')
         console.line()
 
+    def _pool_processes(self) -> list:
+        """全池进程句柄；兼容仅设置 _process 的测试装配。"""
+        if self._processes:
+            return self._processes
+        return [self._process] if self._process is not None else []
+
+    def _dead_processes(self) -> list:
+        """全池中已死亡的进程（未启动任何进程时返回空）。"""
+        return [p for p in self._pool_processes() if not p.is_alive()]
+
+    def _join_pool_within(self, budget: float) -> None:
+        """总预算内轮询回收全池；超预算即返回，由调用方回读存活判定。"""
+        deadline = time.monotonic() + budget
+        while any(p.is_alive() for p in self._pool_processes()):
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.05)
+
     def _handle_unexpected_exit(self):
-        """处理子进程加载模型时的意外退出"""
-        exit_code = self._process.exitcode
+        """处理启动期 Worker 意外退出：终止其余子进程、清理派发与共享资源。
+
+        全局 fail-fast：绝不自动重启或降级；抛出前回收已启动的子进程、
+        派发线程与共享 Manager，避免进程泄漏。
+        """
+        dead = self._dead_processes()
+        exit_code = dead[0].exitcode if dead else None
         if exit_code != 0:
             logger.error(f"识别子进程意外退出! ExitCode: {exit_code}")
             logger.error("这通常是由于模型损坏、底层库冲突或系统资源不足导致的。")
+
+        for process in self._processes:
+            if process.is_alive():
+                process.terminate()
+        self._join_pool_within(2.0)
+        if self._dispatcher is not None:
+            self._dispatcher.close()
+            self._dispatcher = None
+        if self._manager is not None:
+            self._manager.shutdown()
+            self._manager = None
 
         raise SystemExit(1)
 
@@ -200,9 +274,11 @@ class ProcessManager:
         state = self.app.state
         while self.is_alive:
             await asyncio.sleep(PROCESS_MONITOR_INTERVAL_SECONDS)
-            if not self._process.is_alive():
+            dead = self._dead_processes()
+            if dead:
                 from ..connection.ws_send import fail_active_tasks
-                message = f"推理进程退出 exitcode={self._process.exitcode}"
+                exitcodes = [(p.pid, p.exitcode) for p in dead]
+                message = f"推理进程退出 exitcode={exitcodes}"
                 await fail_active_tasks(state, 'internal', message)
                 raise SystemExit(1)
 
@@ -265,7 +341,7 @@ class ProcessManager:
                 raise SystemExit(1)
 
     def stop(self):
-        """停止子进程"""
+        """停止识别子进程池：停派发线程、投全池哨兵、优雅期后强杀并校验无残留"""
 
         # 防连续触发
         if not self.is_alive: return
@@ -278,20 +354,31 @@ class ProcessManager:
             if hasattr(punc_model, 'cleanup'):
                 punc_model.cleanup()
 
-        if self._process and self._process.is_alive():
-            logger.info(f"正在终止识别子进程 (PID: {self._process.pid})...")
-            # 发送 None 任务通知优雅退出 (作为兜底)
+        processes = self._pool_processes()
+        if any(p.is_alive() for p in processes):
+            logger.info(f"正在终止识别子进程池 ({len(processes)} 个)...")
+
+        # 停父进程派发线程并向全池投递退出哨兵（优雅退出兑底）
+        if self._dispatcher is not None:
+            self._dispatcher.close(num_sentinels=len(processes))
+            self._dispatcher = None
+        elif any(p.is_alive() for p in processes):
+            # 发送 None 任务通知优雅退出 (作为兑底)
 
             self.app.state.queue_in.put(None)
 
-            # 如果 2 秒内没退，则强制 kill
-            self._process.join(timeout=2)
-            if self._process.is_alive():
+        # 2 秒总预算等待优雅退出，未退的逐一强制终止后再给 2 秒总预算
+        self._join_pool_within(2.0)
+        for process in processes:
+            if process.is_alive():
                 logger.debug("子进程未响应优雅退出，执行强制终止")
-                self._process.terminate()
-                self._process.join(timeout=2)
-                if self._process.is_alive():
-                    raise RuntimeError("识别子进程在强制终止后 2 秒内仍存活")
+                process.terminate()
+        self._join_pool_within(2.0)
+        still_alive = [p.pid for p in processes if p.is_alive()]
+        if still_alive:
+            raise RuntimeError(
+                f"WORKER_STOP_TIMEOUT: 强制终止后仍存活的识别子进程: {still_alive}"
+            )
         if self._manager is not None:
             self._manager.shutdown()
             self._manager = None

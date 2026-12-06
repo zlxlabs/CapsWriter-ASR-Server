@@ -82,12 +82,16 @@ class TaskHandler:
         sockets_id: ListProxy,
         state: WorkerState,
         active_http_jobs: ListProxy | None = None,
+        drain_batch: int | None = None,
     ):
         self.queue_in = queue_in
         self.queue_out = queue_out
         self.sockets_id = sockets_id
         self.active_http_jobs = active_http_jobs
         self.state = state
+        # None 沿用全局配置；多 Worker 池由 ProcessManager 传 1，
+        # 保证每个 Worker 一次只取 1 段，不囤积共享队列
+        self.drain_batch = Config.drain_batch if drain_batch is None else drain_batch
 
         self.recognizer = None
         self.punc_model = None
@@ -145,7 +149,7 @@ class TaskHandler:
 
             # 任务进入缓冲区
             self.buffer.enqueue(task)
-            if drained >= Config.drain_batch:
+            if drained >= self.drain_batch:
                 return True
 
     def cleanup(self):

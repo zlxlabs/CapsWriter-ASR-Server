@@ -17,7 +17,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_PORT                   WebSocket 监听端口：6016(默认)
 #   CW_ADDR                   WebSocket 监听地址：0.0.0.0(默认)
 #   CW_LOG_LEVEL              服务端日志级别：DEBUG(默认)/INFO/WARNING/ERROR/CRITICAL
-#   CW_MAX_INFLIGHT_SEGMENTS  每任务已提交未出结果段数上限：4(默认)
+#   CW_NUM_WORKERS            识别子进程数：1(默认单进程)；>1 启用父进程 mic 优先调度池
+#   CW_MAX_INFLIGHT_SEGMENTS  每任务已提交未出结果段数上限：未设置时随 Worker 数自适应
+#                             max(4, min(num_workers*2, 32))，显式设置则按正整数覆盖
 #   CW_MAX_TASKS              全局活动任务上限：8(默认)
 #   CW_DRAIN_BATCH            Worker 每轮从队列取入任务上限：16(默认)
 #   CW_UPLOAD_IDLE_SECONDS    上传空闲超时秒数：300(默认)
@@ -94,7 +96,14 @@ def _env_sensevoice_sherpa_language(key: str, default: str = 'auto') -> str:
 class ServerConfig:
     addr = _env_str('CW_ADDR', '0.0.0.0')   # 监听地址，环境变量可覆盖
     port = _env_str('CW_PORT', '6016')       # 监听端口，环境变量可覆盖（同机多实例靠它区分）
-    max_inflight_segments = int(_env_str('CW_MAX_INFLIGHT_SEGMENTS', '4'))
+    # 多 Worker 进程池：>1 时由 ProcessManager 装配父进程 TaskDispatcher；
+    # 单 Worker 保持既有直连 state.queue_in 行为，零破坏
+    num_workers = _env_positive_int('CW_NUM_WORKERS', 1)
+    # 每任务在途段上限：未显式设置时随 Worker 数有界放大（1→4，零破坏），
+    # 显式设置时必须是正整数，非法值 fail-fast
+    max_inflight_segments = _env_positive_int(
+        'CW_MAX_INFLIGHT_SEGMENTS', max(4, min(num_workers * 2, 32))
+    )
     max_tasks = int(_env_str('CW_MAX_TASKS', '8'))
     drain_batch = int(_env_str('CW_DRAIN_BATCH', '16'))
     upload_idle_seconds = float(_env_str('CW_UPLOAD_IDLE_SECONDS', '300'))
