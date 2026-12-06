@@ -651,6 +651,9 @@ class HttpFileRunner:
         if not await self._acquire_slot(record):
             logger.info(f"HTTP 文件任务已终态，停止提交后续段 job={job_id}")
             return False
+        # 拿到名额后分配任务内单调段序号：父进程 ReorderMerger 按它有序重排
+        seq_no = record.segments
+        record.segments += 1
         self.state.queue_in.put(Task(
             type="file",
             data=segment.data,
@@ -664,9 +667,9 @@ class HttpFileRunner:
             context=context,
             language=language,
             owner_kind="http",
+            seq_no=seq_no,
         ))
-        record.segments += 1
-        register_segment_submission(self.state, key, time.monotonic())
+        register_segment_submission(self.state, key, time.monotonic(), seq_no=seq_no)
         logger.debug(
             f"提交 HTTP 文件片段 job={job_id} 偏移={segment.offset:.2f}s "
             f"字节={len(segment.data)} final={segment.is_final}"

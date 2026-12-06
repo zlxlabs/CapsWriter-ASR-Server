@@ -15,12 +15,12 @@
 import re
 import time
 from core.server.state import WorkerState, console
-from core.server.schema import Task, Result
+from core.server.schema import SegmentResult, Task, Result
 from core.server.formatter import TextFormatter
 from config_server import ServerConfig as Config
 from core.tools.token_sync import sync_tokens_from_text
 from core.server.engines.base import EngineCapabilities
-from .audio import process_audio_task
+from .audio import decode_segment_samples, process_audio_task
 from . import logger
 
 # 导入拆分后的算法子包
@@ -62,9 +62,90 @@ class TaskPipeline:
 
         logger.debug(f"简单拼接: +{added_chars} 字符, 片段={len(segment_text)}, 总={len(result.text)}")
 
+    def process_segment(self, task: Task) -> SegmentResult:
+        """
+        无状态单段推理：只做本段音频预处理 + 单段推理（+ 必要时文件对齐），
+        回传携带本段自身 tokens/timestamps 独立拷贝的 SegmentResult。
+
+        绝不读写 self.state.sessions：跨段累计与最终格式化由父进程
+        ReorderMerger 完成（本方法可在任意 worker 进程中对任意段独立执行）。
+        异常原样上抛，由 TaskHandler 统一转成带 error_code 的错误段。
+        """
+        logger.info(f"任务 {task.task_id[:8]}, 语言={task.language}, 类型={task.type}")
+
+        # GPU 加速活跃时间更新（只要有任务进来就刷新）
+        if Config.gpu_boost_enabled and self.state.gpu_boosted:
+            self.state.gpu_last_active = time.time()
+
+        # 1. 预处理音频并获取采样点与本段时长增量
+        samples, duration_delta = decode_segment_samples(task)
+        segment = SegmentResult(
+            task_id=task.task_id,
+            socket_id=task.socket_id,
+            type=task.type,
+            seq_no=task.seq_no,
+            offset=task.offset,
+            duration_delta=duration_delta,
+            time_start=task.time_start,
+            time_submit=task.time_submit,
+            owner_kind=task.owner_kind,
+        )
+
+        # 空音频或极短音频，跳过推理直接返回
+        if samples is None:
+            segment.skipped_empty = True
+            segment.time_complete = time.time()
+            segment.is_final = task.is_final
+            return segment
+
+        # 2. 执行识别推理
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(task.samplerate, samples)
+        self.recognizer.decode_stream(stream, context=task.context, language=task.language)
+        segment.time_complete = time.time()
+
+        # 3. 读取引擎文本；有时间戳时在 token 交接后生成回显。
+        asr_raw_text = stream.result.text
+        logger.info(f'模型输出：{asr_raw_text}')
+        console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
+
+        # 4. 路径 B: 对齐增强 (仅针对文件任务)
+        # 门控：仅在“文件任务”且“引擎不支持时间戳”时，才调用外部 Aligner
+        caps = self.recognizer.capabilities
+        if (task.type == 'file'
+            and EngineCapabilities.TIMESTAMPS not in caps 
+            and stream.result.text.strip()):
+            if not self.aligner:
+                raise RuntimeError(f"文件任务缺少对齐器: task={task.task_id}")
+            logger.debug(f"🚩 [Pipeline] 正在对文件分片执行对齐补齐...")
+            align_res = self.aligner.align(audio=samples, text=stream.result.text, language=task.language, offset_sec=0.0)
+            if not align_res or not align_res.items:
+                raise RuntimeError(
+                    f"对齐器未返回时间戳: task={task.task_id}, 文本长度={len(stream.result.text)}"
+                )
+            stream.result.tokens = [it.text for it in align_res.items]
+            stream.result.timestamps = [it.start_time for it in align_res.items]
+
+        if len(stream.result.tokens) != len(stream.result.timestamps):
+            raise RuntimeError(
+                "模型 tokens/timestamps 长度不一致: "
+                f"task={task.task_id}, tokens={len(stream.result.tokens)}, "
+                f"timestamps={len(stream.result.timestamps)}"
+            )
+
+        segment.raw_text = asr_raw_text
+        segment.tokens = list(process_tokens_safely(stream.result.tokens))
+        segment.timestamps = list(stream.result.timestamps)
+        # 有效重叠：扣到不超过本段实际采样数，供父进程 token/text 去重使用
+        overlap_samples = min(round(task.overlap * task.samplerate), len(samples))
+        segment.overlap = overlap_samples / task.samplerate
+        segment.is_final = task.is_final
+        return segment
+
     def process(self, task: Task) -> Result:
         """
-        处理单个音频任务片段并返回识别结果
+        处理单个音频任务片段并返回识别结果（既有累计入口，保留供直接调用
+        TaskPipeline 的单测使用；生产 worker 链路已改走 process_segment）
         """
         try:
             logger.info(f"任务 {task.task_id[:8]}, 语言={task.language}, 类型={task.type}")

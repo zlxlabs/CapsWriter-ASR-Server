@@ -27,6 +27,9 @@ class ModelLoader:
         self.recognizer = None
         self.punc_model = None
         self.aligner = None
+        # 引擎是否缺外置标点能力；True 时由父进程 ProcessManager 单份加载，
+        # worker 不再各自复制 N 份 CTTransformerPuncEngine
+        self.needs_punc: bool = False
         self._aligner_status = "not_required"
 
     @property
@@ -34,14 +37,15 @@ class ModelLoader:
         """对齐时间戳能力状态，供健康检查读取。"""
         return self._aligner_status
 
-    def load(self):
+    def load(self, *, load_punc: bool = True):
         """
         加载模型资源
         
         逻辑流程：
         1. 加载 ASR 核心引擎（通过工厂模式）
-        2. 扫描引擎能力 (Capabilities)
-        3. 自适应挂载缺失能力的插件 (Punc, Aligner)
+        2. 扫描引擎能力 (Capabilities)，登记外置标点需求
+        3. 自适应挂载缺失能力的插件 (Punc, Aligner)；load_punc=False 时只登记
+           needs_punc 不加载，由父进程单份加载后共享
         """
         # 1. 延迟导入通用库
         with console.status("载入模块中...", spinner="bouncingBall", spinner_style="yellow"):
@@ -58,8 +62,9 @@ class ModelLoader:
             caps = self.recognizer.capabilities
             logger.info(f"引擎加载成功，能力清单: {[c.name for c in caps]}")
 
-            # 3. 智能补丁：如果引擎不自带标点能力，则挂载标点模型
-            if EngineCapabilities.PUNC not in caps:
+            # 3. 智能补丁：如果引擎不自带标点能力，登记需求并按需挂载标点模型
+            self.needs_punc = EngineCapabilities.PUNC not in caps
+            if self.needs_punc and load_punc:
                 self._load_punc_model()
 
             # 4. 智能补丁：如果引擎不自带时间戳能力，则挂载对齐器插件

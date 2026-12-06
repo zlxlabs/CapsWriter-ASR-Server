@@ -138,6 +138,16 @@ async def fake_asr_server(request, monkeypatch):
     """启动真实 v1 WebSocket 收发层与真 Queue/TaskHandler 子进程。"""
     options = dict(getattr(request, "param", {}))
     monkeypatch.setattr(ServerConfig, "seg_cut_snap", False)
+    if options.pop("break_final_sync", False):
+        # 最终收尾（标点回写 + 文件契约校验）已迁入父进程 ReorderMerger：
+        # 破坏点必须打在父进程真实收尾路径上，而不是旧 worker 内路径。
+        from core.server import reorder_merger as reorder_merger_module
+
+        monkeypatch.setattr(
+            reorder_merger_module,
+            "sync_tokens_from_text",
+            lambda tokens, timestamps, text: ([], []),
+        )
     manager = multiprocessing.Manager()
     sockets_id = manager.list()
     calls = manager.list()

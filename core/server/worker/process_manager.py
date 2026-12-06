@@ -14,6 +14,7 @@ from multiprocessing import Process, Manager
 from typing import TYPE_CHECKING
 from ..state import console
 from ..state import PHASE_LABELS, PROGRESS_LABELS
+from ..engines.factory import EngineFactory
 from config_server import ServerConfig as Config
 from . import start_worker
 from .check_model import check_model
@@ -22,6 +23,11 @@ if TYPE_CHECKING:
     from ..app import CapsWriterServer
 
 PROCESS_MONITOR_INTERVAL_SECONDS = 1
+
+
+def _earliest_submission(submitted) -> float:
+    """在途段集合的最早提交时间：dict 取最小 seq 提交时刻，deque 夹具取队首。"""
+    return min(submitted.values()) if isinstance(submitted, dict) else submitted[0]
 
 # 停滞看门狗的消息：同时写出「最后一次进展在哪个阶段」和「任务当前在哪个阶段」。
 # 只报其中一个都会在另一种停滞上误导：只报最后阶段，末帧后卡在 finish() 的解码
@@ -160,6 +166,11 @@ class ProcessManager:
                 status = self.app.state.queue_out.get(timeout=0.1)
                 if status["loaded"] is True:
                     self.aligner_status = status["aligner"]
+                    # worker 不再各自复制外置标点：父进程按需单份加载后供
+                    # ReorderMerger 共享（多 worker 时也只有这一份）
+                    if bool(status.get("needs_punc", False)):
+                        logger.info("引擎不自带标点，父进程单份加载外置标点模型...")
+                        self.app.state.punc_model = EngineFactory.create_punc_engine()
                     self.models_ready = True
                     break
             except (queue.Empty, OSError):
@@ -199,10 +210,10 @@ class ProcessManager:
             await _fail_stalled_ws_uploads(state, now)
             timeout = float(os.environ.get('CW_SEGMENT_TIMEOUT', '600'))
             expired = [
-                (key, submitted[0])
+                (key, _earliest_submission(submitted))
                 for key, submitted in state.pending_segments.items()
                 if submitted
-                and now - submitted[0] > timeout
+                and now - _earliest_submission(submitted) > timeout
                 and (record := state.tasks.get(key)) is not None
                 and record.status not in {'DONE', 'FAILED'}
             ]
@@ -259,6 +270,13 @@ class ProcessManager:
         # 防连续触发
         if not self.is_alive: return
         self.is_alive = False
+
+        # 父进程单份外置标点随服务收尾释放
+        punc_model = getattr(self.app.state, 'punc_model', None)
+        if punc_model is not None:
+            self.app.state.punc_model = None
+            if hasattr(punc_model, 'cleanup'):
+                punc_model.cleanup()
 
         if self._process and self._process.is_alive():
             logger.info(f"正在终止识别子进程 (PID: {self._process.pid})...")

@@ -187,6 +187,17 @@ async def _submit_pcm_segment(
 ) -> bool:
     """把共享 PCM 段绑定到真实 WS Task 并提交到 multiprocessing Queue。"""
     key = make_task_key('ws', msg.task_id, socket_id)
+    if state is not None and not await _acquire_segment_slot(
+        state, key, websocket
+    ):
+        return False
+    # 拿到名额后分配任务内单调段序号：父进程 ReorderMerger 按它有序重排
+    seq_no = 0
+    if state is not None:
+        record = state.tasks.get(key)
+        if record is not None:
+            seq_no = record.segments
+            record.segments += 1
     task = Task(
         type=msg.source,
         data=segment.data,
@@ -200,17 +211,11 @@ async def _submit_pcm_segment(
         context=msg.context,
         language=msg.language,
         owner_kind='ws',
+        seq_no=seq_no,
     )
-    if state is not None and not await _acquire_segment_slot(
-        state, key, websocket
-    ):
-        return False
     queue_in.put(task)
     if state is not None:
-        record = state.tasks.get(key)
-        if record is not None:
-            record.segments += 1
-        register_segment_submission(state, key, time.monotonic())
+        register_segment_submission(state, key, time.monotonic(), seq_no=seq_no)
     logger.debug(
         f"提交音频片段，任务ID: {msg.task_id}, 切点: {segment.offset:.2f}s, "
         f"偏移: {segment.offset}s, 数据大小: {len(segment.data)} bytes"
@@ -279,6 +284,13 @@ async def _submit_final_audio(websocket, msg, cache, app, socket_id: str) -> boo
         return False
     segment = cache.final_segment(msg.seg_overlap)
     key = make_task_key('ws', msg.task_id, socket_id)
+    if not await _acquire_segment_slot(
+        app.state, key, websocket
+    ):
+        return False
+    record = app.state.tasks[key]
+    seq_no = record.segments
+    record.segments += 1
     task = Task(
         type=msg.source,
         data=segment.data,
@@ -292,14 +304,10 @@ async def _submit_final_audio(websocket, msg, cache, app, socket_id: str) -> boo
         context=msg.context,
         language=msg.language,
         owner_kind='ws',
+        seq_no=seq_no,
     )
-    if not await _acquire_segment_slot(
-        app.state, key, websocket
-    ):
-        return False
     app.state.queue_in.put(task)
-    app.state.tasks[key].segments += 1
-    register_segment_submission(app.state, key, time.monotonic())
+    register_segment_submission(app.state, key, time.monotonic(), seq_no=seq_no)
     logger.debug(f"提交最终片段，任务ID: {msg.task_id}, 数据大小: {len(segment.data)} bytes")
     cache.reset()
     return True

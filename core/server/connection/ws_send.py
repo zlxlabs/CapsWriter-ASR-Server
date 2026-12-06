@@ -1,6 +1,7 @@
 import asyncio
 import queue
-from ..schema import Result
+from ..reorder_merger import ReorderMerger
+from ..schema import Result, SegmentResult
 from ..state import (
     acknowledge_segment_result,
     ensure_server_runtime,
@@ -111,7 +112,9 @@ async def _consume_http_results(state, sink, results: asyncio.Queue) -> None:
         result = await results.get()
         if result is None:
             return
-        acknowledge_segment_result(state, task_key_from_result(result))
+        acknowledge_segment_result(
+            state, task_key_from_result(result), seq_no=result.seq_no
+        )
         await sink(result)
 
 
@@ -157,98 +160,132 @@ async def ws_send(app):
     ensure_server_runtime(state)
     logger.info("WebSocket 结果分发任务已启动")
     http_consumers = {}
+    # 有序重排合并器：优先复用预置实例（测试骨架/同进程重启），否则按父进程
+    # 单份外置标点自建；本次自建的在退出时关闭回收。
+    merger = getattr(state, 'reorder_merger', None)
+    owns_merger = merger is None
+    if owns_merger:
+        merger = ReorderMerger(getattr(state, 'punc_model', None))
+        state.reorder_merger = merger
 
     try:
         while True:
             _raise_completed_http_consumer_errors(http_consumers)
             try:
-                result: Result = await to_thread(queue_out.get, True, 1)
+                item = await to_thread(queue_out.get, True, 1)
             except queue.Empty:
                 # 空队列是正常空闲态；限时轮询可让停止时的工作线程及时返回。
                 continue
             _raise_completed_http_consumer_errors(http_consumers)
-            if result is None:
+            if item is None:
                 logger.info("收到退出通知，停止结果分发任务")
                 return
             # 测试骨架独立启动 sender 时，worker 的就绪信号可能仍在队列中。
-            if result is True:
+            if item is True:
                 continue
 
-            key = task_key_from_result(result)
-            record = state.tasks.get(key)
-            if record is None:
-                # HTTP 任务在结果持久化（或可靠 FAILED）之后就会释放运行态记录，
-                # 因此无记录的 HTTP 结果按契约属于迟到结果：记账丢弃，不覆盖终态。
-                logger.debug(
-                    f"丢弃终态或无主迟到结果 task={result.task_id} "
-                    f"socket={result.socket_id} owner_kind={result.owner_kind}"
-                )
-                continue
-            if record.status in {'DONE', 'FAILED'}:
-                logger.debug(
-                    f"丢弃终态或无主迟到结果 task={result.task_id} "
-                    f"socket={result.socket_id}"
-                )
-                continue
-
-            if result.owner_kind == 'http':
-                sink = state.http_result_sink
-                if sink is None:
-                    raise RuntimeError('HTTP 结果持久消费者未注入')
-                # HTTP 终态唯一收尾人是结果 sink（落库→转换→释放一体完成）；
-                # 非阻塞投递由每 Job 队列维持顺序，消费者确认段后再等待 sink，
-                # 保留在途段背压且不占住唯一的 queue_out 分发循环。
-                consumer = http_consumers.get(result.task_id)
-                if consumer is None:
-                    results = asyncio.Queue()
-                    task = asyncio.create_task(
-                        _consume_http_results(state, sink, results)
+            if isinstance(item, SegmentResult):
+                # 无主/终态任务的迟到段：先过滤再吞入，不给已封口任务续命
+                key = task_key_from_result(item)
+                record = state.tasks.get(key)
+                if record is None:
+                    logger.debug(
+                        f"丢弃终态或无主迟到结果 task={item.task_id} "
+                        f"socket={item.socket_id} owner_kind={item.owner_kind}"
                     )
-                    consumer = (results, task)
-                    http_consumers[result.task_id] = consumer
-                results, _ = consumer
-                results.put_nowait(result)
-                if result.is_final or result.error_code:
-                    results.put_nowait(None)
-                logger.debug(f"已投递 HTTP 识别结果 task={result.task_id}")
-                continue
+                    continue
+                if record.status in {'DONE', 'FAILED'}:
+                    logger.debug(
+                        f"丢弃终态或无主迟到结果 task={item.task_id} "
+                        f"socket={item.socket_id}"
+                    )
+                    continue
+                ready_results = await merger.ingest(item)
+                if not ready_results:
+                    continue
+            else:
+                ready_results = [item]
 
-            acknowledge_segment_result(state, key)
-            websocket = state.sockets.get(key[1])
-            outbound = state.out_queues.get(result.socket_id)
-            if websocket is None or outbound is None:
-                logger.debug(f"客户端 {result.socket_id} 已断开，丢弃结果 task={result.task_id}")
-                transition_terminal(state, key, 'FAILED')
-                continue
+            for result in ready_results:
+                key = task_key_from_result(result)
+                record = state.tasks.get(key)
+                if record is None:
+                    # HTTP 任务在结果持久化（或可靠 FAILED）之后就会释放运行态记录，
+                    # 因此无记录的 HTTP 结果按契约属于迟到结果：记账丢弃，不覆盖终态。
+                    logger.debug(
+                        f"丢弃终态或无主迟到结果 task={result.task_id} "
+                        f"socket={result.socket_id} owner_kind={result.owner_kind}"
+                    )
+                    continue
+                if record.status in {'DONE', 'FAILED'}:
+                    logger.debug(
+                        f"丢弃终态或无主迟到结果 task={result.task_id} "
+                        f"socket={result.socket_id}"
+                    )
+                    continue
 
-            if result.error_code:
-                schedule_error_close(
-                    state,
-                    websocket,
-                    result.socket_id,
-                    result.task_id,
-                    result.error_code,
-                    result.error_message,
-                    result.error_code in {'inference_failed', 'inference_timeout', 'internal', 'slow_consumer'},
-                )
-                continue
+                if result.owner_kind == 'http':
+                    sink = state.http_result_sink
+                    if sink is None:
+                        raise RuntimeError('HTTP 结果持久消费者未注入')
+                    # HTTP 终态唯一收尾人是结果 sink（落库→转换→释放一体完成）；
+                    # 非阻塞投递由每 Job 队列维持顺序，消费者确认段后再等待 sink，
+                    # 保留在途段背压且不占住唯一的 queue_out 分发循环。
+                    consumer = http_consumers.get(result.task_id)
+                    if consumer is None:
+                        results = asyncio.Queue()
+                        task = asyncio.create_task(
+                            _consume_http_results(state, sink, results)
+                        )
+                        consumer = (results, task)
+                        http_consumers[result.task_id] = consumer
+                    results, _ = consumer
+                    results.put_nowait(result)
+                    if result.is_final or result.error_code:
+                        results.put_nowait(None)
+                    logger.debug(f"已投递 HTTP 识别结果 task={result.task_id}")
+                    continue
 
-            try:
-                outbound.put_nowait(_result_json(result))
-            except asyncio.QueueFull:
-                schedule_error_close(
-                    state,
-                    websocket,
-                    result.socket_id,
-                    result.task_id,
-                    'slow_consumer',
-                    '客户端出站队列已满，服务端关闭该连接',
-                    True,
-                )
-                continue
+                acknowledge_segment_result(state, key, seq_no=result.seq_no)
+                websocket = state.sockets.get(key[1])
+                outbound = state.out_queues.get(result.socket_id)
+                if websocket is None or outbound is None:
+                    logger.debug(f"客户端 {result.socket_id} 已断开，丢弃结果 task={result.task_id}")
+                    transition_terminal(state, key, 'FAILED')
+                    continue
 
-            if result.is_final:
-                transition_terminal(state, key, 'DONE')
-            logger.debug(f"已分发识别结果 task={result.task_id} socket={result.socket_id}")
+                if result.error_code:
+                    schedule_error_close(
+                        state,
+                        websocket,
+                        result.socket_id,
+                        result.task_id,
+                        result.error_code,
+                        result.error_message,
+                        result.error_code in {'inference_failed', 'inference_timeout', 'internal', 'slow_consumer'},
+                    )
+                    continue
+
+                try:
+                    outbound.put_nowait(_result_json(result))
+                except asyncio.QueueFull:
+                    schedule_error_close(
+                        state,
+                        websocket,
+                        result.socket_id,
+                        result.task_id,
+                        'slow_consumer',
+                        '客户端出站队列已满，服务端关闭该连接',
+                        True,
+                    )
+                    continue
+
+                if result.is_final:
+                    transition_terminal(state, key, 'DONE')
+                logger.debug(f"已分发识别结果 task={result.task_id} socket={result.socket_id}")
     finally:
         await _stop_http_consumers(http_consumers)
+        if owns_merger:
+            merger.close()
+            if getattr(state, 'reorder_merger', None) is merger:
+                state.reorder_merger = None

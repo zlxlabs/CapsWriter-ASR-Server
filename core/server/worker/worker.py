@@ -71,9 +71,9 @@ class RecognizerWorker:
         # 1. 系统环境配置
         self._setup_environment()
 
-        # 2. 载入核心识别模型
+        # 2. 载入核心识别模型（外置标点不在子进程加载，由父进程单份加载后共享）
         logger.info("Worker 正在加载语音识别模型...")
-        self.loader.load()
+        self.loader.load(load_punc=False)
         
         # 3. 将加载好的引擎委派给处理器
         self.handler.set_engine(
@@ -82,10 +82,11 @@ class RecognizerWorker:
             aligner=self.loader.aligner
         )
         
-        # 4. 通知主进程模型已加载成功
+        # 4. 通知主进程模型已加载成功；needs_punc 让父进程按需单份加载外置标点
         self.handler.queue_out.put({
             "loaded": True,
             "aligner": self.loader.aligner_status,
+            "needs_punc": self.loader.needs_punc,
         })
         
         # 5. Windows 下物理内存清理 (优化项)

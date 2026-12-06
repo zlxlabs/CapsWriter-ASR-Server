@@ -47,7 +47,7 @@ from core.server.http_server import HttpServer  # noqa: E402
 from core.server.state import ServerState, make_task_key  # noqa: E402
 from core.server.connection.ws_send import fail_active_tasks, ws_send  # noqa: E402
 from core.server.worker.process_manager import ProcessManager  # noqa: E402
-from tests.harness.worker import run_recording_worker  # noqa: E402
+from tests.harness.worker import result_payload, run_recording_worker  # noqa: E402
 
 pytest.importorskip("aiohttp", reason="未安装 aiohttp==3.14.3；HTTP 入口默认关闭")
 
@@ -241,7 +241,16 @@ async def running_runner_server(tmp_path: Path, *, options=None):
 
     runner = HttpFileRunner(state, http_server)
     http_server.attach_runner(runner)
-    state.http_result_sink = runner.result_sink
+    # Worker 只回传单段增量 SegmentResult；结果记录器分两段取证：
+    # 子进程 recording_put 记真实跨队列 SegmentResult（event=segment），
+    # 父进程这里记 ReorderMerger 产出、即将被持久化消费的 Result（event=result）。
+    result_sink = runner.result_sink
+
+    async def recording_sink(result):
+        received.append({"event": "result", **result_payload(result)})
+        await result_sink(result)
+
+    state.http_result_sink = recording_sink
     # 镜像生产 Application：终态收尾（finalize_http_job）从 state.app 取真实 runner
     app.http_file_runner = runner
     state.app = app
