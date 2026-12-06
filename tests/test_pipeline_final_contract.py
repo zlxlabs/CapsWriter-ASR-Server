@@ -80,6 +80,17 @@ class _IdentityFormatter:
         return text
 
 
+class _CountingFormatter:
+    """记录 format 调用入参的桩，用于断言最终收尾的标点推理调用次数。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def format(self, text):
+        self.calls.append(text)
+        return f"{text}。" if text else text
+
+
 @pytest.fixture(autouse=True)
 def disable_optional_text_rewrites(monkeypatch):
     monkeypatch.setattr(ServerConfig, "format_num", False)
@@ -351,4 +362,32 @@ def test_http_owner_uses_the_same_final_contract():
     )
 
     assert result.owner_kind == "http"
+    assert "".join(result.tokens) == result.text_accu
+
+
+def test_final_formats_text_once_when_equal_to_text_accu():
+    # text 与 text_accu 相等时只跑一次 formatter.format，避免双倍标点开销
+    recognizer = _Recognizer("一二", ["一", "二"], [0.1, 0.2])
+    state = WorkerState()
+    formatter = _CountingFormatter()
+    pipeline = _pipeline(recognizer, state=state, formatter=formatter)
+
+    pipeline.process(_task("once", samples=1600, is_final=False))
+    result = pipeline.process(_task("once", samples=1599, is_final=True))
+
+    assert recognizer.calls == 1
+    assert formatter.calls == ["一二"]
+    assert result.text == result.text_accu == "一二。"
+    assert "".join(result.tokens) == result.text_accu
+
+
+def test_final_formats_text_and_accu_separately_when_different():
+    # 二者不同时仍各跑一次，保持完全一致的独立语义（防护既有行为不回退）
+    recognizer = _Recognizer("普通回显", ["字幕"], [0.37])
+    formatter = _CountingFormatter()
+    result = _pipeline(recognizer, formatter=formatter).process(_task("twice"))
+
+    assert formatter.calls == ["普通回显", "字幕"]
+    assert result.text == "普通回显。"
+    assert result.text_accu == "字幕。"
     assert "".join(result.tokens) == result.text_accu

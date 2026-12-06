@@ -122,7 +122,8 @@ class TaskHandler:
                 if self.buffer.is_empty:
                     task = self.queue_in.get(timeout=1)
                 else:
-                    task = self.queue_in.get(timeout=0.02)
+                    # 缓冲已有待处理任务时无需阻塞等新任务，立即返回继续轮转
+                    task = self.queue_in.get_nowait()
             except queue.Empty:
                 if self.buffer.is_empty:
                     self.cleanup_engines()

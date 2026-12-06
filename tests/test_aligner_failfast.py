@@ -59,7 +59,8 @@ def test_create_align_engine_raises_and_keeps_misplaced_model_diagnosis(monkeypa
 
 def test_create_punc_engine_propagates_constructor_failure(monkeypatch):
     class CTTransformerPuncEngine:
-        def __init__(self, model_path):
+        # 与真实引擎签名对齐：create_punc_engine 会传 num_threads 关键字
+        def __init__(self, model_path, num_threads=4):
             raise RuntimeError("标点模型损坏")
 
     module_name = "core.server.engines.ct_transformer.punc_engine"

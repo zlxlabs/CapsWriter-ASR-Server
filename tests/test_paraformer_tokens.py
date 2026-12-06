@@ -54,3 +54,15 @@ def test_nonzero_bpe_start_unchanged(paraformer_engine_cls):
     )
     assert tokens == ["hello"]
     assert timestamps == [0.08]
+
+
+def test_length_mismatch_fails_fast_instead_of_truncating(paraformer_engine_cls):
+    # tokens 与 timestamps 不等长时必须立刻抛错，不得静默截掉尾词
+    with pytest.raises(RuntimeError, match="PARAFORMER_TIMESTAMP_MISMATCH.*tokens=2"):
+        paraformer_engine_cls._post_process_tokens(["你", "好"], [0.1])
+
+
+def test_empty_timestamps_fails_fast_for_no_ts_header_model(paraformer_engine_cls):
+    # 无时间戳头的模型导出（timestamps=[]）也不得返回截断结果，须立刻报错
+    with pytest.raises(RuntimeError, match="PARAFORMER_TIMESTAMP_MISMATCH.*timestamps=0"):
+        paraformer_engine_cls._post_process_tokens(["你", "好"], [])

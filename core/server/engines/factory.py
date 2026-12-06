@@ -75,7 +75,7 @@ class EngineFactory:
         """创建标点引擎 (目前使用 CT-Transformer)"""
         from .ct_transformer.punc_engine import CTTransformerPuncEngine
         model_path = ModelPaths.punc_model_dir.as_posix()
-        return CTTransformerPuncEngine(model_path)
+        return CTTransformerPuncEngine(model_path, num_threads=Config.punc_num_threads)
 
     @staticmethod
     def create_align_engine() -> BaseAlignEngine:

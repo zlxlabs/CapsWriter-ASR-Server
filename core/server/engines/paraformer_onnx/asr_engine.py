@@ -63,6 +63,13 @@ class ParaformerEngine(BaseASREngine):
            - 非 ASCII ↔ 非 ASCII：无空格
            - 标点前后：无空格
         """
+        # 时间戳缺失或长度不等时立刻报错：zip 会静默截掉尾词，
+        # 无时间戳头的模型导出（timestamps=[]）也在此拦截
+        if len(tokens) != len(timestamps):
+            raise RuntimeError(
+                f"PARAFORMER_TIMESTAMP_MISMATCH: tokens={len(tokens)}, timestamps={len(timestamps)}"
+            )
+
         # Phase 1: 合并 BPE 子词 + 合并连续 ASCII 字母
         merged: List[Tuple[str, float, bool]] = []  # (text, ts, is_english)
         bpe_parts: List[str] = []

@@ -1,9 +1,12 @@
 # coding: utf-8
 """识别子进程按任务轮转，麦克风任务优先。"""
 
+import queue
+from types import SimpleNamespace
+
 from core.server.schema import Task
 from core.server.state import WorkerState
-from core.server.worker.task_handler import TaskBuffer
+from core.server.worker.task_handler import TaskBuffer, TaskHandler
 
 
 def make_task(task_id, segment, source="file"):
@@ -49,3 +52,25 @@ def test_multiple_microphone_tasks_rotate_ahead_of_files():
     buffer.enqueue(make_task("mic-b", 1, source="mic"))
 
     assert [buffer.pop().data.decode() for _ in range(3)] == ["mic-a1", "mic-b1", "A1"]
+
+
+def test_drain_queue_with_nonempty_buffer_uses_nowait(monkeypatch):
+    """缓冲非空时 drain 必须走 get_nowait，不再空等 timeout 阻塞 20ms。"""
+    handler = TaskHandler(SimpleNamespace(), SimpleNamespace(), ["socket"], WorkerState())
+    handler.buffer.enqueue(make_task("A", 1))
+
+    calls = {"get": 0, "get_nowait": 0}
+
+    def fake_get(*args, **kwargs):
+        calls["get"] += 1
+        raise queue.Empty()
+
+    def fake_get_nowait():
+        calls["get_nowait"] += 1
+        raise queue.Empty()
+
+    monkeypatch.setattr(handler.queue_in, "get", fake_get, raising=False)
+    monkeypatch.setattr(handler.queue_in, "get_nowait", fake_get_nowait, raising=False)
+
+    assert handler.drain_queue() is True
+    assert calls == {"get": 0, "get_nowait": 1}
