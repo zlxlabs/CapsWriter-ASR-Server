@@ -33,6 +33,7 @@ class RecognizerWorker:
         sockets_id: ListProxy,
         stdin_fn: int = None,
         active_http_jobs: ListProxy = None,
+        drain_batch: int | None = None,
     ):
         # 1. 初始化核心状态
         self.state = WorkerState()
@@ -45,6 +46,7 @@ class RecognizerWorker:
             sockets_id,
             self.state,
             active_http_jobs,
+            drain_batch,
         )
         
         # 3. 状态追踪
