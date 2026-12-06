@@ -52,6 +52,15 @@ def check_model() -> None:
             Path(ParaformerArgs.paraformer),
             Path(ParaformerArgs.tokens),
         ]
+    elif model_type == 'sensevoice_sherpa':
+        # 路径以 SenseVoiceSherpaArgs 为准（CW_SENSEVOICE_SHERPA_MODEL/TOKENS 可覆盖），
+        # 与加载器检查同一真实路径。
+        from config_server import SenseVoiceSherpaArgs
+        model_dir = Path(SenseVoiceSherpaArgs.model).parent
+        required_files = [
+            Path(SenseVoiceSherpaArgs.model),
+            Path(SenseVoiceSherpaArgs.tokens),
+        ]
     elif model_type == 'qwen_asr':
         model_dir = ModelPaths.qwen3_asr_gguf_dir
         required_files = [
@@ -84,6 +93,7 @@ def check_model() -> None:
     - 'fun_asr_nano'
     - 'sensevoice'
     - 'paraformer'
+    - 'sensevoice_sherpa'
     - 'qwen_asr'
     - 'qwen_asr_mlx'  (仅 Apple Silicon)
 

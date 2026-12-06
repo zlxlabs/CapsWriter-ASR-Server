@@ -13,7 +13,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # master 主线一份代码同时支持 Win/Linux/Mac 多平台、多部署实例：部署差异（引擎、
 # 端口、GPU 开关）一律通过环境变量切换，无需改动源码，避免代码漂移。可用变量：
 #   --- 部署标识（区分同机多实例）---
-#   CW_MODEL_TYPE             ASR 引擎：qwen_asr(默认)/qwen_asr_mlx/fun_asr_nano/sensevoice/paraformer
+#   CW_MODEL_TYPE             ASR 引擎：qwen_asr(默认)/qwen_asr_mlx/fun_asr_nano/sensevoice/paraformer/sensevoice_sherpa
 #   CW_PORT                   WebSocket 监听端口：6016(默认)
 #   CW_ADDR                   WebSocket 监听地址：0.0.0.0(默认)
 #   CW_LOG_LEVEL              服务端日志级别：DEBUG(默认)/INFO/WARNING/ERROR/CRITICAL
@@ -36,6 +36,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_PARAFORMER_TOKENS      Paraformer 词表路径：默认模型目录下 tokens.txt
 #   CW_PARAFORMER_THREADS     Paraformer ONNX 推理线程数：4(默认)，正整数
 #   CW_PUNC_THREADS           CT-Transformer 标点模型 ONNX 线程数：4(默认)，正整数
+#   --- SenseVoice-Sherpa 高速引擎（sherpa-onnx C++ 内核，自带标点/ITN/时间戳）---
+#   CW_SENSEVOICE_SHERPA_MODEL     模型路径：默认 model_dir 下官方 2024-07-17 int8 版 model.int8.onnx
+#   CW_SENSEVOICE_SHERPA_TOKENS    词表路径：默认该模型目录下 tokens.txt
+#   CW_SENSEVOICE_SHERPA_THREADS   ONNX 推理线程数：4(默认)，正整数
+#   CW_SENSEVOICE_SHERPA_LANGUAGE  识别语言：auto(默认)/zh/en/ja/ko/yue，其他值启动即报错
+#   CW_SENSEVOICE_SHERPA_USE_ITN   是否启用逆文本正则化（口语数字→阿拉伯数字）：1(默认)/0
 # 示例（Linux GPU 部署）：export CW_ONNX_PROVIDER=CUDA CW_LLM_USE_GPU=1
 # 示例（Mac MLX 部署到 6017）：export CW_MODEL_TYPE=qwen_asr_mlx CW_PORT=6017 CW_ALIGNER_LLM_USE_GPU=1
 # ---------------------------------------------------------------------------
@@ -68,6 +74,22 @@ def _env_positive_int(key: str, default: int) -> int:
     return num
 
 
+def _env_sensevoice_sherpa_language(key: str, default: str = 'auto') -> str:
+    """读取 SenseVoice-Sherpa 识别语言环境变量。
+
+    允许值仅限 auto/zh/en/ja/ko/yue（大小写不敏感，规范化为小写）；
+    未设置或仅空白时回落 default；其他值在加载配置时立刻抛 ValueError，
+    避免等到推理阶段才发现配置错误。
+    """
+    val = _env_str(key, '')
+    if not val.strip():
+        return default
+    normalized = val.strip().lower()
+    if normalized not in {'auto', 'zh', 'en', 'ja', 'ko', 'yue'}:
+        raise ValueError(f"{key} 必须是 auto/zh/en/ja/ko/yue 之一，当前值: {val}")
+    return normalized
+
+
 # 服务端配置
 class ServerConfig:
     addr = _env_str('CW_ADDR', '0.0.0.0')   # 监听地址，环境变量可覆盖
@@ -80,8 +102,9 @@ class ServerConfig:
     # 标点模型 ONNX 推理线程数（CW_PUNC_THREADS 可覆盖）
     punc_num_threads = _env_positive_int('CW_PUNC_THREADS', 4)
 
-    # 语音模型选择：'qwen_asr', 'qwen_asr_mlx', 'fun_asr_nano', 'sensevoice', 'paraformer'
+    # 语音模型选择：'qwen_asr', 'qwen_asr_mlx', 'fun_asr_nano', 'sensevoice', 'paraformer', 'sensevoice_sherpa'
     #   'qwen_asr_mlx' 为 Apple MLX 版 Qwen3-ASR，仅 Apple Silicon (arm64 macOS) 可用
+    #   'sensevoice_sherpa' 为 sherpa-onnx C++ 内核高速版 SenseVoice，自带标点/ITN/时间戳
     #   部署时由 CW_MODEL_TYPE 覆盖，无需改源码
     model_type = _env_str('CW_MODEL_TYPE', 'qwen_asr')
 
@@ -172,6 +195,12 @@ class ModelPaths:
     sensevoice_decoder = sensevoice_dir / 'SenseVoice-CTC.fp16.onnx'
     sensevoice_tokenizer = sensevoice_dir / 'tokenizer.bpe.model'
 
+    # SenseVoice-Sherpa 高速引擎模型路径（官方原版 2024-07-17 int8，自带标点）
+    # 注意：切勿使用 2025-09-09 无标点粤语微调版，目录名锁定官方原版以防误用
+    sensevoice_sherpa_dir = model_dir / 'SenseVoice-Sherpa' / 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17'
+    sensevoice_sherpa_model = sensevoice_sherpa_dir / 'model.int8.onnx'
+    sensevoice_sherpa_tokens = sensevoice_sherpa_dir / 'tokens.txt'
+
 
     # Fun-ASR-Nano 模型路径，自带标点
     fun_asr_nano_gguf_dir = model_dir / 'Fun-ASR-Nano' / 'Fun-ASR-Nano-GGUF'
@@ -227,6 +256,26 @@ class SenseVoiceArgs:
     onnx_provider = _env_str('CW_ONNX_PROVIDER', 'CPU')  # ONNX 推理后端 (CPU/CUDA/DML)，环境变量可覆盖
     top_k = 8                   # 热词检索的 CTC 空间大小
     dml_pad_to = 30             # 开启 DirectML 加速时，短音频统一填充到指定长度，有加速效果
+
+
+class SenseVoiceSherpaArgs:
+    """SenseVoice-Sherpa 高速引擎参数配置
+
+    公开类属性集合与 SenseVoiceSherpaConfig dataclass 字段严格对应
+    （EngineFactory 会原样展开 __dict__）。语言固定在构造期绑定，
+    provider 固定 'cpu'（已实测 CoreML 慢 7~10 倍，不随 CW_ONNX_PROVIDER 改变）。
+    """
+
+    model = _env_str('CW_SENSEVOICE_SHERPA_MODEL', ModelPaths.sensevoice_sherpa_model.as_posix())
+    tokens = _env_str('CW_SENSEVOICE_SHERPA_TOKENS', ModelPaths.sensevoice_sherpa_tokens.as_posix())
+    num_threads = _env_positive_int('CW_SENSEVOICE_SHERPA_THREADS', 4)
+    sample_rate = 16000
+    feature_dim = 80
+    decoding_method = 'greedy_search'
+    provider = 'cpu'            # 已实测 CoreML 慢 7~10 倍，固定 CPU
+    language = _env_sensevoice_sherpa_language('CW_SENSEVOICE_SHERPA_LANGUAGE', 'auto')
+    use_itn = _env_bool('CW_SENSEVOICE_SHERPA_USE_ITN', True)
+    debug = False
 
 
 class FunASRNanoGGUFArgs:
