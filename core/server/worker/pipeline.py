@@ -14,6 +14,7 @@
 
 import re
 import time
+from typing import List
 from core.server.state import WorkerState, console
 from core.server.schema import SegmentResult, Task, Result
 from core.server.formatter import TextFormatter
@@ -34,6 +35,26 @@ from core.server.merger import (
 
 def _normalize_display(text: str) -> str:
     return re.sub(r'\s+', ' ', text.replace('@@', '').strip())
+
+
+def make_failed_segment(task: Task, exc: BaseException) -> SegmentResult:
+    """构造单段推理失败的 SegmentResult（error_code='inference_failed'）。
+
+    批路径里单段失败不能让同批其他段陪葬，因此失败在这里转成结果对象而不是
+    异常上抛；TaskHandler 读到 error_code 后负责登记 failed_tasks 与清缓冲。
+    """
+    return SegmentResult(
+        task_id=task.task_id,
+        socket_id=task.socket_id,
+        type=task.type,
+        seq_no=task.seq_no,
+        owner_kind=task.owner_kind,
+        error_code='inference_failed',
+        error_message=(
+            f"推理片段 offset={task.offset:.3f}s，"
+            f"{type(exc).__name__}: {exc}"
+        ),
+    )
 
 
 class TaskPipeline:
@@ -61,6 +82,50 @@ class TaskPipeline:
         added_chars = len(result.text) - prev_len
 
         logger.debug(f"简单拼接: +{added_chars} 字符, 片段={len(segment_text)}, 总={len(result.text)}")
+
+    def _fill_segment(self, segment: SegmentResult, task: Task,
+                      samples, stream) -> None:
+        """单段推理完成后的一致后处理：回显、文件对齐、长度校验、字段回填。
+
+        process_segment 与 process_segments_batch 共用，保证两条路径的
+        对齐门控与契约校验完全同源。
+        """
+        # 读取引擎文本；有时间戳时在 token 交接后生成回显。
+        asr_raw_text = stream.result.text
+        logger.info(f'模型输出：{asr_raw_text}')
+        console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
+
+        # 路径 B: 对齐增强 (仅针对文件任务)
+        # 门控：仅在“文件任务”且“引擎不支持时间戳”时，才调用外部 Aligner
+        caps = self.recognizer.capabilities
+        if (task.type == 'file'
+            and EngineCapabilities.TIMESTAMPS not in caps 
+            and stream.result.text.strip()):
+            if not self.aligner:
+                raise RuntimeError(f"文件任务缺少对齐器: task={task.task_id}")
+            logger.debug(f"🚩 [Pipeline] 正在对文件分片执行对齐补齐...")
+            align_res = self.aligner.align(audio=samples, text=stream.result.text, language=task.language, offset_sec=0.0)
+            if not align_res or not align_res.items:
+                raise RuntimeError(
+                    f"对齐器未返回时间戳: task={task.task_id}, 文本长度={len(stream.result.text)}"
+                )
+            stream.result.tokens = [it.text for it in align_res.items]
+            stream.result.timestamps = [it.start_time for it in align_res.items]
+
+        if len(stream.result.tokens) != len(stream.result.timestamps):
+            raise RuntimeError(
+                "模型 tokens/timestamps 长度不一致: "
+                f"task={task.task_id}, tokens={len(stream.result.tokens)}, "
+                f"timestamps={len(stream.result.timestamps)}"
+            )
+
+        segment.raw_text = asr_raw_text
+        segment.tokens = list(process_tokens_safely(stream.result.tokens))
+        segment.timestamps = list(stream.result.timestamps)
+        # 有效重叠：扣到不超过本段实际采样数，供父进程 token/text 去重使用
+        overlap_samples = min(round(task.overlap * task.samplerate), len(samples))
+        segment.overlap = overlap_samples / task.samplerate
+        segment.is_final = task.is_final
 
     def process_segment(self, task: Task) -> SegmentResult:
         """
@@ -104,43 +169,80 @@ class TaskPipeline:
         self.recognizer.decode_stream(stream, context=task.context, language=task.language)
         segment.time_complete = time.time()
 
-        # 3. 读取引擎文本；有时间戳时在 token 交接后生成回显。
-        asr_raw_text = stream.result.text
-        logger.info(f'模型输出：{asr_raw_text}')
-        console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
-
-        # 4. 路径 B: 对齐增强 (仅针对文件任务)
-        # 门控：仅在“文件任务”且“引擎不支持时间戳”时，才调用外部 Aligner
-        caps = self.recognizer.capabilities
-        if (task.type == 'file'
-            and EngineCapabilities.TIMESTAMPS not in caps 
-            and stream.result.text.strip()):
-            if not self.aligner:
-                raise RuntimeError(f"文件任务缺少对齐器: task={task.task_id}")
-            logger.debug(f"🚩 [Pipeline] 正在对文件分片执行对齐补齐...")
-            align_res = self.aligner.align(audio=samples, text=stream.result.text, language=task.language, offset_sec=0.0)
-            if not align_res or not align_res.items:
-                raise RuntimeError(
-                    f"对齐器未返回时间戳: task={task.task_id}, 文本长度={len(stream.result.text)}"
-                )
-            stream.result.tokens = [it.text for it in align_res.items]
-            stream.result.timestamps = [it.start_time for it in align_res.items]
-
-        if len(stream.result.tokens) != len(stream.result.timestamps):
-            raise RuntimeError(
-                "模型 tokens/timestamps 长度不一致: "
-                f"task={task.task_id}, tokens={len(stream.result.tokens)}, "
-                f"timestamps={len(stream.result.timestamps)}"
-            )
-
-        segment.raw_text = asr_raw_text
-        segment.tokens = list(process_tokens_safely(stream.result.tokens))
-        segment.timestamps = list(stream.result.timestamps)
-        # 有效重叠：扣到不超过本段实际采样数，供父进程 token/text 去重使用
-        overlap_samples = min(round(task.overlap * task.samplerate), len(samples))
-        segment.overlap = overlap_samples / task.samplerate
-        segment.is_final = task.is_final
+        # 3. 读取引擎文本；对齐门控与字段回填与批路径同源
+        self._fill_segment(segment, task, samples, stream)
         return segment
+
+    def process_segments_batch(self, tasks: List[Task]) -> List[SegmentResult]:
+        """
+        无状态批量推理：预处理逐段做，非空段合并成一次 GPU 批解码，
+        后处理逐段做；返回与 tasks 顺序一一对应的 SegmentResult。
+
+        逐段语义与 process_segment 完全一致，仅把「逐段 decode_stream」换成
+        「一次 decode_streams」。单段失败（预处理 / 对齐 / 契约校验）只把该段
+        换成 error_code='inference_failed' 的结果，同批其余段照常交付；
+        decode_streams 本身抛异常则原样上抛，由 TaskHandler 整批标失败。
+        """
+        # GPU 加速活跃时间更新（只要有任务进来就刷新）
+        if Config.gpu_boost_enabled and self.state.gpu_boosted:
+            self.state.gpu_last_active = time.time()
+
+        segments: List[SegmentResult] = []
+        pending: List[tuple] = []  # (下标, task, samples)
+        for index, task in enumerate(tasks):
+            logger.info(f"任务 {task.task_id[:8]}, 语言={task.language}, 类型={task.type}")
+
+            try:
+                samples, duration_delta = decode_segment_samples(task)
+            except Exception as e:
+                segments.append(make_failed_segment(task, e))
+                continue
+
+            segment = SegmentResult(
+                task_id=task.task_id,
+                socket_id=task.socket_id,
+                type=task.type,
+                seq_no=task.seq_no,
+                offset=task.offset,
+                duration_delta=duration_delta,
+                time_start=task.time_start,
+                time_submit=task.time_submit,
+                owner_kind=task.owner_kind,
+            )
+            segments.append(segment)
+
+            # 空音频或极短音频，跳过推理直接返回（不进 GPU 批）
+            if samples is None:
+                segment.skipped_empty = True
+                segment.time_complete = time.time()
+                segment.is_final = task.is_final
+                continue
+            pending.append((index, task, samples))
+
+        if not pending:
+            return segments
+
+        streams = []
+        for _, task, samples in pending:
+            stream = self.recognizer.create_stream()
+            stream.accept_waveform(task.samplerate, samples)
+            streams.append(stream)
+
+        self.recognizer.decode_streams(
+            streams,
+            contexts=[task.context for _, task, _ in pending],
+            languages=[task.language for _, task, _ in pending],
+        )
+        completed_at = time.time()
+
+        for (index, task, samples), stream in zip(pending, streams):
+            segments[index].time_complete = completed_at
+            try:
+                self._fill_segment(segments[index], task, samples, stream)
+            except Exception as e:
+                segments[index] = make_failed_segment(task, e)
+
+        return segments
 
     def process(self, task: Task) -> Result:
         """

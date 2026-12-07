@@ -12,12 +12,16 @@ from collections import OrderedDict, deque
 from multiprocessing import Queue
 from multiprocessing.managers import ListProxy
 import queue
-from .pipeline import TaskPipeline
+import time
+from .pipeline import TaskPipeline, make_failed_segment
 from ..schema import SegmentResult
 from ..state import TaskKey, WorkerState, task_key_from_task
 from .gpu_boost import GpuBoostManager
 from . import logger
 from config_server import ServerConfig as Config
+
+# 零等待抢占的类型：mic 实时语音与 cmd 命令永不为凑批而等待
+PRIORITY_TYPES = ('mic', 'cmd')
 
 
 class TaskBuffer:
@@ -51,6 +55,59 @@ class TaskBuffer:
             self._buffers.move_to_end(key)
 
         return task
+
+    def pop_batch(self, max_size: int) -> list:
+        """批量出队：mic / cmd 零等待抢占；否则按跨任务轮转取最多 max_size 条 file。
+
+        队首出现 mic / cmd 时只弹这 1 条，保证实时语音与命令不被凑批拖住；
+        全是 file 时沿用 pop() 的跨任务轮转规则（每弹 1 条 move_to_end，
+        空 deque 删除），一旦某缓冲的新队首变成 mic / cmd 就停止本批。
+        """
+        if not self._buffers:
+            return []
+
+        priority_key = next(
+            (key for key, buf in self._buffers.items()
+             if buf[0].type in PRIORITY_TYPES),
+            None,
+        )
+        if priority_key is not None:
+            buf = self._buffers[priority_key]
+            task = buf.popleft()
+            if not buf:
+                del self._buffers[priority_key]
+            else:
+                self._buffers.move_to_end(priority_key)
+            return [task]
+
+        tasks = []
+        while len(tasks) < max_size:
+            key = next(
+                (key for key, buf in self._buffers.items() if buf[0].type == 'file'),
+                None,
+            )
+            if key is None:
+                break
+            buf = self._buffers[key]
+            task = buf.popleft()
+            if not buf:
+                del self._buffers[key]
+            else:
+                self._buffers.move_to_end(key)
+            tasks.append(task)
+        return tasks
+
+    def has_priority_task(self) -> bool:
+        """缓冲中是否存在 mic / cmd 队首（存在则不得为凑批而等待）。"""
+        return any(buf[0].type in PRIORITY_TYPES for buf in self._buffers.values())
+
+    def has_final_task(self) -> bool:
+        """缓冲中是否已有 is_final 段（有则不得为凑批而等待，避免拖住任务收尾）。"""
+        return any(task.is_final for buf in self._buffers.values() for task in buf)
+
+    def pending_count(self) -> int:
+        """缓冲中待处理的总段数。"""
+        return sum(len(buf) for buf in self._buffers.values())
 
     def cleanup_tasks(self, active_checker) -> None:
         """按活跃 owner 清理缓冲任务（worker 无状态后不再有 session 可查）。"""
@@ -90,7 +147,9 @@ class TaskHandler:
         self.active_http_jobs = active_http_jobs
         self.state = state
         # None 沿用全局配置；多 Worker 池由 ProcessManager 传 1，
-        # 保证每个 Worker 一次只取 1 段，不囤积共享队列
+        # 保证每个 Worker 一次只取 1 段，不囤积共享队列。
+        # 显式传入值是硬约束：set_engine 不得因引擎批能力把它放大。
+        self._explicit_drain_batch = drain_batch
         self.drain_batch = Config.drain_batch if drain_batch is None else drain_batch
 
         self.recognizer = None
@@ -108,6 +167,10 @@ class TaskHandler:
         self.punc_model = punc_model
         self.aligner = aligner
         self.pipeline = TaskPipeline(recognizer, punc_model, aligner, self.state)
+        # 批解码引擎需要一次取够一批段才不白等 GPU；显式 drain_batch（多 Worker
+        # 池的 1）不动，其余引擎没有 max_batch_size，max() 后仍是原值。
+        if self._explicit_drain_batch is None:
+            self.drain_batch = max(Config.drain_batch, getattr(recognizer, 'max_batch_size', 1))
 
     def drain_queue(self) -> bool:
         """单轮最多取入配置数量的任务。Returns: False = 退出信号。"""
@@ -207,8 +270,72 @@ class TaskHandler:
         # multiprocessing 队列由 feeder 线程异步序列化，交付前无需再快照。
         self.queue_out.put(segment)
 
+    def _coalesce_for_batch(self, target_batch: int, wait_ms: int) -> bool:
+        """在有界窗口内为凑批补段。Returns: False = 收到退出信号。
+
+        仅在「全是 file、无 is_final、还没凑满」时才等；一旦等到 mic / cmd /
+        is_final 或凑满就立即返回，实时麦克风与任务收尾不会被拖住。
+        """
+        if target_batch <= 1 or wait_ms <= 0:
+            return True
+        if self.buffer.has_priority_task() or self.buffer.has_final_task():
+            return True
+        if self.buffer.pending_count() >= target_batch:
+            return True
+
+        deadline = time.monotonic() + wait_ms / 1000.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            try:
+                task = self.queue_in.get(timeout=remaining)
+            except queue.Empty:
+                return True
+            if task is None:
+                return False
+
+            key = task_key_from_task(task)
+            if not self._owner_is_active(key):
+                logger.debug(f"跳过非活动 {key[0]} 任务: {task.task_id[:8]}")
+                continue
+            if key in self.failed_tasks:
+                logger.debug(f"跳过已失败任务迟到片段: {task.task_id[:8]}")
+                if task.is_final:
+                    self.failed_tasks.discard(key)
+                continue
+
+            self.buffer.enqueue(task)
+            if (self.buffer.pending_count() >= target_batch
+                    or self.buffer.has_priority_task()
+                    or self.buffer.has_final_task()):
+                return True
+
+    def handle_audio_batch(self, tasks: list):
+        """批量文件段：一次 GPU 批解码 + 逐段隔离失败，按顺序回传 SegmentResult。
+
+        decode_streams 整批抛异常时本批全部标失败并各回一条错误段；
+        单段对齐/校验失败只标该段，同批其余段照常交付。
+        """
+        try:
+            segments = self.pipeline.process_segments_batch(tasks)
+        except Exception as e:
+            for task in tasks:
+                key = task_key_from_task(task)
+                self.failed_tasks.add(key)
+                self.buffer.discard(key)
+                self.queue_out.put(make_failed_segment(task, e))
+            return
+
+        for task, segment in zip(tasks, segments):
+            if segment.error_code:
+                key = task_key_from_task(task)
+                self.failed_tasks.add(key)
+                self.buffer.discard(key)
+            self.queue_out.put(segment)
+
     def loop(self):
-        """核心任务循环：drain 队列 → 清理断连 → 轮转执行一个。"""
+        """核心任务循环：drain 队列 → 清理断连 → 轮转执行一个（或一批）。"""
         logger.info("TaskHandler 开始工作循环 (公平调度)")
 
         while True:
@@ -216,15 +343,31 @@ class TaskHandler:
                 if not self.drain_queue():
                     break
 
-                task = self.buffer.pop()
-                if task is None:
+                # 仅当引擎真正提供批解码能力时才走批路径；其余引擎行为不变
+                if hasattr(self.recognizer, 'decode_streams'):
+                    batch_cap = getattr(self.recognizer, 'max_batch_size', 1)
+                else:
+                    batch_cap = 1
+
+                if batch_cap > 1:
+                    if not self._coalesce_for_batch(
+                        batch_cap, getattr(self.recognizer, 'batch_wait_ms', 0)
+                    ):
+                        break
+                    tasks = self.buffer.pop_batch(batch_cap)
+                else:
+                    task = self.buffer.pop()
+                    tasks = [] if task is None else [task]
+
+                if not tasks:
                     continue
 
-                # 根据任务类型分派
-                if task.type == 'cmd':
-                    self.handle_command_task(task)
+                if len(tasks) > 1:
+                    self.handle_audio_batch(tasks)
+                elif tasks[0].type == 'cmd':
+                    self.handle_command_task(tasks[0])
                 else:
-                    self.handle_audio_task(task)
+                    self.handle_audio_task(tasks[0])
 
                 self.cleanup()
             except InterruptedError:

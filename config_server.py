@@ -44,6 +44,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_SENSEVOICE_SHERPA_THREADS   ONNX 推理线程数：4(默认)，正整数
 #   CW_SENSEVOICE_SHERPA_LANGUAGE  识别语言：auto(默认)/zh/en/ja/ko/yue，其他值启动即报错
 #   CW_SENSEVOICE_SHERPA_USE_ITN   是否启用逆文本正则化（口语数字→阿拉伯数字）：1(默认)/0
+#   --- Qwen3-ASR MLX（Apple Silicon）GPU 批解码 ---
+#   CW_MLX_BATCH_SIZE         单次 GPU 批解码段数上限：16(默认)，正整数；设为 1 即退回纯单段模式
+#   CW_MLX_BATCH_WAIT_MS      长文件凑批最大微等毫秒数：50(默认)，非负整数；0 表示不等待，
+#                             直接取当前已就绪段（mic / cmd / is_final 段始终零等待）
 # 示例（Linux GPU 部署）：export CW_ONNX_PROVIDER=CUDA CW_LLM_USE_GPU=1
 # 示例（Mac MLX 部署到 6017）：export CW_MODEL_TYPE=qwen_asr_mlx CW_PORT=6017 CW_ALIGNER_LLM_USE_GPU=1
 # ---------------------------------------------------------------------------
@@ -73,6 +77,24 @@ def _env_positive_int(key: str, default: int) -> int:
         raise ValueError(f"{key} 必须是正整数，当前值: {val}") from exc
     if num <= 0:
         raise ValueError(f"{key} 必须是正整数，当前值: {val}")
+    return num
+
+
+def _env_nonneg_int(key: str, default: int) -> int:
+    """读取非负整数型环境变量，未设置或为空时返回默认值；非法值 fail-fast 上抛。
+
+    与 _env_positive_int 的差别只在 0 是否合法：等待时长等「0 表示关闭」的
+    开关量用它，误写成负数必须立刻报错而不是被悄悄当成关闭。
+    """
+    val = _env_str(key, '')
+    if not val:
+        return default
+    try:
+        num = int(val)
+    except ValueError as exc:
+        raise ValueError(f"{key} 必须是非负整数，当前值: {val}") from exc
+    if num < 0:
+        raise ValueError(f"{key} 必须是非负整数，当前值: {val}")
     return num
 
 
@@ -343,6 +365,11 @@ class QwenASRMLXArgs:
     model = _env_str('CW_MLX_MODEL', 'Qwen/Qwen3-ASR-1.7B')
     dtype = _env_str('CW_MLX_DTYPE', '') or None   # 'float16' / 'bfloat16' / 空=库默认
     chunk_size = 80.0                              # 单段最大音频时长（秒），超出截断
+    # GPU 批解码：单次批解码的段数上限。1 即退回纯单段模式（逐段 Session.transcribe）
+    batch_size = _env_positive_int('CW_MLX_BATCH_SIZE', 16)
+    # 长文件首批凑批的最大微等毫秒数；0 表示不等待，直接取当前已就绪段。
+    # mic / cmd / is_final 段永不等待，实时麦克风不饿死
+    batch_wait_ms = _env_nonneg_int('CW_MLX_BATCH_WAIT_MS', 50)
     verbose = False
 
 
