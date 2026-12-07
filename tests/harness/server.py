@@ -110,8 +110,10 @@ def run_managed_fake_server(
     process_manager._wait_for_models()
 
     async def serve():
-        from core.tools.daemon_executor import SimpleDaemonExecutor
-        asyncio.get_running_loop().set_default_executor(SimpleDaemonExecutor())
+        from core.server.connection.server_manager import bounded_io_executor
+
+        executor = bounded_io_executor()
+        asyncio.get_running_loop().set_default_executor(executor)
         server = await websockets.serve(
             functools.partial(ws_recv, app=app),
             "127.0.0.1",
@@ -135,6 +137,7 @@ def run_managed_fake_server(
             await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5)
             server.close()
             await asyncio.wait_for(server.wait_closed(), timeout=5)
+            executor.shutdown(wait=False, cancel_futures=True)
 
     asyncio.run(serve())
 
@@ -425,10 +428,11 @@ def run_managed_http_server(
         await http_server.stop()
 
     async def serve():
-        from core.tools.daemon_executor import SimpleDaemonExecutor
+        from core.server.connection.server_manager import bounded_io_executor
 
         loop = asyncio.get_running_loop()
-        loop.set_default_executor(SimpleDaemonExecutor())
+        executor = bounded_io_executor()
+        loop.set_default_executor(executor)
         stopping = asyncio.Event()
         for name in ("SIGTERM", "SIGINT"):
             signum = getattr(signal, name, None)
@@ -476,6 +480,9 @@ def run_managed_http_server(
         await asyncio.wait_for(
             asyncio.gather(*tasks, return_exceptions=True), timeout=15
         )
+        # 全部任务与收尾（http_server.stop 等）都已退出、不再向默认执行器提交后，
+        # 才能关池：wait=False + cancel_futures 只清队内未启动任务，不阻塞退出。
+        executor.shutdown(wait=False, cancel_futures=True)
         if ws_server is not None:
             ws_server.close()
             await asyncio.wait_for(ws_server.wait_closed(), timeout=5)

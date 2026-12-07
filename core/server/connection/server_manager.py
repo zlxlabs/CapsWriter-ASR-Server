@@ -8,12 +8,28 @@ WebSocket 管理器 (SocketManager)
 
 import asyncio
 import functools
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import websockets
+
 from config_server import ServerConfig as Config
 from .ws_recv import ws_recv
 from .ws_send import ws_send
 from .health import process_request
 from .. import logger # Server module logger
+
+
+def bounded_io_executor() -> ThreadPoolExecutor:
+    """事件循环默认执行器：有界常驻线程池（IO 密集：分发轮询、VAD 切点搜索）。
+
+    替代原先每提交新建守护线程的 SimpleDaemonExecutor——ws_send 每秒
+    queue.get 轮询曾导致每秒建/毁 OS 线程，高并发下线程数也无上限。
+    """
+    return ThreadPoolExecutor(
+        max_workers=min(8, (os.cpu_count() or 4) + 2),
+        thread_name_prefix="cw-io",
+    )
 
 
 class SocketManager:
@@ -26,6 +42,7 @@ class SocketManager:
         self.app = app
         self._is_running = False
         self._server = None  # websockets.serve 返回的 server 对象
+        self._executor = None
 
     async def start(self):
         """
@@ -37,9 +54,10 @@ class SocketManager:
 
         loop = self.app.loop
         
-        # 1. 优化守护线程执行器 (防止阻塞事件循环)
-        from core.tools.daemon_executor import SimpleDaemonExecutor
-        loop.set_default_executor(SimpleDaemonExecutor())
+        # 1. 有界默认执行器（防止阻塞事件循环）；实例挂在 self._executor，
+        #    退出时在下方 finally 中 shutdown。
+        self._executor = bounded_io_executor()
+        loop.set_default_executor(self._executor)
 
         # 2. 准备连接处理器 (注入 app 引用)
         handler = functools.partial(ws_recv, app=self.app)
@@ -83,6 +101,9 @@ class SocketManager:
                     if not task.done():
                         task.cancel()
                 await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5)
+                # 发送/监控任务已停，不会再向默认执行器提交；wait=False +
+                # cancel_futures 只清队内未启动的任务，收尾不阻塞退出。
+                self._executor.shutdown(wait=False, cancel_futures=True)
             
         self._is_running = False
         logger.info("SocketManager: WebSocket 服务已退出")
