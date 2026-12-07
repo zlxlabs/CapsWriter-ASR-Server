@@ -126,8 +126,11 @@ def test_gguf_engine_rejects_audio_over_chunk_size(monkeypatch):
 async def test_final_file_cut_does_not_wait_for_more_audio(monkeypatch):
     class Finder:
         def find(self, chunks, lo, hi, nominal):
-            assert hi == 72.0
-            return 72.0, False
+            # 卡4 起切点搜索窗按字节片投递：切片起点 = floor4(max(0, lo-WARMUP))
+            # = floor4(9.0) = 8.0s，lo/hi/nominal 为切片局部坐标；返回局部切点
+            # 64.0，加回 8.0 后绝对切点仍达 max_cut=72 ——「末段不等待」契约不变。
+            assert (lo, hi, nominal) == (10.0 - 8.0, 72.0 - 8.0, 15.0 - 8.0)
+            return 72.0 - 8.0, False
 
     monkeypatch.setattr(ServerConfig, "seg_cut_snap", True)
     monkeypatch.setattr(shared_segmenter, "engine_segment_limit", lambda: 80.0)

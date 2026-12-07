@@ -12,6 +12,7 @@ from core.server.connection import ws_recv
 from core.server.connection.ws_recv import AudioCache, _submit_segments, _validate_segmentation
 from core.server.schema import Result
 from core.server import segmenter as shared_segmenter
+from core.server.connection.segmenter import FRAME_SAMPLES
 from core.server.segmenter import PcmSegmenter
 from core.server.worker.audio import process_audio_task
 
@@ -394,6 +395,16 @@ async def test_cut_finder_receives_detached_snapshot():
     assert len(finder.received) == 1
     snapshot, was_live_reference = finder.received[0]
     assert type(snapshot) is bytes
-    assert len(snapshot) == total_bytes
+    # 卡4 起快照是切点搜索窗字节片而非整块缓冲：lo=1.0 → 起点 floor4(max(0,
+    # lo-WARMUP)) = 0，终点帧对齐 min(hi=10, total=12) = 160256 采样的前缀；
+    # 「独立快照、不携带活引用」的不变式不变。
+    window_end_samples = (
+        -(-int(10.0 * AudioFormat.SAMPLE_RATE) // FRAME_SAMPLES) * FRAME_SAMPLES
+    )
+    expected_window_bytes = min(
+        total_bytes, window_end_samples * AudioFormat.BYTES_PER_SAMPLE
+    )
+    assert len(snapshot) == expected_window_bytes
+    assert snapshot == b"x" * expected_window_bytes
     # 传入当刻不得是内部缓冲的活引用（否则线程池读到并发变更的缓冲）
     assert was_live_reference is False

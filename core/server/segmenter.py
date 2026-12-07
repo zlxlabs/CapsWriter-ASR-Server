@@ -20,7 +20,14 @@ from config_server import (
     ServerConfig as Config,
 )
 from core.constants import AudioFormat
+from .connection.segmenter import FRAME_SAMPLES, WARMUP_SEC
 from . import logger
+
+# 切点搜索窗字节片的起点对齐粒度：64000 采样 = 4.0s = 512 帧 × 125。
+# 既是 32ms 帧的整数倍（切点帧吸附随切片起点整体平移，结果不变），
+# 又保证切片起点秒数（字节数 / 64000）是二进制浮点精确值，
+# find() 内部 "秒×采样率→样本下标" 换算与全量缓冲路径逐位一致。
+CUT_WINDOW_ALIGN_SAMPLES = FRAME_SAMPLES * 125
 
 
 def engine_segment_limit() -> float | None:
@@ -229,14 +236,32 @@ class PcmSegmenter:
             else:
                 hi = nominal + w_after
 
+            # 只投递搜索窗字节：起点向下对齐到 4.0s 网格并预留 WARMUP_SEC
+            # 预热，终点帧对齐到 min(hi, total_sec)；lo/hi/nominal 平移到
+            # 切片局部坐标，返回切点再加回起点，切点与可信标志与全量
+            # 缓冲调用逐位一致。
+            window_hi = min(hi, self.duration)
+            start_samples = (
+                int(max(0.0, lo - WARMUP_SEC) * AudioFormat.SAMPLE_RATE)
+                // CUT_WINDOW_ALIGN_SAMPLES
+            ) * CUT_WINDOW_ALIGN_SAMPLES
+            end_samples = min(
+                len(self._chunks) // AudioFormat.BYTES_PER_SAMPLE,
+                -(-int(window_hi * AudioFormat.SAMPLE_RATE) // FRAME_SAMPLES)
+                * FRAME_SAMPLES,
+            )
+            start_byte = start_samples * AudioFormat.BYTES_PER_SAMPLE
+            end_byte = end_samples * AudioFormat.BYTES_PER_SAMPLE
+            slice_start = start_byte / AudioFormat.BYTES_PER_SECOND
             cut, confident = await loop.run_in_executor(
                 None,
                 self.cut_finder.find,
-                bytes(self._chunks),
-                lo,
-                hi,
-                nominal,
+                bytes(self._chunks[start_byte:end_byte]),
+                lo - slice_start,
+                hi - slice_start,
+                nominal - slice_start,
             )
+            cut += slice_start
             if (
                 not is_final
                 and not confident
