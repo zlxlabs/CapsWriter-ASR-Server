@@ -572,10 +572,11 @@ def run_pool_server(info_queue, control_queue, calls, observed, *,
             observed.append(json.loads(item))
 
     async def serve():
-        from core.tools.daemon_executor import SimpleDaemonExecutor
+        from core.server.connection.server_manager import bounded_io_executor
 
         loop = asyncio.get_running_loop()
-        loop.set_default_executor(SimpleDaemonExecutor())
+        executor = bounded_io_executor()
+        loop.set_default_executor(executor)
         state.sockets = {}
         state.out_queues = {}
         sender = asyncio.create_task(ws_send(app))
@@ -601,7 +602,13 @@ def run_pool_server(info_queue, control_queue, calls, observed, *,
 
         stopping = False
         while not stopping:
-            kind, payload = await to_thread(control_queue.get, True)
+            # 1s 超时轮询（与 ws_send 同一模式）：换有界线程池后线程是常驻可
+            # join 的，无限阻塞的 get(True) 会让 asyncio.run 收尾的
+            # shutdown_default_executor 永久 join，子进程无法退出。
+            try:
+                kind, payload = await to_thread(control_queue.get, True, 1)
+            except queue.Empty:
+                continue
             if kind == "submit":
                 await submit_tasks(payload)
             elif kind == "shutdown":
@@ -616,6 +623,9 @@ def run_pool_server(info_queue, control_queue, calls, observed, *,
         alive_after = [p.pid for p in process_manager._pool_processes() if p.is_alive()]
         manager.shutdown()
         info_queue.put(("stopped", alive_after, None))
+        # 主循环的 to_thread(control_queue.get) 已退出，之后不再向默认执行器提交；
+        # wait=False + cancel_futures 只清队内未启动任务，收尾不阻塞退出。
+        executor.shutdown(wait=False, cancel_futures=True)
 
     asyncio.run(serve())
 

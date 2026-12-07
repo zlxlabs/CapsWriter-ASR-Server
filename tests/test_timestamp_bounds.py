@@ -17,18 +17,26 @@ NOMINAL_CUT, SNAPPED_CUT, OVERLAP = 30.0, 30.12, 1.0
 
 
 class _SilenceFinder:
-    """确认合成 PCM 的静音切点存在，再返回帧对齐切点。"""
+    """确认合成 PCM 的静音切点存在，再返回帧对齐切点。
+
+    卡4 起切点搜索窗按窗口字节片投递：切片起点恒为 floor4(max(0, lo-WARMUP))
+    = floor4(24.0) = 24.0s（每轮迭代 lo=25/hi=31 以当前缓冲原点为坐标零点，
+    静音网格恰为 30.12 的整数倍，故相对位置逐轮不变），find() 收到的
+    lo/hi/nominal 与返回切点均为切片局部坐标。
+    """
+
+    SLICE_START = 24.0
 
     def __init__(self):
         self.calls = 0
 
     def find(self, chunks, lo, hi, nominal):
         samples = np.frombuffer(chunks, dtype="<f4")
-        cut_sample = round(SNAPPED_CUT * SAMPLE_RATE)
-        assert lo <= SNAPPED_CUT <= hi
+        cut_sample = round((SNAPPED_CUT - self.SLICE_START) * SAMPLE_RATE)
+        assert lo <= SNAPPED_CUT - self.SLICE_START <= hi
         assert np.all(samples[cut_sample - 16 : cut_sample + 16] == 0)
         self.calls += 1
-        return SNAPPED_CUT, True
+        return SNAPPED_CUT - self.SLICE_START, True
 
 
 class _FakeStream:
