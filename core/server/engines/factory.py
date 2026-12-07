@@ -5,7 +5,7 @@ from config_server import (
     ServerConfig as Config,
     ParaformerArgs, SenseVoiceArgs, SenseVoiceSherpaArgs,
     FunASRNanoGGUFArgs, Qwen3ASRGGUFArgs, QwenASRMLXArgs, QwenASRVLLMArgs,
-    ModelPaths, ForceAlignerGGUFArgs, ForceAlignerMLXArgs
+    ModelPaths, ForceAlignerGGUFArgs, ForceAlignerMLXArgs, ForceAlignerCUDAArgs
 )
 
 
@@ -92,7 +92,7 @@ class EngineFactory:
 
     @staticmethod
     def create_align_engine() -> BaseAlignEngine:
-        """创建对齐引擎：按 CW_ALIGNER_BACKEND 分流 gguf（默认）/ mlx。"""
+        """创建对齐引擎：按 CW_ALIGNER_BACKEND 分流 gguf（默认）/ mlx / cuda。"""
         backend = Config.aligner_backend.lower()
         if backend == 'gguf':
             try:
@@ -127,5 +127,15 @@ class EngineFactory:
             config = MLXAlignerConfig(**mlx_cfg_data)
             # 构造失败原样上抛：缺依赖/坏 dtype/坏 bits 都在启动预检期可见，不吞错
             return MLXForceAligner(config)
+        elif backend == 'cuda':
+            # 延迟导入：torch / qwen-asr 仅 CUDA 部署可用，只在选中此引擎时加载
+            from .force_aligner_cuda.align_engine import CUDAForceAligner, CUDAAlignerConfig
+            cuda_cfg_data = {
+                k: v for k, v in ForceAlignerCUDAArgs.__dict__.items()
+                if not k.startswith('_')
+            }
+            config = CUDAAlignerConfig(**cuda_cfg_data)
+            # 构造失败原样上抛：缺依赖/坏配置都在启动预检期可见，不吞错
+            return CUDAForceAligner(config)
         else:
-            raise ValueError(f"EngineFactory: 不支持的对齐器后端 '{backend}'（仅支持 gguf / mlx）")
+            raise ValueError(f"EngineFactory: 不支持的对齐器后端 '{backend}'（仅支持 gguf / mlx / cuda）")

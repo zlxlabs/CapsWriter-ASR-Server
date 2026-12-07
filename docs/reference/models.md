@@ -10,6 +10,7 @@
 | `fun_asr_nano` | ONNX + GGUF | ASR、标点、热词、时间戳 | GGUF 解码器，需要 llama.cpp 动态库 |
 | `qwen_asr` | ONNX + GGUF | ASR、标点 | Qwen3-ASR 1.7B；时间戳需额外的 Qwen3 ForcedAligner |
 | `qwen_asr_mlx` | Apple MLX | ASR、标点 | 只适用于 Apple Silicon；首次运行可从 Hugging Face 下载模型，或用 `CW_MLX_MODEL` 指向本地模型目录；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=mlx` 切换原生 MLX 版，免 llama.cpp） |
+| `qwen_asr_vllm` | vLLM OpenAI HTTP 侧车 | ASR、标点 | 把批解码投递到独立 `vllm serve` 进程（OpenAI 兼容 HTTP），本服务进程不加载 PyTorch/vLLM；Linux/NVIDIA GPU 推荐；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=cuda` 切换 CUDA 原生 PyTorch 版） |
 
 ## Qwen3-ASR MLX 引擎调优（Apple Silicon）
 
@@ -34,6 +35,41 @@ export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 
 - `CW_MLX_ALIGNER_BITS`：MLX 对齐器量化位数（默认 `4`；`8` 更高精度；`0` 为 FP16 不量化）。
 
 选择 `CW_ALIGNER_BACKEND=mlx` 时不再需要 llama.cpp 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产；`deploy/update.sh` 的 llama 预检也会相应跳过。
+
+## Qwen3-ASR vLLM 侧车 + CUDA 对齐器（Linux / NVIDIA GPU）
+
+`qwen_asr_vllm` 把 ASR 批解码投递到独立的 `vllm serve` 进程（OpenAI 兼容 HTTP 侧车），本服务进程零 PyTorch/vLLM 依赖；文件任务字级时间戳用 `CW_ALIGNER_BACKEND=cuda` 切到 CUDA 原生 PyTorch 对齐器（`Qwen3-ForcedAligner-0.6B` BF16）。RTX 3060 12GB 实测两者同卡共存总显存约 7.9 GiB / 12 GiB。
+
+### 1. 启动 vLLM 侧车
+
+```bash
+# 独立进程启动（与 CapsWriter 服务同机；显存紧张时可下调 --gpu-memory-utilization）
+vllm serve Qwen/Qwen3-ASR-1.7B \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.48 \
+  --max-model-len 2048 \
+  --max-num-seqs 32
+```
+
+RTX 3060 12GB 实测（`Qwen3-ASR-1.7B` BF16，`c=16` 峰值显存 6.10 GiB）：1 小时素材 ASR 仅 29.7s（约 121× 实时）。侧车是独立进程，可与同机其他服务共享同一份 `vllm serve`。
+
+### 2. CapsWriter 侧环境变量
+
+```bash
+export CW_MODEL_TYPE=qwen_asr_vllm
+export CW_VLLM_BASE_URL=http://127.0.0.1:8018   # 侧车根地址
+export CW_VLLM_BATCH_SIZE=16                     # 并发投递上限
+export CW_MAX_INFLIGHT_SEGMENTS=32               # 每任务在途段上限，配合凑批窗口
+export CW_ALIGNER_BACKEND=cuda                   # CUDA 原生 PyTorch 对齐器，免 llama.cpp
+export CW_CUDA_ALIGNER_DTYPE=bfloat16            # 权重 dtype（bfloat16/float16）
+export CW_CUDA_ALIGNER_DEVICE=cuda:0             # torch device
+```
+
+### 3. CUDA 对齐器实测与部署注意
+
+- CUDA 对齐器**固定按单段 `bs=1` 调用**官方 `qwen-asr` 包（不对外暴露批大小开关）：实测 `bs>=4` 变长批处理有 2.2s~4.4s 时间戳漂移；`bs=1` 下 1 小时素材（277 段 `15s+2s`）仅 18.65s（约 193× 实时），时间戳 0.0ms 偏差，新增显存约 1.83 GiB。
+- 对齐器与 `vllm serve` 同卡共存：约 7.9 GiB / 12 GiB（含 vLLM `c=16` 峰值 6.10 GiB）。
+- `deploy/update.sh`：`CW_ALIGNER_BACKEND` 规范化后为 `cuda` 时跳过 llama 预检（CUDA 对齐器不链 llama.cpp，不再需要 llama 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产）。
 
 ## 首次选择
 
