@@ -145,12 +145,12 @@ def _worker(queue_in, queue_out, name, attempts):
 def _offline(queue_in, queue_out, wav_path):
     with pytest.MonkeyPatch.context() as patch:
         audio_seen = []
-        native = _NativeContext(["normal", "normal"])
+        native = _NativeContext(["normal"])
         engine = _make_engine(patch, "qwen", native, audio_seen).engine
-        omitted = engine.transcribe(wav_path)
-        explicit = engine.transcribe(wav_path, duration=1.0)
-        zero = engine.transcribe(wav_path, duration=0.0)
-        queue_out.put((omitted.text, explicit.text, zero.text, audio_seen))
+        audio, _ = sf.read(wav_path, dtype="float32")
+        full = engine.asr(audio=audio, context="", language=None, chunk_size_sec=1.0)
+        zero = engine.asr(audio=np.zeros(0, dtype=np.float32), context="", language=None, chunk_size_sec=1.0)
+        queue_out.put((full.text, zero.text, audio_seen))
 
 
 def _offline_exhaustion(queue_in, queue_out, name, count, wav_path):
@@ -171,7 +171,8 @@ def _offline_exhaustion(queue_in, queue_out, name, count, wav_path):
                     DisplayReporter(verbose=False), 0.0,
                 )
             else:
-                result = engine.engine.transcribe(wav_path, duration=1.0)
+                audio, _ = sf.read(wav_path, dtype="float32")
+                result = engine.engine.asr(audio=audio, context="", language=None, chunk_size_sec=1.0)
         except RuntimeError as exc:
             queue_out.put(("error", str(exc)))
         else:
@@ -287,16 +288,16 @@ def non_silent_wav(tmp_path):
     return path, pcm
 
 
-def test_qwen_transcribe_reads_full_wav_by_default(non_silent_wav):
+def test_qwen_asr_consumes_full_ndarray(non_silent_wav):
     path, pcm = non_silent_wav
     with _child(_offline, str(path)) as (_, queue_out):
-        omitted, explicit, zero, received = queue_out.get(timeout=10)
-        assert omitted == explicit == TRANSCRIPT
-        assert zero == ""
-        assert len(received) == 2
-        for samples in received:
-            assert samples.shape == (16000,)
-            np.testing.assert_array_equal(samples, pcm.astype(np.float32) / 32768)
+        full_text, zero_text, received = queue_out.get(timeout=10)
+        assert full_text == TRANSCRIPT
+        assert zero_text == ""
+        assert len(received) == 1
+        (samples,) = received
+        assert samples.shape == (16000,)
+        np.testing.assert_array_equal(samples, pcm.astype(np.float32) / 32768)
 
 
 @pytest.mark.parametrize("name,count", [("fun", 7), ("qwen", 4)])

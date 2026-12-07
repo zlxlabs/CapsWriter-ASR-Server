@@ -3,8 +3,8 @@
 #   - onnxruntime-directml (Windows 专属) → onnxruntime (Linux CPU 跑 ONNX 编码器)
 #   - 补齐上游未显式声明、但运行时实际需要的包
 #
-# 另需系统包(apt)：libsndfile1  libvulkan1  vulkan-tools
-# GGUF 解码器 GPU 加速：llama.cpp b7798 的 Linux Vulkan .so 放入
+# 另需系统包(apt)：libvulkan1  vulkan-tools
+# GGUF 解码器 GPU 加速：llama.cpp b10621 的 Linux Vulkan .so 放入
 #   core/server/engines/llama/bin/  (libllama.so / libggml*.so / libggml-vulkan.so)
 
 # ASR core
@@ -22,7 +22,6 @@ pypinyin
 colorama
 
 # qwen_asr 引擎运行时
-soundfile
 srt
 tqdm
 requests
