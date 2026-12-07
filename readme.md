@@ -20,11 +20,29 @@
 
 ## 能力与模型
 
-- Paraformer、SenseVoice、Fun-ASR-Nano、Qwen3-ASR GGUF，以及仅 Apple Silicon 可用的 MLX 后端。
-- 协议通过 WebSocket 提交音频；`GET /health` 返回服务和推理 Worker 状态。
-- 可选 proxy 将多个 ASR 后端汇聚到单一入口。
+`CW_MODEL_TYPE` 可选：
 
-模型能力、文件目录和首次选择建议见[模型支持](docs/reference/models.md)与[模型下载说明](docs/guides/模型下载的若干问题.md)。按首次部署指南选择 Paraformer 时无需安装 llama.cpp 动态库；选择 Qwen、Fun-ASR 或时间戳对齐路径则需准备相应动态库。
+- `paraformer`
+- `sensevoice`
+- `sensevoice_sherpa`（高速多语种 int8）
+- `fun_asr_nano`
+- `qwen_asr`（GGUF）
+- `qwen_asr_mlx`（Apple Silicon 原生 MLX）
+- `qwen_asr_vllm`（Linux / NVIDIA GPU vLLM 侧车）
+
+协议通过 WebSocket 提交音频；`GET /health` 返回服务和推理 Worker 状态。可选 proxy 将多个 ASR 后端汇聚到单一入口。
+
+原生 MLX 对齐器（`CW_ALIGNER_BACKEND=mlx`）与原生 CUDA 对齐器（`CW_ALIGNER_BACKEND=cuda`）均**无需 llama.cpp 动态库**；仅 GGUF 解码器或 GGUF 对齐器需要 llama.cpp 动态库。按首次部署指南选择 `paraformer` 时同样不需要该动态库。
+
+**1 小时真实音频端到端性能速览**（口径：16kHz 3600s 音频，文件转录含标点与字级时间戳。详细参数与启动命令见[模型支持](docs/reference/models.md)。）
+
+| 方案 | 实测条件 | 1 小时端到端 | 资源与定位 |
+| --- | --- | --- | --- |
+| `sensevoice_sherpa` | Mac mini M2 Pro 16GB，多 Worker CPU int8 | **24.8s（145.2× 实时）** | 峰值内存约 1.5 GB；极速多语种 CPU 档 |
+| `qwen_asr_mlx` + `force_aligner_mlx` | Mac mini M2 Pro 16GB，FP16 `bs=16` + 4-bit MLX 对齐器 | **209.37s（17.19× 实时）**；相对逐段 CER 差异 0.00% | 峰值内存约 5.8 GB；Apple Silicon 无损高精度档 |
+| `qwen_asr_vllm` + `force_aligner_cuda` | RTX 3060 12GB，BF16 `bs=16` + BF16 CUDA 对齐器 `bs=1` | 服务端 `commit→DONE` **29.75s（121.01× 实时）**；含 115MB WAV 上传全程 **31.64s（113.78× 实时）** | 峰值显存 **9.41 GiB / 12 GiB**；HTTP 满载下 5s 实时 `mic` 抢占 `p50=201.1ms`；NVIDIA GPU 无损高精度 + 百倍速档 |
+
+模型能力、文件目录和首次选择建议见[模型支持](docs/reference/models.md)与[模型下载说明](docs/guides/模型下载的若干问题.md)。
 
 ## 进一步阅读
 

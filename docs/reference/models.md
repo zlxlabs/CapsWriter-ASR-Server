@@ -21,7 +21,7 @@ export CW_MODEL_TYPE=qwen_asr_mlx
 export CW_MLX_BATCH_SIZE=16          # 单次 GPU 批解码段数上限；64GB 内存机器可试 32
 export CW_MLX_BATCH_WAIT_MS=50       # 长文件凑批最大微等毫秒数；0 表示不等待
 export CW_MAX_INFLIGHT_SEGMENTS=32   # 每任务在途段上限，配合凑批窗口
-export CW_ALIGNER_BACKEND=mlx        # 原生 MLX 对齐器：免 llama.cpp 动态库，1 小时素材约 37.7s（4-bit）
+export CW_ALIGNER_BACKEND=mlx        # 原生 MLX 对齐器：免 llama.cpp 动态库，1 小时素材对齐器单组件约 37.7s（4-bit；全链路见下文实测对比）
 export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 0.9GB，实测对齐时间戳 start_time 与 FP16 一致）
 ```
 
@@ -38,7 +38,7 @@ export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 
 
 ## Qwen3-ASR vLLM 侧车 + CUDA 对齐器（Linux / NVIDIA GPU）
 
-`qwen_asr_vllm` 把 ASR 批解码投递到独立的 `vllm serve` 进程（OpenAI 兼容 HTTP 侧车），本服务进程零 PyTorch/vLLM 依赖；文件任务字级时间戳用 `CW_ALIGNER_BACKEND=cuda` 切到 CUDA 原生 PyTorch 对齐器（`Qwen3-ForcedAligner-0.6B` BF16）。RTX 3060 12GB 实测两者同卡共存总显存约 7.9 GiB / 12 GiB。
+`qwen_asr_vllm` 把 ASR 批解码投递到独立的 `vllm serve` 进程（OpenAI 兼容 HTTP 侧车），本服务进程零 PyTorch/vLLM 依赖；文件任务字级时间戳用 `CW_ALIGNER_BACKEND=cuda` 切到 CUDA 原生 PyTorch 对齐器（`Qwen3-ForcedAligner-0.6B` BF16）。RTX 3060 12GB 同卡共存要区分单组件估算与 1 小时真实全链路实测：单组件基准中 `vllm serve`（`c=16`）约 6.10 GiB、CUDA 对齐器（`bs=1`）新增约 1.83 GiB；全链路实测静默显存 6.78 GiB、1 小时压测峰值 **9.41 GiB / 12 GiB**（零 OOM，余量约 2.6 GiB）。早先「约 7.9 GiB」是单组件相加估算，不是全链路峰值。
 
 ### 1. 启动 vLLM 侧车
 
@@ -51,7 +51,9 @@ vllm serve Qwen/Qwen3-ASR-1.7B \
   --max-num-seqs 32
 ```
 
-RTX 3060 12GB 实测（`Qwen3-ASR-1.7B` BF16，`c=16` 峰值显存 6.10 GiB）：1 小时素材 ASR 仅 29.7s（约 121× 实时）。侧车是独立进程，可与同机其他服务共享同一份 `vllm serve`。
+RTX 3060 12GB 单组件基准（`Qwen3-ASR-1.7B` BF16，`c=16` 峰值显存 6.10 GiB）：1 小时素材 ASR 仅 29.7s（约 121× 实时）。侧车是独立进程，可与同机其他服务共享同一份 `vllm serve`。
+
+同机 1 小时真实端到端（BF16 `bs=16` + BF16 CUDA 对齐器 `bs=1`，文件转录含标点与字级时间戳）：服务端 `commit→DONE` **29.75s（121.01× 实时）**、含 115MB WAV 上传全程 **31.64s（113.78× 实时）**；HTTP 满载下 5s 实时 `mic` 抢占 `p50=201.1ms`。
 
 ### 2. CapsWriter 侧环境变量
 
@@ -78,9 +80,19 @@ export CW_CUDA_ALIGNER_DEVICE=cuda:0             # torch device
 ### 3. CUDA 对齐器实测与部署注意
 
 - CUDA 对齐器**固定按单段 `bs=1` 调用**官方 `qwen-asr` 包（不对外暴露批大小开关）：实测 `bs>=4` 变长批处理有 2.2s~4.4s 时间戳漂移；`bs=1` 下 1 小时素材（277 段 `15s+2s`）仅 18.65s（约 193× 实时），时间戳 0.0ms 偏差，新增显存约 1.83 GiB。
-- 对齐器与 `vllm serve` 同卡共存：约 7.9 GiB / 12 GiB（含 vLLM `c=16` 峰值 6.10 GiB）。
+- 对齐器与 `vllm serve` 同卡共存（RTX 3060 12GB）：单组件估算为 `vllm serve`（`c=16`）约 6.10 GiB、CUDA 对齐器（`bs=1`）新增约 1.83 GiB；1 小时真实全链路实测静默显存 6.78 GiB、压测峰值 **9.41 GiB / 12 GiB**（零 OOM，余量约 2.6 GiB）。早先「约 7.9 GiB」是单组件相加估算，不是全链路峰值。
 - **段级时间戳裁剪**：Qwen3-ForcedAligner 用 5000 类（0..400s，80ms 步长）分类头预测时间戳，不受输入分段音频时长约束；密集/重复文本下底层会吐出远超分段时长的时间戳。CUDA 与 MLX 对齐器都会先把时间戳硬裁进当前分段音频时长 `[0, 段长]` 再叠加段偏移，确保段级输出严格落在段内，防止越界时间戳在 overlap 归并时把本段文字交错插入后续段正文。
 - `deploy/update.sh`：`CW_ALIGNER_BACKEND` 规范化后为 `cuda` 时跳过 llama 预检（CUDA 对齐器不链 llama.cpp，不再需要 llama 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产）。
+
+## 1 小时端到端实测对比
+
+口径：16kHz 单声道 3600s 真实语音，全链路含解码、切段、ASR、字级时间戳对齐、标点与契约校验（`len(tokens)==len(timestamps)` 且 `"".join(tokens)==text_accu`）。下表只列已实测方案。M1 Max 64GB 可配 `CW_MLX_BATCH_SIZE=32`，但本表没有该机的 1 小时数字。上文 MLX 调优示例里「约 37.7s」与 CUDA 章节「ASR 仅 29.7s」「对齐器 18.65s」都是单组件耗时，不是本表全链路。
+
+| 方案 / 实测硬件 | 模型精度与对齐器 | 1 小时端到端耗时与实时倍率 | 显存/内存占用 | 备注 |
+| --- | --- | --- | --- | --- |
+| `sensevoice_sherpa` / Mac mini M2 Pro 16GB | 多 Worker CPU int8；原生标点与字级 CTC 时间戳，无外置对齐器 | **24.8s（145.2× 实时）** | 峰值内存约 1.5 GB | 极速多语种 CPU 档。本档实测未单列相对逐段 CER 与并发 `mic` 抢占延迟。 |
+| `qwen_asr_mlx` + `force_aligner_mlx` / Mac mini M2 Pro 16GB | FP16 `bs=16` + 4-bit MLX 对齐器 | **209.37s（17.19× 实时）** | 峰值内存约 5.8 GB | Apple Silicon 无损高精度档。相对逐段 CER 差异 0.00%。未单列并发 `mic` 抢占延迟。 |
+| `qwen_asr_vllm` + `force_aligner_cuda` / RTX 3060 12GB | BF16 `bs=16` + BF16 CUDA 对齐器 `bs=1` | 服务端 `commit→DONE` **29.75s（121.01× 实时）**；含 115MB WAV 上传全程 **31.64s（113.78× 实时）** | 峰值显存 **9.41 GiB / 12 GiB**（静默 6.78 GiB，零 OOM，余量约 2.6 GiB） | NVIDIA GPU 无损高精度 + 百倍速档。HTTP 满载下 5s 实时 `mic` 抢占 `p50=201.1ms`。本行未单列 CER 百分比。 |
 
 ## 首次选择
 
