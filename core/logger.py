@@ -1,10 +1,104 @@
 # coding: utf-8
 
 import os
+import sys
+import time
+import faulthandler
 import logging
+import signal
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 from rich.logging import RichHandler
+
+
+# faulthandler 崩溃转储目标文件的模块级引用：faulthandler 虽在内部持有目标对象，
+# 但不同解释器实现行为有差异，这里再持一份引用确保文件对象不被回收、fd 不被关闭，
+# 否则崩溃转储会静默写空。
+_faulthandler_file = None
+# 幂等闸：进程内只初始化一次，重复调用返回首次结果（不重复打开文件、不重复注册）
+_faulthandler_done = False
+_faulthandler_result = True
+
+
+def _open_fault_target(role: str, log_dir: str | None):
+    """按优先级解析 faulthandler 崩溃转储目标流。
+
+    优先级：CW_FAULT_LOG 环境变量 > 原始 sys.__stderr__（而非被 Rich / pytest
+    capsys 替换后的 sys.stderr）> logs/{role}_fault.log 独立追加文件。
+
+    Returns:
+        (target, ok, reason)：ok=False 表示显式指定的目标打不开，需 fail-open 降级。
+    """
+    env_path = (os.environ.get('CW_FAULT_LOG') or '').strip()
+    if env_path:
+        try:
+            return open(env_path, 'a', encoding='utf-8'), True, None
+        except OSError as exc:
+            # 显式指定的崩溃日志打不开：按 fail-open 降级上报，不静默换目标——
+            # 运维盯着 CW_FAULT_LOG 等崩溃栈，静默换目标等于让他们等一个不会出现的文件
+            return None, False, f'CW_FAULT_LOG={env_path} 打开失败: {exc}'
+
+    # 检查原始 stderr 是否具备有效 fileno()：Windows pythonw / 计划任务下
+    # sys.__stderr__ 可能为 None，Rich / capsys 包装对象无有效 fileno()
+    raw_stderr = sys.__stderr__
+    if raw_stderr is not None:
+        try:
+            if raw_stderr.fileno() >= 0:
+                return raw_stderr, True, None
+        except (AttributeError, ValueError, OSError):
+            pass
+
+    base_dir = log_dir or os.path.join(str(Path(__file__).resolve().parents[1]), 'logs')
+    os.makedirs(base_dir, exist_ok=True)
+    target = open(os.path.join(base_dir, f'{role}_fault.log'), 'a', encoding='utf-8')
+    # 写一行启动头便于归因（哪个角色、哪个进程、何时开始写崩溃栈）；faulthandler
+    # 直接写 fd 绕过缓冲，头部必须 flush 才能保证先于崩溃栈落盘
+    target.write(f'[faulthandler] role={role} pid={os.getpid()} time={time.strftime("%Y-%m-%d %H:%M:%S")}\n')
+    target.flush()
+    return target, True, None
+
+
+def enable_faulthandler(role: str, log_dir: str | None = None) -> bool:
+    """在进程启动早期启用 faulthandler（幂等，可安全多处调用）。
+
+    原生层（llama.cpp / onnxruntime / mlx / sherpa_onnx / torch）触发 SIGBUS /
+    SIGSEGV 时，把全线程 Python 调用栈写入目标流；POSIX 上另注册 SIGUSR1
+    作为运行期手动导出全线程堆栈的通道（chain=False：不执行默认终止）。
+
+    目标流优先级见 _open_fault_target。spawn 模式下子进程不继承父进程的
+    faulthandler 状态，主进程 / Worker / Proxy 三类入口都必须各自调用。
+
+    fail-open：目标打不开或启用失败只记一条含 faulthandler-init-degraded 的
+    降级 warning（可 grep），返回 False，不阻断服务启动。
+
+    Args:
+        role: 进程角色名，用于降级文件命名 logs/{role}_fault.log 与启动头
+        log_dir: 降级文件目录，默认仓库根 logs/
+
+    Returns:
+        True 表示已启用；False 表示 fail-open 降级；重复调用返回首次结果
+    """
+    global _faulthandler_file, _faulthandler_done, _faulthandler_result
+    if _faulthandler_done:
+        return _faulthandler_result
+    _faulthandler_done = True
+    try:
+        target, ok, reason = _open_fault_target(role, log_dir)
+        if not ok:
+            logging.getLogger(__name__).warning('faulthandler-init-degraded: role=%s %s', role, reason)
+            _faulthandler_result = False
+            return False
+        faulthandler.enable(file=target, all_threads=True)
+        if hasattr(signal, 'SIGUSR1'):
+            faulthandler.register(signal.SIGUSR1, file=target, all_threads=True, chain=False)
+        _faulthandler_file = target
+        _faulthandler_result = True
+        return True
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            'faulthandler-init-degraded: role=%s 启用 faulthandler 失败: %r', role, exc)
+        _faulthandler_result = False
+        return False
 
 
 class Logger:
