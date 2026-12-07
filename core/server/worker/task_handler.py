@@ -320,6 +320,12 @@ class TaskHandler:
         try:
             segments = self.pipeline.process_segments_batch(tasks)
         except Exception as e:
+            # 整批失败影响本批全部段，必须留一条可见日志（单条路径靠父进程
+            # ReorderMerger 的 error_code 上报；整批失败容易被误读成「没输出」）
+            logger.error(
+                f"批量推理失败，本批 {len(tasks)} 段全部标记 inference_failed: {e}",
+                exc_info=True,
+            )
             for task in tasks:
                 key = task_key_from_task(task)
                 self.failed_tasks.add(key)
