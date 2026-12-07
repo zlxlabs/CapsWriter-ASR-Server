@@ -250,6 +250,28 @@ def _env_nonneg_float(key: str, default: float) -> float:
     return num
 
 
+def _env_float_in_range(key: str, default: float, *, minimum: float, maximum: float) -> float:
+    """读取限定在 [minimum, maximum] 闭区间内的有限浮点数。
+
+    未设置、空串或纯空白回落 default；非数值、NaN/inf 或超出闭区间一律立即
+    抛 ValueError（fail-fast），绝不静默截断或回落默认值。
+    """
+    raw = os.environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        num = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"{key} 必须是 [{minimum}, {maximum}] 内的有限数值，当前值: {raw}"
+        ) from exc
+    if not math.isfinite(num) or num < minimum or num > maximum:
+        raise ValueError(
+            f"{key} 必须是 [{minimum}, {maximum}] 内的有限数值，当前值: {raw}"
+        )
+    return num
+
+
 # 服务端配置
 class ServerConfig:
     addr = _env_str('CW_ADDR', '0.0.0.0')   # 监听地址，环境变量可覆盖
@@ -533,6 +555,13 @@ class QwenASRVLLMArgs:
     timeout_sec = _env_positive_float('CW_VLLM_TIMEOUT_SEC', 120.0)
     max_tokens = _env_positive_int('CW_VLLM_MAX_TOKENS', 512)
     temperature = _env_nonneg_float('CW_VLLM_TEMPERATURE', 0.0)
+    # 贪心解码重复幻觉抑制：vLLM 在 temperature=0 且无重复惩罚时，真实长音频
+    # 上有段会陷入 512-token 重复循环（实测 RTX 3060，45/186 段）；标准 OpenAI
+    # 参数 frequency_penalty=0.1 可把循环段压回正常耗时并完整找回被吞语音。
+    # 设 0 完全禁用（请求体省略该键，兼容严格代理）。
+    frequency_penalty = _env_float_in_range(
+        'CW_VLLM_FREQUENCY_PENALTY', 0.1, minimum=0.0, maximum=2.0,
+    )
 
 
 class ForceAlignerMLXArgs:

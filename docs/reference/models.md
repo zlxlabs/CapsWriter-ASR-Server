@@ -34,7 +34,7 @@ export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 
 - `CW_MLX_ALIGNER_DTYPE`：MLX 对齐器权重 dtype（`float16`/`bfloat16`，空为库默认）。
 - `CW_MLX_ALIGNER_BITS`：MLX 对齐器量化位数（默认 `4`；`8` 更高精度；`0` 为 FP16 不量化）。
 
-选择 `CW_ALIGNER_BACKEND=mlx` 时不再需要 llama.cpp 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产；`deploy/update.sh` 的 llama 预检也会相应跳过。
+选择 `CW_ALIGNER_BACKEND=mlx` 时不再需要 llama.cpp 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产；`deploy/update.sh` 的 llama 预检也会相应跳过。与 CUDA 对齐器一样，原生 MLX 对齐器也会按当前分段音频时长裁剪越界时间戳（对齐器分类头不受输入分段时长约束），防止跨段正文交错污染。
 
 ## Qwen3-ASR vLLM 侧车 + CUDA 对齐器（Linux / NVIDIA GPU）
 
@@ -59,16 +59,27 @@ RTX 3060 12GB 实测（`Qwen3-ASR-1.7B` BF16，`c=16` 峰值显存 6.10 GiB）�
 export CW_MODEL_TYPE=qwen_asr_vllm
 export CW_VLLM_BASE_URL=http://127.0.0.1:8018   # 侧车根地址
 export CW_VLLM_BATCH_SIZE=16                     # 并发投递上限
+export CW_VLLM_FREQUENCY_PENALTY=0.1             # 抑制贪心解码重复幻觉循环；范围 0.0~2.0，设 0 完全禁用
 export CW_MAX_INFLIGHT_SEGMENTS=32               # 每任务在途段上限，配合凑批窗口
 export CW_ALIGNER_BACKEND=cuda                   # CUDA 原生 PyTorch 对齐器，免 llama.cpp
 export CW_CUDA_ALIGNER_DTYPE=bfloat16            # 权重 dtype（bfloat16/float16）
 export CW_CUDA_ALIGNER_DEVICE=cuda:0             # torch device
 ```
 
+### 2.5 请求参数：重复幻觉抑制
+
+`CW_VLLM_FREQUENCY_PENALTY`（默认 `0.1`，范围 `0.0~2.0`，设 `0` 禁用）：标准 OpenAI
+采样参数，随 `/v1/chat/completions` 请求体透传给 vLLM。`vllm serve` 在
+`temperature=0.0` 且无重复惩罚时，真实长音频上有段会陷入 512-token 重复幻觉循环
+（1 小时实测 45/186 段中招，单段耗时暴增 4 倍）；实测 `frequency_penalty=0.1` 可把
+循环段压回正常耗时并完整找回被循环吞掉的语音，正常段文字保持不变。设 `0` 时请求
+体完全省略该键，兼容拒绝未知参数的严格代理。
+
 ### 3. CUDA 对齐器实测与部署注意
 
 - CUDA 对齐器**固定按单段 `bs=1` 调用**官方 `qwen-asr` 包（不对外暴露批大小开关）：实测 `bs>=4` 变长批处理有 2.2s~4.4s 时间戳漂移；`bs=1` 下 1 小时素材（277 段 `15s+2s`）仅 18.65s（约 193× 实时），时间戳 0.0ms 偏差，新增显存约 1.83 GiB。
 - 对齐器与 `vllm serve` 同卡共存：约 7.9 GiB / 12 GiB（含 vLLM `c=16` 峰值 6.10 GiB）。
+- **段级时间戳裁剪**：Qwen3-ForcedAligner 用 5000 类（0..400s，80ms 步长）分类头预测时间戳，不受输入分段音频时长约束；密集/重复文本下底层会吐出远超分段时长的时间戳。CUDA 与 MLX 对齐器都会先把时间戳硬裁进当前分段音频时长 `[0, 段长]` 再叠加段偏移，确保段级输出严格落在段内，防止越界时间戳在 overlap 归并时把本段文字交错插入后续段正文。
 - `deploy/update.sh`：`CW_ALIGNER_BACKEND` 规范化后为 `cuda` 时跳过 llama 预检（CUDA 对齐器不链 llama.cpp，不再需要 llama 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产）。
 
 ## 首次选择

@@ -56,6 +56,7 @@ _VLLM_ENV_KEYS = (
     "CW_VLLM_TIMEOUT_SEC",
     "CW_VLLM_MAX_TOKENS",
     "CW_VLLM_TEMPERATURE",
+    "CW_VLLM_FREQUENCY_PENALTY",
 )
 
 
@@ -517,7 +518,6 @@ def test_health_200_constructs_and_sends_bearer(vllm_server):
         assert engine.max_batch_size == 16
         assert engine.batch_wait_ms == 50
     assert vllm_server.health_auths == ["Bearer test-key"]
-    engine.cleanup()
 
 
 def test_health_503_raises_vllm_health_failed(vllm_server):
