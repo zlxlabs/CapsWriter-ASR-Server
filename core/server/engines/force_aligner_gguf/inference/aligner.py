@@ -300,7 +300,7 @@ class QwenForcedAligner:
         t_dec_start = time.time()
         pos_base = np.arange(n_total, dtype=np.int32)
         pos_arr = np.concatenate([pos_base, pos_base, pos_base, np.zeros(n_total, dtype=np.int32)])
-        batch = llama.LlamaBatch(n_total * 4, embd_dim=1024)
+        batch = llama.LlamaBatch(n_total * 4, embd_dim=self.model.n_embd)
         batch.set_embd(full_embd, pos=pos_arr)
         for idx in ts_positions: batch.logits[idx] = 1 # 只计算 timestamp 处的 logits 以提速
         
@@ -314,8 +314,9 @@ class QwenForcedAligner:
         raw_ts = []
         for idx in ts_positions:
             logits_ptr = self.ctx.get_logits_ith(batch.n_tokens - (n_total - idx)) # 对应 batch 中的索引
-            logits = np.ctypeslib.as_array(logits_ptr, shape=(152064,))
-            raw_ts.append(np.argmax(logits[:4000]))
+            # 真实路径 logits_ptr 为 POINTER(c_float)，切片只取前 4000 个 float（缓冲长度为词表大小，远大于 4000）；
+            # 无须显式词表维度，避免硬编码魔数
+            raw_ts.append(np.argmax(logits_ptr[:4000]))
         del batch
         
         fixed_ts = self.processor.fix_timestamps(np.array(raw_ts))
