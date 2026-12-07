@@ -17,6 +17,7 @@ from .worker.process_manager import ProcessManager
 from .connection.server_manager import SocketManager
 from .http_server import HttpServer
 from .http_file_runner import HttpFileRunner
+from core.logger import enable_faulthandler
 from . import logger
 
 class CapsWriterServer:
@@ -133,6 +134,9 @@ class CapsWriterServer:
         # 防连续触发
         if self.is_alive: return
         self.is_alive = True
+
+        # 尽早启用 faulthandler：确保非 start_server.py 入口拉起也有保护（幂等）
+        enable_faulthandler('server')
 
         # 注册退出信号处理
         self._register_exit_signals()

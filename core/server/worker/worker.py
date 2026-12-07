@@ -17,6 +17,7 @@ from platform import system
 from .model_loader import ModelLoader
 from .task_handler import TaskHandler
 from ..state import WorkerState
+from core.logger import enable_faulthandler
 from . import logger
 
 
@@ -54,7 +55,10 @@ class RecognizerWorker:
         self._is_running = False
 
     def _setup_environment(self):
-        """配置运行环境 (输入接管、信号处理、资源回收)"""
+        """配置运行环境 (faulthandler、输入接管、信号处理、资源回收)"""
+        # 尽早启用 faulthandler：必须先于模型加载，原生层加载/推理崩溃才有栈可看（幂等）
+        enable_faulthandler('worker')
+
         if self.stdin_fn is not None:
             try:
                 sys.stdin = os.fdopen(self.stdin_fn)

@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from core.tools.build_info import get_git_sha
-from core.logger import setup_logger
+from core.logger import setup_logger, enable_faulthandler
 
 from .backend import BackendState
 from .router import NoCompatibleBackendError, NoHealthyBackendError, TaskRouter
@@ -422,6 +422,7 @@ def _parse_backend_config(backends_config):
 
 
 def run_proxy() -> None:
+    enable_faulthandler('proxy')
     proxy = build_proxy_from_config()
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(proxy.start())
