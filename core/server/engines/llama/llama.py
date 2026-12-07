@@ -446,11 +446,11 @@ def init():
         os.add_dll_directory(os.getcwd())
     logger.info(f"初始化 llama.cpp，跳转至：{Path.cwd()}")
 
-    # 绑定 llama api
-    bind_llama_lib()
-    
-    # 跳回到原来目录
-    os.chdir(original_cwd)
+    # 绑定 llama api；finally 确保 bind 失败时也恢复原目录（避免异常后 cwd 悬挂在 lib_dir）
+    try:
+        bind_llama_lib()
+    finally:
+        os.chdir(original_cwd)
     logger.info(f"恢复至目录：{Path.cwd()}")
     
     return True
@@ -519,9 +519,6 @@ class LlamaModel:
         """(Native) 单个 Token 转字符串 Piece"""
         return self.token_to_bytes(token_id).decode('utf-8', errors='replace')
 
-    def token_bos(self) -> int:
-        return llama_vocab_bos(self.vocab)
-
     def token_eos(self) -> int:
         return llama_vocab_eos(self.vocab)
         
@@ -574,10 +571,11 @@ class LlamaContext:
         return llama_decode(self.ptr, struct)
 
     def decode_token(self, token_id):
-        """
-        原子操作：设置单 Token Batch 并执行解码
-        """
-        return self.decode(get_one_batch(token_id))
+        # token_arr 强引用须存活至 llama_decode 返回：
+        # llama_batch_get_one 只在 batch 中登记裸指针，不持有数组引用，
+        # 数组若先行被回收即构成原生层 Use-After-Free
+        token_arr = (llama_token * 1)(token_id)
+        return llama_decode(self.ptr, llama_batch_get_one(token_arr, 1))
 
     def get_logits(self):
         """获取 Batch 中最后一个启用 Logits 的 Token 的输出"""
@@ -604,6 +602,7 @@ class LlamaBatch:
     def __init__(self, n_tokens, embd_dim=0, n_seq_max=1):
         self.struct = llama_batch_init(n_tokens, embd_dim, n_seq_max)
         self.n_tokens_max = n_tokens
+        self.embd_dim = embd_dim
 
     @property
     def n_tokens(self): return self.struct.n_tokens
@@ -634,6 +633,12 @@ class LlamaBatch:
                  - 若为 np.ndarray，则直接拷贝到 pos buffer (支持 Qwen3 等复杂位置编码)
             seq_id: 序列 ID
         """
+        if data.ndim != 2:
+            raise ValueError(f"embd 数据须为二维 [n_tokens, dim]，实际 ndim={data.ndim}")
+        if data.dtype != np.float32:
+            raise ValueError(f"embd 数据须为 float32，实际 dtype={data.dtype}")
+        if self.embd_dim <= 0 or data.shape[1] != self.embd_dim:
+            raise ValueError(f"embd 维度不匹配: data.shape[1]={data.shape[1]} != embd_dim={self.embd_dim}")
         n_tokens = data.shape[0]
         if n_tokens > self.n_tokens_max:
             raise ValueError(f"Batch 空间不足: {n_tokens} > {self.n_tokens_max}")
@@ -650,9 +655,13 @@ class LlamaBatch:
             for i in range(n_tokens):
                 self.pos[i] = pos_offset + i
         elif isinstance(pos, np.ndarray):
-            # 外部提供的复杂位置 (如 Qwen3 的多平面位置)
-            # 注意：不检查 pos 长度是否等于 n_tokens，因为可能有 stride (Qwen3 case)
-            # 但必须确保不超过 batch capacity
+            # 外部提供的复杂位置 (如 Qwen3 的多平面位置)；不检查长度等于 n_tokens
+            # （可能有 stride），只须确保不超出 batch 容量
+            if pos.dtype != np.int32:
+                raise ValueError(f"pos 数组须为 int32 (llama_pos)，实际 dtype={pos.dtype}")
+            pos_capacity = self.n_tokens_max * ctypes.sizeof(llama_pos)
+            if pos.size > self.n_tokens_max or pos.nbytes > pos_capacity:
+                raise ValueError(f"pos 越界: size={pos.size}, nbytes={pos.nbytes} > 容量 {pos_capacity} 字节")
             if not pos.flags['C_CONTIGUOUS']:
                 pos = np.ascontiguousarray(pos)
             
@@ -674,15 +683,6 @@ class LlamaBatch:
     def __del__(self):
         if hasattr(self, 'struct'):
             llama_batch_free(self.struct)
-
-def get_one_batch(token_id: int):
-    """
-    底层极限优化：用于单 Token 生成的无分配 Batch 构造。
-    相当于 C++ 的 llama_batch_get_one(&token, 1)。
-    它不依赖 llama_batch_init 的内存分配，并允许底层自动推断 pos。
-    """
-    token_arr = (llama_token * 1)(token_id)
-    return llama_batch_get_one(token_arr, 1)
 
 class LlamaSampler:
     """采样器的面向对象封装"""
