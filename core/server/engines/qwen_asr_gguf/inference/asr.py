@@ -218,30 +218,6 @@ class QwenASREngine:
         print(f"  🔹 LLM 预填充  : {stats['prefill_time']:.3f} 秒 ({stats['prefill_tokens']} tokens, {pre_speed:.1f} tokens/s)")
         print(f"  🔹 LLM 生成    : {stats['decode_time']:.3f} 秒 ({stats['decode_tokens']} tokens, {gen_speed:.1f} tokens/s)")
 
-    def transcribe(
-        self, 
-        audio_file: str, 
-        language: Optional[str] = None, 
-        context: Optional[str] = None, 
-        start_second: float = 0.0,
-        duration: Optional[float] = None,
-        temperature: float = 0.4,
-        rollback_num: int = 5
-    ) -> TranscribeResult:
-        """转录音频文件；未指定 duration 时从 start_second 读到文件末尾。"""
-        from .audio import load_audio
-        audio = load_audio(audio_file, start_second=start_second, duration=duration)
-        
-        return self.asr(
-            audio=audio,
-            context=context or "",
-            language=language,
-            chunk_size_sec=self.config.chunk_size,
-            memory_chunks=self.config.memory_num,
-            temperature=temperature,
-            rollback_num=rollback_num
-        )
-
     def asr(
         self, 
         audio: np.ndarray,

@@ -14,6 +14,10 @@ CapsWriter ASR Server 源自上游 [`HaujetZhao/CapsWriter-Offline`](https://git
 | `29a0c8ba6f379e394a15b25bd4c45f4b004aa3a1` | 修复 llama_sampler_init_penalties 签名：补上 n_vocab 参数适配新版 llama.cpp | 摘取 | b10621 的 penalties 函数签名需要显式传入词表大小。 |
 | `1a332b416322a22ce89a6966bc7ba913b45e6e7d` | 改用 uv 管理环境，Python 3.14 | 不摘取 | 整仓 lock 包含客户端依赖；服务端专用依赖管理放到 T15 统一处理，避免本次把客户端和打包变更一起带入。 |
 
+## 已删除的离线音频文件解码入口（不再摘取）
+
+本仓已删除四个引擎（`qwen_asr_gguf`、`force_aligner_gguf`、`sensevoice_onnx`、`fun_asr_gguf`）的离线音频文件解码入口：各引擎 `inference/audio.py` 中的 `load_audio*` / 重采样函数与 `transcribe(audio_file)` 文件路径方法，以及生产依赖清单中的 `soundfile`（Linux 版同时移除 `libsndfile1` apt 注释）。生产链路统一经 `ffmpeg` 子进程解码后以内存 `ndarray` 进入推理（保留各引擎 `decode_stream` / `recognize` / `asr` / `align` 内存入口，及 `sensevoice_onnx` 的 `NumPyMelExtractor`）。上游仅涉及上述已删除文件的提交不再摘取。
+
 ## llama.cpp 动态库版本
 
 `core/server/engines/llama/llama.py` 将 `LLAMA_BUILD` 固定为 `b10621`。运行时只从 `core/server/engines/llama/bin/b10621/` 加载动态库，不会回退到 `bin/` 根目录。该目录必须有当前平台的 `ggml`、`ggml-base` 和 `llama` 三个核心库；缺目录或缺文件时启动直接报错。发行包中的其它后端动态库也应解压到同一版本目录，供 `ggml_backend_load_all()` 发现。

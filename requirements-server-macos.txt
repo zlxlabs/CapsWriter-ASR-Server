@@ -29,7 +29,6 @@ pypinyin
 colorama
 
 # qwen_asr (GGUF) 引擎运行时（与 Linux 版一致，便于同机切换后端）
-soundfile
 srt
 tqdm
 requests

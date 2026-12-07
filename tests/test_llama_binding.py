@@ -45,7 +45,6 @@ def _stub_inference_dependencies(monkeypatch):
             "AlignerConfig", "ASREngineConfig", "TranscribeResult",
         ),
         "chinese_itn": ("chinese_to_num",),
-        "audio": ("load_audio",),
         "exporters": (),
     }
     for package_name in ENGINE_PACKAGES:

@@ -6,7 +6,7 @@ import onnxruntime as ort
 import sentencepiece as spm
 from typing import List
 from core.server.merger.overlap_merge import merge_overlapping_tokens
-from .audio import NumPyMelExtractor, load_audio
+from .audio import NumPyMelExtractor
 from .encoder import SenseVoiceEncoder
 from .decoder import SenseVoiceDecoder
 from .integrator import ResultIntegrator
@@ -97,12 +97,6 @@ class SenseVoiceInference:
                 
         # 3. 以实际 LFR 帧的交集拼接；单片仍原样返回，保留耗时统计。
         return self._merge_results(all_results)
-
-    def transcribe(self, audio_file: str, lid="auto", itn=True, chunk_size=40, overlap=5, start_second=None, duration=None):
-        """运行完整转录流水线 (从文件加载音频)"""
-        audio = load_audio(audio_file, start_second=start_second, duration=duration)
-        return self.recognize(audio, lid=lid, itn=itn, chunk_size=chunk_size, overlap=overlap)
-
 
     def _recognize_lfr(self, lfr_feat: np.ndarray, lid="auto", itn=True, offset_sec=0.0, top_k=10):
         """
