@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Optional
 
 # 版本信息
 __version__ = '2.6'
@@ -53,7 +54,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #                             Qwen3-ForcedAligner（仅 Apple Silicon，完全不依赖 llama.cpp）
 #   CW_MLX_ALIGNER_MODEL      MLX 对齐器模型：默认 Qwen/Qwen3-ForcedAligner-0.6B，
 #                             可为 HF repo id（首次联网下载）或本地模型目录
-#   CW_MLX_ALIGNER_DTYPE      MLX 对齐器权重 dtype：float16/bfloat16，空=库默认
+#   CW_MLX_ALIGNER_DTYPE      MLX 对齐器权重 dtype：float16/bfloat16（大小写不敏感，
+#                             非法值启动即报错），空=库默认
 #   CW_MLX_ALIGNER_BITS       MLX 对齐器量化位数：4(默认，0.9GB 显存)/8/0（0=FP16 不量化）
 # 示例（Linux GPU 部署）：export CW_ONNX_PROVIDER=CUDA CW_LLM_USE_GPU=1
 # 示例（Mac MLX 部署到 6017）：export CW_MODEL_TYPE=qwen_asr_mlx CW_PORT=6017 CW_ALIGNER_LLM_USE_GPU=1
@@ -118,6 +120,22 @@ def _env_aligner_backend(key: str, default: str = 'gguf') -> str:
     normalized = val.strip().lower()
     if normalized not in {'gguf', 'mlx'}:
         raise ValueError(f"{key} 必须是 gguf 或 mlx，当前值: {val}")
+    return normalized
+
+
+def _env_mlx_aligner_dtype(key: str, default: Optional[str] = None) -> Optional[str]:
+    """读取 MLX 对齐器权重 dtype 环境变量。
+
+    仅允许 float16/bfloat16（大小写不敏感，规范化为小写）；未设置或空串时
+    返回 default（None=库默认）；其他值（如 int32/bool_ 等非权重浮点 dtype）
+    在加载配置时立刻抛 ValueError，避免拖到推理阶段才炸。
+    """
+    val = _env_str(key, '')
+    if not val.strip():
+        return default
+    normalized = val.strip().lower()
+    if normalized not in {'float16', 'bfloat16'}:
+        raise ValueError(f"{key} 必须是 float16 或 bfloat16，当前值: {val}")
     return normalized
 
 
@@ -425,7 +443,7 @@ class ForceAlignerMLXArgs:
 
     # 模型来源：HF repo id（首次运行联网下载）或本地模型目录绝对路径
     model = _env_str('CW_MLX_ALIGNER_MODEL', 'Qwen/Qwen3-ForcedAligner-0.6B')
-    dtype = _env_str('CW_MLX_ALIGNER_DTYPE', '') or None   # 'float16' / 'bfloat16' / 空=库默认
+    dtype = _env_mlx_aligner_dtype('CW_MLX_ALIGNER_DTYPE')   # 'float16' / 'bfloat16' / None=库默认
     bits = _env_mlx_aligner_bits('CW_MLX_ALIGNER_BITS', 4)
 
 

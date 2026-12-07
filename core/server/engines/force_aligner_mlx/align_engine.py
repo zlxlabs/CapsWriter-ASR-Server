@@ -120,7 +120,7 @@ def reconcile_aligned_items(original_text: str, items: List[ForcedAlignItem]) ->
     curr_ptr = 0
     last_ts = items[0].start_time
 
-    for item in items:
+    for idx, item in enumerate(items):
         # 搜索当前 item.text 在 original_text 中的位置（跳过非保留字符）
         start_pos, end_pos = _find_token_indices(original_text, item.text, curr_ptr)
 
@@ -145,9 +145,14 @@ def reconcile_aligned_items(original_text: str, items: List[ForcedAlignItem]) ->
             curr_ptr = end_pos
             last_ts = item.end_time
         else:
-            # 降级：无法在原文中定位 token 时保持库返回原样
-            reconciled.append(item)
-            last_ts = item.end_time
+            # 严格 fail-fast：无法定位的 token 若静默保持原样，curr_ptr 不推进，
+            # 末尾残余补齐会把未消费的原文整段重复拼进去，输出文本重复、
+            # 静默破坏 "".join(tokens) == original_text 契约。上抛给
+            # TaskPipeline/TaskHandler 按 inference_failed 显式处理。
+            raise RuntimeError(
+                f"对齐 token 无法在原文中定位: token='{item.text}', "
+                f"index={idx}, curr_ptr={curr_ptr}, original_text='{original_text}'"
+            )
 
     # 3. 处理末尾残余（标点/空格），挂最后一个字的 end_time
     if curr_ptr < len(original_text):
@@ -188,6 +193,12 @@ class MLXForceAligner(BaseAlignEngine):
 
         kwargs = {"model_path": config.model}
         if config.dtype:
+            # 权重 dtype 白名单：int32/bool_ 等非浮点 dtype 也能通过
+            # hasattr(mx, ...)，但直到推理阶段才炸，必须在启动预检期拒绝。
+            if config.dtype.lower() not in {'float16', 'bfloat16'}:
+                raise RuntimeError(
+                    f"无效的 dtype '{config.dtype}'，仅允许 float16 / bfloat16"
+                )
             # ForcedAligner 期望 mx.Dtype 对象（与 QwenASRMLXEngine 同一套映射），
             # 把配置里的 dtype 名映射成 mlx.core 的 dtype 对象。
             import mlx.core as mx

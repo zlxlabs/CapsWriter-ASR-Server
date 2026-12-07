@@ -125,6 +125,19 @@ def test_mlx_aligner_args_env_overrides(monkeypatch):
     assert cfg.ForceAlignerMLXArgs.bits == 8
 
 
+def test_mlx_aligner_dtype_normalizes_case(monkeypatch):
+    monkeypatch.setenv("CW_MLX_ALIGNER_DTYPE", " BFloat16 ")
+    cfg = _load_config_isolated()
+    assert cfg.ForceAlignerMLXArgs.dtype == "bfloat16"
+
+
+@pytest.mark.parametrize("bad", ["int32", "bool_", "float32", "not_a_dtype"])
+def test_mlx_aligner_dtype_rejects_non_float(monkeypatch, bad):
+    monkeypatch.setenv("CW_MLX_ALIGNER_DTYPE", bad)
+    with pytest.raises(ValueError, match="CW_MLX_ALIGNER_DTYPE 必须是 float16 或 bfloat16"):
+        _load_config_isolated()
+
+
 def test_mlx_aligner_args_fields_match_config():
     """Args 公开类属性集合必须与 MLXAlignerConfig dataclass 字段严格一一对应，
     否则工厂展开 MLXAlignerConfig(**kwargs) 时直接报未知字段。"""
@@ -207,6 +220,22 @@ def test_reconcile_empty_items_never_fakes_timestamps():
     assert reconcile_aligned_items("", None) == []
 
 
+def test_reconcile_unmatched_token_failfast():
+    """token 无法在原文定位时必须 fail-fast 抛 RuntimeError，绝不返回重复文本。
+
+    静默降级（保持原样且不推进 curr_ptr）会让末尾残余补齐把未消费的原文
+    整段重复拼进去，破坏 "".join(tokens) == original_text 契约。
+    """
+    with pytest.raises(RuntimeError) as excinfo:
+        reconcile_aligned_items(
+            "你好世界", [ForcedAlignItem(text="不存在", start_time=0.1, end_time=0.2)],
+        )
+    message = str(excinfo.value)
+    assert "不存在" in message
+    assert "index=0" in message
+    assert "curr_ptr=0" in message
+
+
 def test_forced_align_result_container_protocol():
     """ForcedAlignResult 支持 __iter__ / __len__ / __getitem__，供 TaskPipeline 消费。"""
     items = [
@@ -264,6 +293,10 @@ def fake_mlx_aligner(monkeypatch):
     fake_mx = types.ModuleType("mlx.core")
     fake_mx.float16 = "MX_FLOAT16"
     fake_mx.bfloat16 = "MX_BFLOAT16"
+    # 真实 mlx.core 也有非权重浮点 dtype；哨兵必须存在，才能验证白名单校验
+    # （而非 hasattr 缺属性）拒绝了 int32/bool_ 这类值
+    fake_mx.int32 = "MX_INT32"
+    fake_mx.bool_ = "MX_BOOL"
     fake_mx.eval = lambda params: log["eval_calls"].append(params)
     fake_mx.clear_cache = lambda: log.__setitem__("clear_cache", log["clear_cache"] + 1)
     mlx_pkg = types.ModuleType("mlx")
@@ -342,6 +375,16 @@ def test_import_failure_raises_runtime_error(monkeypatch):
 def test_dtype_mapped_to_mx_object(fake_mlx_aligner):
     _make_engine(dtype="float16")
     assert _aligner().init_kwargs == {"model_path": "test-aligner", "dtype": "MX_FLOAT16"}
+
+
+@pytest.mark.parametrize("bad_dtype", ["int32", "bool_", "not_a_dtype", "Int32"])
+def test_non_float_dtype_rejected_by_engine(fake_mlx_aligner, bad_dtype):
+    """dtype 白名单：非权重浮点 dtype（int32/bool_ 即使 mx 有该属性）必须在
+    启动预检期被拒绝，不能拖到推理阶段才炸。"""
+    with pytest.raises(RuntimeError, match="仅允许 float16"):
+        _make_engine(dtype=bad_dtype)
+    # 被拒绝的 dtype 不应构造出底层对齐器
+    assert _FakeForcedAligner.instances == []
 
 
 def test_dtype_none_not_passed(fake_mlx_aligner):
