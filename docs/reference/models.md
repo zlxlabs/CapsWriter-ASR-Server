@@ -9,7 +9,31 @@
 | `sensevoice_sherpa` | sherpa-onnx / ONNX | ASR、标点、时间戳 | sherpa-onnx C++ 内核高速版 SenseVoice（中/英/粤/日/韩），原生标点与字级时间戳，CPU int8 推理，不支持热词；速度显著快于 `sensevoice` |
 | `fun_asr_nano` | ONNX + GGUF | ASR、标点、热词、时间戳 | GGUF 解码器，需要 llama.cpp 动态库 |
 | `qwen_asr` | ONNX + GGUF | ASR、标点 | Qwen3-ASR 1.7B；时间戳需额外的 Qwen3 ForcedAligner |
-| `qwen_asr_mlx` | Apple MLX | ASR、标点 | 只适用于 Apple Silicon；首次运行可从 Hugging Face 下载模型，或用 `CW_MLX_MODEL` 指向本地模型目录；时间戳需额外的 ForcedAligner |
+| `qwen_asr_mlx` | Apple MLX | ASR、标点 | 只适用于 Apple Silicon；首次运行可从 Hugging Face 下载模型，或用 `CW_MLX_MODEL` 指向本地模型目录；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=mlx` 切换原生 MLX 版，免 llama.cpp） |
+
+## Qwen3-ASR MLX 引擎调优（Apple Silicon）
+
+`qwen_asr_mlx` 支持 GPU 批解码与原生 MLX 对齐器，典型推荐搭配（单机 16GB/64GB Mac）：
+
+```bash
+export CW_MODEL_TYPE=qwen_asr_mlx
+export CW_MLX_BATCH_SIZE=16          # 单次 GPU 批解码段数上限；64GB 内存机器可试 32
+export CW_MLX_BATCH_WAIT_MS=50       # 长文件凑批最大微等毫秒数；0 表示不等待
+export CW_MAX_INFLIGHT_SEGMENTS=32   # 每任务在途段上限，配合凑批窗口
+export CW_ALIGNER_BACKEND=mlx        # 原生 MLX 对齐器：免 llama.cpp 动态库，1 小时素材约 37.7s（4-bit）
+export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 0.9GB，实测启动耗时与 FP16 一致）
+```
+
+环境变量说明：
+
+- `CW_MLX_BATCH_SIZE`：单次 GPU 批解码段数上限（默认 16，正整数）；设为 1 退回逐段推理。批解码与逐段数学等价。
+- `CW_MLX_BATCH_WAIT_MS`：长文件首批凑批的最大微等毫秒数（默认 50，非负整数）；mic/命令/is_final 段永不等待。
+- `CW_ALIGNER_BACKEND`：文件任务字级时间戳的对齐器后端，`gguf`（默认，外挂 GGUF 对齐器，需 llama.cpp 动态库）或 `mlx`（原生 MLX 版，仅 Apple Silicon）。实测同素材下 4-bit 原生 MLX 版比外挂 GGUF 版快约 3.9 倍。
+- `CW_MLX_ALIGNER_MODEL`：MLX 对齐器模型来源（默认 `Qwen/Qwen3-ForcedAligner-0.6B`，HF repo id 或本地目录）。
+- `CW_MLX_ALIGNER_DTYPE`：MLX 对齐器权重 dtype（`float16`/`bfloat16`，空为库默认）。
+- `CW_MLX_ALIGNER_BITS`：MLX 对齐器量化位数（默认 `4`；`8` 更高精度；`0` 为 FP16 不量化）。
+
+选择 `CW_ALIGNER_BACKEND=mlx` 时不再需要 llama.cpp 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产；`deploy/update.sh` 的 llama 预检也会相应跳过。
 
 ## 首次选择
 

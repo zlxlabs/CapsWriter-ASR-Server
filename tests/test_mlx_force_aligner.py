@@ -1,0 +1,545 @@
+# coding: utf-8
+"""
+原生 MLX ForceAligner 适配层契约测试（无需真机 MLX，使用注入的假模块）。
+
+CI 环境没有 mlx / mlx-qwen3-asr，因此本文件用「假 mlx.core + 假 ForcedAligner +
+假 quantize_model」驱动真实适配层代码，覆盖五类不变式：
+
+1. 配置解析：CW_ALIGNER_BACKEND / CW_MLX_ALIGNER_* 的默认值、合法值、
+   非法值 fail-fast（隔离 exec 加载 config_server.py，严禁 reload）。
+2. reconcile_aligned_items 标点还原契约：中文含标点、首字前前置符号、
+   中英混排含空格撇号、空 items 不伪造 0.0 假时间戳。
+3. MLXForceAligner 假 MLX 全流程：量化位数分流（4/8 量化、0 只清缓存）、
+   offset_sec 叠加、语言映射、dtype 映射、空文本早退、cleanup。
+4. EngineFactory.create_align_engine 后端分流：mlx / gguf / 非法值 fail-fast。
+5. 与 TaskPipeline.process_segment 联调：tokens/timestamps 长度与拼接契约、
+   对齐器返回空列表时按「对齐器未返回时间戳」显式 fail-fast。
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import config_server
+from config_server import ForceAlignerMLXArgs, ServerConfig
+from core.server.engines.base import EngineCapabilities
+from core.server.engines.factory import EngineFactory
+from core.server.engines.force_aligner_mlx.align_engine import (
+    ForcedAlignItem,
+    ForcedAlignResult,
+    MLXAlignerConfig,
+    MLXForceAligner,
+    reconcile_aligned_items,
+)
+from core.server.schema import Task
+from core.server.state import WorkerState
+from core.server.worker import pipeline as pipeline_module
+
+
+# ═══════════════════════════════════════════════════ 1. 配置解析（隔离加载）
+
+
+def _load_config_isolated():
+    """把 config_server 源码 exec 到独立临时 module（不触碰 sys.modules）。
+
+    环境变量在 exec（类体求值）时读取；调用方先用 monkeypatch.setenv/delenv
+    固定环境。严禁对 config_server 做模块级 reload。
+    """
+    spec = importlib.util.spec_from_file_location(
+        "_config_server_isolated_mlx_aligner", Path(config_server.__file__)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_aligner_backend_default_is_gguf(monkeypatch):
+    monkeypatch.delenv("CW_ALIGNER_BACKEND", raising=False)
+    cfg = _load_config_isolated()
+    assert cfg.ServerConfig.aligner_backend == "gguf"
+
+
+@pytest.mark.parametrize("raw", ["mlx", "MLX", " Mlx "])
+def test_aligner_backend_accepts_mlx(monkeypatch, raw):
+    monkeypatch.setenv("CW_ALIGNER_BACKEND", raw)
+    cfg = _load_config_isolated()
+    assert cfg.ServerConfig.aligner_backend == "mlx"
+
+
+def test_aligner_backend_blank_falls_back_to_default(monkeypatch):
+    monkeypatch.setenv("CW_ALIGNER_BACKEND", "   ")
+    cfg = _load_config_isolated()
+    assert cfg.ServerConfig.aligner_backend == "gguf"
+
+
+@pytest.mark.parametrize("bad", ["onnx", "gguf2", "mlx gguf"])
+def test_aligner_backend_rejects_invalid(monkeypatch, bad):
+    monkeypatch.setenv("CW_ALIGNER_BACKEND", bad)
+    with pytest.raises(ValueError, match="CW_ALIGNER_BACKEND 必须是 gguf 或 mlx"):
+        _load_config_isolated()
+
+
+def test_mlx_aligner_bits_default_is_4(monkeypatch):
+    monkeypatch.delenv("CW_MLX_ALIGNER_BITS", raising=False)
+    cfg = _load_config_isolated()
+    assert cfg.ForceAlignerMLXArgs.bits == 4
+
+
+@pytest.mark.parametrize("raw,expected", [("0", 0), ("4", 4), ("8", 8), (" 8 ", 8)])
+def test_mlx_aligner_bits_accepts_valid(monkeypatch, raw, expected):
+    monkeypatch.setenv("CW_MLX_ALIGNER_BITS", raw)
+    cfg = _load_config_isolated()
+    assert cfg.ForceAlignerMLXArgs.bits == expected
+
+
+@pytest.mark.parametrize("bad", ["2", "16", "abc", "-4"])
+def test_mlx_aligner_bits_rejects_invalid(monkeypatch, bad):
+    monkeypatch.setenv("CW_MLX_ALIGNER_BITS", bad)
+    with pytest.raises(ValueError, match="CW_MLX_ALIGNER_BITS 必须是 0、4 或 8"):
+        _load_config_isolated()
+
+
+def test_mlx_aligner_args_defaults(monkeypatch):
+    monkeypatch.delenv("CW_MLX_ALIGNER_MODEL", raising=False)
+    monkeypatch.delenv("CW_MLX_ALIGNER_DTYPE", raising=False)
+    monkeypatch.delenv("CW_MLX_ALIGNER_BITS", raising=False)
+    cfg = _load_config_isolated()
+    assert cfg.ForceAlignerMLXArgs.model == "Qwen/Qwen3-ForcedAligner-0.6B"
+    assert cfg.ForceAlignerMLXArgs.dtype is None
+    assert cfg.ForceAlignerMLXArgs.bits == 4
+
+
+def test_mlx_aligner_args_env_overrides(monkeypatch):
+    monkeypatch.setenv("CW_MLX_ALIGNER_MODEL", "/local/aligner-dir")
+    monkeypatch.setenv("CW_MLX_ALIGNER_DTYPE", "bfloat16")
+    monkeypatch.setenv("CW_MLX_ALIGNER_BITS", "8")
+    cfg = _load_config_isolated()
+    assert cfg.ForceAlignerMLXArgs.model == "/local/aligner-dir"
+    assert cfg.ForceAlignerMLXArgs.dtype == "bfloat16"
+    assert cfg.ForceAlignerMLXArgs.bits == 8
+
+
+def test_mlx_aligner_args_fields_match_config():
+    """Args 公开类属性集合必须与 MLXAlignerConfig dataclass 字段严格一一对应，
+    否则工厂展开 MLXAlignerConfig(**kwargs) 时直接报未知字段。"""
+    import dataclasses
+
+    args_keys = {k for k in vars(ForceAlignerMLXArgs) if not k.startswith("_")}
+    config_fields = {f.name for f in dataclasses.fields(MLXAlignerConfig)}
+    assert args_keys == config_fields, (
+        f"Args 与 MLXAlignerConfig 字段不一致: args={args_keys} config={config_fields}"
+    )
+
+
+# ══════════════════════════════════ 2. reconcile_aligned_items 标点还原契约
+
+
+def test_reconcile_chinese_punctuation_restored():
+    """中文含标点：join 还原原文，标点挂前字 end_time，时间戳单调非降。"""
+    original = "过来，宝贝，过来。"
+    items = [
+        ForcedAlignItem(text="过来", start_time=0.0, end_time=0.5),
+        ForcedAlignItem(text="宝贝", start_time=0.6, end_time=1.0),
+        ForcedAlignItem(text="过来", start_time=1.1, end_time=1.5),
+    ]
+    result = reconcile_aligned_items(original, items)
+    assert [(it.text, it.start_time, it.end_time) for it in result] == [
+        ("过来", 0.0, 0.5),
+        ("，", 0.5, 0.5),   # 第一个逗号挂「过来」end_time
+        ("宝贝", 0.6, 1.0),
+        ("，", 1.0, 1.0),   # 第二个逗号挂「宝贝」end_time
+        ("过来", 1.1, 1.5),
+        ("。", 1.5, 1.5),   # 末尾句号挂最后一个字 end_time
+    ]
+    assert "".join(it.text for it in result) == original
+    times = []
+    for it in result:
+        times.extend([it.start_time, it.end_time])
+    assert times == sorted(times), "时间戳应单调非降"
+
+
+def test_reconcile_leading_punctuation_hangs_on_first_start():
+    """首字之前的前置符号挂 items[0].start_time。"""
+    original = "「你好」"
+    items = [
+        ForcedAlignItem(text="你", start_time=0.2, end_time=0.4),
+        ForcedAlignItem(text="好", start_time=0.5, end_time=0.8),
+    ]
+    result = reconcile_aligned_items(original, items)
+    assert [(it.text, it.start_time, it.end_time) for it in result] == [
+        ("「", 0.2, 0.2),
+        ("你", 0.2, 0.4),
+        ("好", 0.5, 0.8),
+        ("」", 0.8, 0.8),
+    ]
+    assert "".join(it.text for it in result) == original
+
+
+def test_reconcile_mixed_language_with_space_and_apostrophe():
+    """中英混排含空格、撇号与标点：还原完整不丢字符。"""
+    original = "Hello, world! 你好，AI's 时代。"
+    items = [
+        ForcedAlignItem(text="Hello", start_time=0.0, end_time=0.3),
+        ForcedAlignItem(text="world", start_time=0.3, end_time=0.6),
+        ForcedAlignItem(text="你", start_time=0.6, end_time=0.8),
+        ForcedAlignItem(text="好", start_time=0.8, end_time=1.0),
+        ForcedAlignItem(text="AI's", start_time=1.0, end_time=1.3),
+        ForcedAlignItem(text="时代", start_time=1.3, end_time=1.6),
+    ]
+    result = reconcile_aligned_items(original, items)
+    assert "".join(it.text for it in result) == original
+    times = []
+    for it in result:
+        times.extend([it.start_time, it.end_time])
+    assert times == sorted(times), "时间戳应单调非降"
+
+
+def test_reconcile_empty_items_never_fakes_timestamps():
+    """items 为空时返回 []：绝不伪造 0.0 假时间戳蒙混过关。"""
+    assert reconcile_aligned_items("有文本但没有对齐", []) == []
+    assert reconcile_aligned_items("", []) == []
+    assert reconcile_aligned_items("", None) == []
+
+
+def test_forced_align_result_container_protocol():
+    """ForcedAlignResult 支持 __iter__ / __len__ / __getitem__，供 TaskPipeline 消费。"""
+    items = [
+        ForcedAlignItem(text="测", start_time=0.0, end_time=0.5),
+        ForcedAlignItem(text="试", start_time=0.5, end_time=1.0),
+    ]
+    res = ForcedAlignResult(items=items)
+    assert list(res) == items
+    assert len(res) == 2
+    assert res[0] is items[0]
+    assert res.items is items
+
+
+# ═══════════════════════════════════════ 3. MLXForceAligner 假 MLX 全流程
+
+
+class _FakeModel:
+    def parameters(self):
+        return ["fake-params"]
+
+
+class _FakeForcedAligner:
+    """模拟 mlx_qwen3_asr.forced_aligner.ForcedAligner：记录构造与 align 调用。"""
+    attach_backend = True   # 类属性：测试可用 monkeypatch 改为 False
+    instances = []
+
+    def __init__(self, **kwargs):
+        self.init_kwargs = kwargs
+        self._backend = (
+            SimpleNamespace(model=_FakeModel()) if type(self).attach_backend else None
+        )
+        self.ensure_loaded_calls = 0
+        self.align_calls = []
+        self.raw_items = []
+        type(self).instances.append(self)
+
+    def _ensure_loaded(self):
+        self.ensure_loaded_calls += 1
+
+    def align(self, audio, text, language):
+        self.align_calls.append({
+            "audio_len": len(audio),
+            "audio_dtype": str(audio.dtype),
+            "text": text,
+            "language": language,
+        })
+        return list(self.raw_items)
+
+
+@pytest.fixture
+def fake_mlx_aligner(monkeypatch):
+    """注入假 mlx 生态（forced_aligner / convert / mlx.core），返回调用记录 log。"""
+    log = {"quantize_calls": [], "eval_calls": [], "clear_cache": 0}
+
+    fake_mx = types.ModuleType("mlx.core")
+    fake_mx.float16 = "MX_FLOAT16"
+    fake_mx.bfloat16 = "MX_BFLOAT16"
+    fake_mx.eval = lambda params: log["eval_calls"].append(params)
+    fake_mx.clear_cache = lambda: log.__setitem__("clear_cache", log["clear_cache"] + 1)
+    mlx_pkg = types.ModuleType("mlx")
+    mlx_pkg.core = fake_mx
+    monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+
+    pkg = types.ModuleType("mlx_qwen3_asr")
+    aligner_mod = types.ModuleType("mlx_qwen3_asr.forced_aligner")
+    aligner_mod.ForcedAligner = _FakeForcedAligner
+    pkg.forced_aligner = aligner_mod
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr", pkg)
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr.forced_aligner", aligner_mod)
+
+    convert_mod = types.ModuleType("mlx_qwen3_asr.convert")
+
+    def _quantize_model(model, bits=None, group_size=None):
+        log["quantize_calls"].append({"bits": bits, "group_size": group_size})
+
+    convert_mod.quantize_model = _quantize_model
+    pkg.convert = convert_mod
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr.convert", convert_mod)
+
+    _FakeForcedAligner.instances = []
+    return log
+
+
+def _make_engine(bits=4, dtype=None):
+    return MLXForceAligner(MLXAlignerConfig(model="test-aligner", dtype=dtype, bits=bits))
+
+
+def _aligner() -> _FakeForcedAligner:
+    return _FakeForcedAligner.instances[0]
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_quantize_triggered_for_bits_4_and_8(fake_mlx_aligner, bits):
+    engine = _make_engine(bits=bits)
+    assert _aligner().ensure_loaded_calls == 1, "构造期应立即 _ensure_loaded 完成加载"
+    assert fake_mlx_aligner["quantize_calls"] == [{"bits": bits, "group_size": 64}]
+    assert fake_mlx_aligner["eval_calls"] == [["fake-params"]]
+    assert fake_mlx_aligner["clear_cache"] == 1
+
+
+def test_bits_zero_skips_quantize_but_still_clears_cache(fake_mlx_aligner):
+    """bits=0（FP16）不量化，但加载了真实模型仍 eval + clear_cache 释放临时缓冲。"""
+    _make_engine(bits=0)
+    assert fake_mlx_aligner["quantize_calls"] == []
+    assert fake_mlx_aligner["eval_calls"] == [["fake-params"]]
+    assert fake_mlx_aligner["clear_cache"] == 1
+
+
+def test_no_backend_model_skips_mlx_calls(monkeypatch, fake_mlx_aligner):
+    """底层对象没有 _backend.model（假替身）时不触发任何 mlx 调用。"""
+    monkeypatch.setattr(_FakeForcedAligner, "attach_backend", False)
+    _make_engine(bits=4)
+    assert fake_mlx_aligner["quantize_calls"] == []
+    assert fake_mlx_aligner["eval_calls"] == []
+    assert fake_mlx_aligner["clear_cache"] == 0
+
+
+@pytest.mark.parametrize("bad_bits", [2, 16, -4])
+def test_invalid_bits_raises_before_any_import(bad_bits):
+    with pytest.raises(ValueError, match="bits 必须是 0、4 或 8"):
+        _make_engine(bits=bad_bits)
+
+
+def test_import_failure_raises_runtime_error(monkeypatch):
+    """无法导入 mlx_qwen3_asr 时抛清晰 RuntimeError（说明仅 Apple Silicon 可用）。"""
+    # 即使真机装了 mlx_qwen3_asr，也强制走导入失败分支
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr", None)
+    with pytest.raises(RuntimeError, match="Apple Silicon"):
+        MLXForceAligner(MLXAlignerConfig(model="x", bits=4))
+
+
+def test_dtype_mapped_to_mx_object(fake_mlx_aligner):
+    _make_engine(dtype="float16")
+    assert _aligner().init_kwargs == {"model_path": "test-aligner", "dtype": "MX_FLOAT16"}
+
+
+def test_dtype_none_not_passed(fake_mlx_aligner):
+    _make_engine(dtype=None)
+    assert _aligner().init_kwargs == {"model_path": "test-aligner"}
+
+
+def test_invalid_dtype_raises(fake_mlx_aligner):
+    with pytest.raises(RuntimeError, match="无效的 dtype"):
+        _make_engine(dtype="not_a_dtype")
+
+
+def test_align_converts_audio_to_float32(fake_mlx_aligner):
+    engine = _make_engine()
+    aligner = _aligner()
+    aligner.raw_items = [SimpleNamespace(text="测", start_time=0.0, end_time=0.5)]
+    audio = np.zeros(1600, dtype=np.float64)  # 故意给 float64
+    res = engine.align(audio, "测", language="chinese")
+    call = aligner.align_calls[0]
+    assert call["audio_dtype"] == "float32"
+    assert call["text"] == "测"
+    assert [it.text for it in res.items] == ["测"]
+
+
+@pytest.mark.parametrize(
+    "lang,expected",
+    [("zh", "Chinese"), ("chinese", "Chinese"), ("english", "English"),
+     (None, "Chinese"), ("auto", "Chinese")],
+)
+def test_language_mapping(fake_mlx_aligner, lang, expected):
+    engine = _make_engine()
+    aligner = _aligner()
+    aligner.raw_items = [SimpleNamespace(text="测", start_time=0.0, end_time=0.5)]
+    engine.align(np.zeros(1600, dtype=np.float32), "测", language=lang)
+    assert aligner.align_calls[0]["language"] == expected
+
+
+def test_offset_sec_added_to_all_items(fake_mlx_aligner):
+    """offset_sec 应叠加到全部 item 的时间戳（含还原出的标点间隙项）。"""
+    engine = _make_engine()
+    aligner = _aligner()
+    aligner.raw_items = [
+        SimpleNamespace(text="过来", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="宝贝", start_time=0.6, end_time=1.0),
+    ]
+    res = engine.align(
+        np.zeros(1600, dtype=np.float32), "过来，宝贝。", offset_sec=30.0,
+    )
+    assert [(it.text, it.start_time, it.end_time) for it in res.items] == [
+        ("过来", 30.0, 30.5),
+        ("，", 30.5, 30.5),
+        ("宝贝", 30.6, 31.0),
+        ("。", 31.0, 31.0),
+    ]
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_empty_text_early_return_without_bottom_call(fake_mlx_aligner, text):
+    """空文本（含纯空白）早退返回空结果，不调底层 aligner。"""
+    engine = _make_engine()
+    res = engine.align(np.zeros(1600, dtype=np.float32), text)
+    assert res.items == []
+    assert _aligner().align_calls == []
+
+
+def test_empty_raw_items_returns_empty_result(fake_mlx_aligner):
+    """底层返回空列表时返回空结果（上游按「对齐器未返回时间戳」fail-fast）。"""
+    engine = _make_engine()
+    _aligner().raw_items = []
+    res = engine.align(np.zeros(1600, dtype=np.float32), "过来")
+    assert res.items == []
+
+
+def test_cleanup_sets_none_and_clears_cache(fake_mlx_aligner):
+    engine = _make_engine()
+    engine.cleanup()
+    assert engine._aligner is None
+    assert fake_mlx_aligner["clear_cache"] == 2  # 构造期 1 次 + cleanup 1 次
+
+
+# ═══════════════════════════════════════ 4. EngineFactory 后端分流
+
+
+def _fake_module(name, **attrs):
+    module = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
+
+
+def test_factory_mlx_backend_returns_mlx_aligner(monkeypatch, fake_mlx_aligner):
+    monkeypatch.setattr(ServerConfig, "aligner_backend", "mlx")
+    engine = EngineFactory.create_align_engine()
+    assert type(engine).__name__ == "MLXForceAligner"
+    # ForceAlignerMLXArgs 原样展开进 MLXAlignerConfig
+    assert engine.config.model == ForceAlignerMLXArgs.model
+    assert engine.config.bits == ForceAlignerMLXArgs.bits
+    assert engine.config.dtype == ForceAlignerMLXArgs.dtype
+
+
+def test_factory_backend_case_insensitive(monkeypatch, fake_mlx_aligner):
+    monkeypatch.setattr(ServerConfig, "aligner_backend", "MLX")
+    engine = EngineFactory.create_align_engine()
+    assert type(engine).__name__ == "MLXForceAligner"
+
+
+def test_factory_gguf_backend_keeps_original_path(monkeypatch):
+    """aligner_backend=gguf（默认）保持既有 GGUF 加载路径与 Args 展开逻辑。"""
+    from config_server import ForceAlignerGGUFArgs
+
+    monkeypatch.setattr(ServerConfig, "aligner_backend", "gguf")
+    captured = {}
+
+    class _FakeConfig:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    class _FakeGGUFAligner:
+        def __init__(self, config):
+            self.config = config
+
+    module_name = "core.server.engines.force_aligner_gguf.align_engine"
+    monkeypatch.setitem(sys.modules, module_name, _fake_module(
+        module_name, AlignerConfig=_FakeConfig, QwenForceAligner=_FakeGGUFAligner,
+    ))
+    engine = EngineFactory.create_align_engine()
+    assert isinstance(engine, _FakeGGUFAligner)
+    assert captured["model_dir"] == ForceAlignerGGUFArgs.model_dir
+
+
+def test_factory_invalid_backend_raises(monkeypatch):
+    monkeypatch.setattr(ServerConfig, "aligner_backend", "onnx")
+    with pytest.raises(ValueError, match="不支持的对齐器后端 'onnx'"):
+        EngineFactory.create_align_engine()
+
+
+# ══════════════════════════════ 5. 与 TaskPipeline.process_segment 联调
+
+
+class _FakeStream:
+    def __init__(self, text):
+        self.result = SimpleNamespace(text=text, tokens=[], timestamps=[])
+
+    def accept_waveform(self, sample_rate, audio):
+        pass
+
+
+class _FakeRecognizer:
+    """[ASR, PUNC] 能力（无 TIMESTAMPS）：file 任务触发外挂对齐分支。"""
+    capabilities = [EngineCapabilities.ASR, EngineCapabilities.PUNC]
+
+    def __init__(self, text):
+        self.text = text
+
+    def create_stream(self):
+        return _FakeStream(self.text)
+
+    def decode_stream(self, stream, **kwargs):
+        pass
+
+
+def _make_task(samples=3200):
+    data = np.zeros(samples, dtype=np.float32).tobytes()
+    return Task(
+        type="file", data=data, offset=0.0, overlap=0.0, task_id="align-t",
+        socket_id="socket-a", is_final=False, time_start=0.0, time_submit=0.0,
+        language="chinese", context="", seq_no=0,
+    )
+
+
+def _run_file_segment(monkeypatch, aligner, text):
+    monkeypatch.setattr(pipeline_module.Config, "gpu_boost_enabled", False)
+    pipeline = pipeline_module.TaskPipeline(
+        recognizer=_FakeRecognizer(text), punc_model=None, aligner=aligner,
+        state=WorkerState(),
+    )
+    return pipeline.process_segment(_make_task())
+
+
+def test_pipeline_contract_with_mlx_aligner(monkeypatch, fake_mlx_aligner):
+    """联调：产出 len(tokens) == len(timestamps) 且 "".join(tokens) == 原文。"""
+    text = "过来，宝贝，过来。"
+    engine = _make_engine()
+    aligner = _aligner()
+    aligner.raw_items = [
+        SimpleNamespace(text="过来", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="宝贝", start_time=0.6, end_time=1.0),
+        SimpleNamespace(text="过来", start_time=1.1, end_time=1.5),
+    ]
+    segment = _run_file_segment(monkeypatch, engine, text)
+    assert len(segment.tokens) == len(segment.timestamps)
+    assert "".join(segment.tokens) == text
+    assert segment.timestamps == [0.0, 0.5, 0.6, 1.0, 1.1, 1.5]
+
+
+def test_pipeline_failfast_when_aligner_returns_empty(monkeypatch, fake_mlx_aligner):
+    """底层对齐器返回空列表：TaskPipeline 按「对齐器未返回时间戳」显式 fail-fast。"""
+    engine = _make_engine()
+    _aligner().raw_items = []
+    with pytest.raises(RuntimeError, match="对齐器未返回时间戳"):
+        _run_file_segment(monkeypatch, engine, "过来，宝贝，过来。")

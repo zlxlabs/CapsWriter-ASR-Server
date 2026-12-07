@@ -5,7 +5,7 @@ from config_server import (
     ServerConfig as Config,
     ParaformerArgs, SenseVoiceArgs, SenseVoiceSherpaArgs,
     FunASRNanoGGUFArgs, Qwen3ASRGGUFArgs, QwenASRMLXArgs,
-    ModelPaths, ForceAlignerGGUFArgs
+    ModelPaths, ForceAlignerGGUFArgs, ForceAlignerMLXArgs
 )
 
 
@@ -85,27 +85,40 @@ class EngineFactory:
 
     @staticmethod
     def create_align_engine() -> BaseAlignEngine:
-        """创建对齐引擎 (目前使用 Qwen Force Aligner)"""
-        try:
-            from .force_aligner_gguf.align_engine import QwenForceAligner, AlignerConfig
-            align_cfg_data = {
-                k: v for k, v in ForceAlignerGGUFArgs.__dict__.items() 
+        """创建对齐引擎：按 CW_ALIGNER_BACKEND 分流 gguf（默认）/ mlx。"""
+        backend = Config.aligner_backend.lower()
+        if backend == 'gguf':
+            try:
+                from .force_aligner_gguf.align_engine import QwenForceAligner, AlignerConfig
+                align_cfg_data = {
+                    k: v for k, v in ForceAlignerGGUFArgs.__dict__.items() 
+                    if not k.startswith('_')
+                }
+                config = AlignerConfig(**align_cfg_data)
+                return QwenForceAligner(config)
+            except Exception as e:
+                # 检查模型文件是否错放到上级目录
+                aligner_dir = ModelPaths.force_aligner_gguf_dir
+                aligner_files = [
+                    ModelPaths.force_aligner_gguf_encoder_frontend,
+                    ModelPaths.force_aligner_gguf_encoder_backend,
+                    ModelPaths.force_aligner_gguf_llm_decode,
+                ]
+                misplaced = None
+                for parent in aligner_dir.parents:
+                    if any((parent / fp.name).exists() for fp in aligner_files):
+                        misplaced = f"模型文件似乎错放到了上级目录，应解压到：{aligner_dir}"
+                        break
+                diagnosis = f"；{misplaced}" if misplaced else ""
+                raise RuntimeError(f"对齐模型加载失败：{e}{diagnosis}") from e
+        elif backend == 'mlx':
+            from .force_aligner_mlx.align_engine import MLXForceAligner, MLXAlignerConfig
+            mlx_cfg_data = {
+                k: v for k, v in ForceAlignerMLXArgs.__dict__.items()
                 if not k.startswith('_')
             }
-            config = AlignerConfig(**align_cfg_data)
-            return QwenForceAligner(config)
-        except Exception as e:
-            # 检查模型文件是否错放到上级目录
-            aligner_dir = ModelPaths.force_aligner_gguf_dir
-            aligner_files = [
-                ModelPaths.force_aligner_gguf_encoder_frontend,
-                ModelPaths.force_aligner_gguf_encoder_backend,
-                ModelPaths.force_aligner_gguf_llm_decode,
-            ]
-            misplaced = None
-            for parent in aligner_dir.parents:
-                if any((parent / fp.name).exists() for fp in aligner_files):
-                    misplaced = f"模型文件似乎错放到了上级目录，应解压到：{aligner_dir}"
-                    break
-            diagnosis = f"；{misplaced}" if misplaced else ""
-            raise RuntimeError(f"对齐模型加载失败：{e}{diagnosis}") from e
+            config = MLXAlignerConfig(**mlx_cfg_data)
+            # 构造失败原样上抛：缺依赖/坏 dtype/坏 bits 都在启动预检期可见，不吞错
+            return MLXForceAligner(config)
+        else:
+            raise ValueError(f"EngineFactory: 不支持的对齐器后端 '{backend}'（仅支持 gguf / mlx）")
