@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from config_server import (
     Qwen3ASRGGUFArgs,
     QwenASRMLXArgs,
+    QwenASRVLLMArgs,
     ServerConfig as Config,
 )
 from core.constants import AudioFormat
@@ -29,6 +30,8 @@ def engine_segment_limit() -> float | None:
         return Qwen3ASRGGUFArgs.chunk_size
     if model_type == 'qwen_asr_mlx':
         return QwenASRMLXArgs.chunk_size
+    if model_type == 'qwen_asr_vllm':
+        return QwenASRVLLMArgs.chunk_size
     return None
 
 

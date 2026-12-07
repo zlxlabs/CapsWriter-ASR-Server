@@ -83,6 +83,26 @@ def check_model() -> None:
                 f'[green4]qwen_asr_mlx 使用 HF repo id [cyan]{model_ref}[/cyan]，首次运行需联网下载权重',
                 end='\n\n')
         return
+    elif model_type == 'qwen_asr_vllm':
+        # 纯 HTTP 侧车：不校验本地权重。端点形状非法时立刻退出；
+        # 侧车是否真的在听，由引擎启动期 /health 预检负责。
+        from config_server import QwenASRVLLMArgs
+        base_url = str(QwenASRVLLMArgs.base_url).strip()
+        lowered = base_url.lower()
+        if not (lowered.startswith('http://') or lowered.startswith('https://')):
+            error_msg = (
+                "qwen_asr_vllm 的 CW_VLLM_BASE_URL 必须是 http:// 或 https:// 开头，"
+                f"当前值: {QwenASRVLLMArgs.base_url!r}"
+            )
+            logger.error(error_msg)
+            console.print(f'[bold red]{error_msg}[/bold red]')
+            sys.exit(1)
+        logger.info(f"qwen_asr_vllm 使用 vLLM 侧车: {base_url}")
+        console.print(
+            f'[green4]qwen_asr_vllm 使用 vLLM 侧车 [cyan]{base_url}[/cyan]',
+            end='\n\n',
+        )
+        return
     else:
         error_msg = f"不支持的模型类型: {Config.model_type}"
         logger.error(error_msg)
@@ -96,6 +116,7 @@ def check_model() -> None:
     - 'sensevoice_sherpa'
     - 'qwen_asr'
     - 'qwen_asr_mlx'  (仅 Apple Silicon)
+    - 'qwen_asr_vllm'  (vLLM OpenAI HTTP 侧车)
 
         ''', style='bright_red')
         sys.exit(1)
