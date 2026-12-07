@@ -8,7 +8,8 @@
 #     (transcribe 支持 audio / context / language / return_timestamps 等参数)
 #   - 首次运行 Session('Qwen/Qwen3-ASR-0.6B') 会从 HuggingFace 联网下载权重；
 #     如需离线，把 CW_MLX_MODEL 指向本地模型目录
-#   - sherpa-onnx 仍需保留：model_loader.py 在选择引擎前会无条件 import sherpa_onnx
+#   - sherpa-onnx 仍需保留：外置标点模型 (CT-Transformer) 与
+#     Paraformer/SenseVoice-Sherpa 引擎依赖它（model_loader 不再无条件 import）
 
 # ASR core
 sherpa-onnx

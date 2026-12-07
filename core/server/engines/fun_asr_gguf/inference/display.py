@@ -16,10 +16,15 @@ class DisplayReporter:
         self.verbose = verbose
         self.message_queue = queue.Queue()
         self.stop_event = threading.Event()
-        self.thread = threading.Thread(target=self._run, daemon=True)
         self.current_segment = (0, 0) # (idx, total)
         self.skip_technical = False    # 新增：是否跳过中间技术日志
-        self.thread.start()
+        # 静音模式不创建后台线程：verbose=False 时队列无人消费，起线程只会
+        # 以 10 Hz 空转成为僵尸线程；print()/stop() 对 thread is None 安全空操作
+        if verbose:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+        else:
+            self.thread = None
 
     def print(self, message: str, force: bool = False):
         """发送普通打印消息"""
@@ -70,6 +75,8 @@ class DisplayReporter:
 
     def stop(self):
         """停止显示线程"""
+        if self.thread is None:
+            return
         if self.thread.is_alive():
             self.stop_event.set()
             self.thread.join(timeout=1.0)

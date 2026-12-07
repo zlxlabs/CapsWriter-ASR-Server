@@ -6,7 +6,6 @@
 """
 
 import time
-from core.server.state import console
 from config_server import (
     ServerConfig as Config, 
     ModelPaths
@@ -47,10 +46,6 @@ class ModelLoader:
         3. 自适应挂载缺失能力的插件 (Punc, Aligner)；load_punc=False 时只登记
            needs_punc 不加载，由父进程单份加载后共享
         """
-        # 1. 延迟导入通用库
-        with console.status("载入模块中...", spinner="bouncingBall", spinner_style="yellow"):
-            import sherpa_onnx
-        
         t1 = time.time()
         model_type = Config.model_type.lower()
         logger.info(f"Loader 开始初始化语音系统 (引擎: {model_type})")
