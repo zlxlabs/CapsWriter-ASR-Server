@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 from typing import Optional
@@ -14,7 +15,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # master 主线一份代码同时支持 Win/Linux/Mac 多平台、多部署实例：部署差异（引擎、
 # 端口、GPU 开关）一律通过环境变量切换，无需改动源码，避免代码漂移。可用变量：
 #   --- 部署标识（区分同机多实例）---
-#   CW_MODEL_TYPE             ASR 引擎：qwen_asr(默认)/qwen_asr_mlx/fun_asr_nano/sensevoice/paraformer/sensevoice_sherpa
+#   CW_MODEL_TYPE             ASR 引擎：qwen_asr(默认)/qwen_asr_mlx/qwen_asr_vllm/fun_asr_nano/sensevoice/paraformer/sensevoice_sherpa
 #   CW_PORT                   WebSocket 监听端口：6016(默认)
 #   CW_ADDR                   WebSocket 监听地址：0.0.0.0(默认)
 #   CW_LOG_LEVEL              服务端日志级别：DEBUG(默认)/INFO/WARNING/ERROR/CRITICAL
@@ -57,8 +58,19 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_MLX_ALIGNER_DTYPE      MLX 对齐器权重 dtype：float16/bfloat16（大小写不敏感，
 #                             非法值启动即报错），空=库默认
 #   CW_MLX_ALIGNER_BITS       MLX 对齐器量化位数：4(默认，0.9GB 显存)/8/0（0=FP16 不量化）
+#   --- Qwen3-ASR vLLM OpenAI HTTP 侧车（纯 HTTP 客户，不向本进程引入 PyTorch/vLLM）---
+#   CW_VLLM_BASE_URL          侧车根地址：http://127.0.0.1:8018(默认)，须以 http:// 或 https:// 开头
+#   CW_VLLM_MODEL             模型名：Qwen/Qwen3-ASR-1.7B(默认)
+#   CW_VLLM_API_KEY           可选 Bearer token：空(默认)
+#   CW_VLLM_ENDPOINT          接口：chat(默认)/transcriptions，其他值加载配置即报错
+#   CW_VLLM_BATCH_SIZE        并发投递上限：16(默认)，正整数
+#   CW_VLLM_BATCH_WAIT_MS     长文件凑批微等毫秒：50(默认)，非负整数；0 不等待
+#   CW_VLLM_TIMEOUT_SEC       单请求超时秒：120(默认)，有限正数
+#   CW_VLLM_MAX_TOKENS        chat 最大生成 token：512(默认)，正整数
+#   CW_VLLM_TEMPERATURE       采样温度：0(默认)，有限非负数
 # 示例（Linux GPU 部署）：export CW_ONNX_PROVIDER=CUDA CW_LLM_USE_GPU=1
 # 示例（Mac MLX 部署到 6017）：export CW_MODEL_TYPE=qwen_asr_mlx CW_PORT=6017 CW_ALIGNER_LLM_USE_GPU=1
+# 示例（vLLM 侧车）：export CW_MODEL_TYPE=qwen_asr_vllm CW_VLLM_BASE_URL=http://127.0.0.1:8018
 # ---------------------------------------------------------------------------
 
 def _env_str(key: str, default: str) -> str:
@@ -170,6 +182,49 @@ def _env_sensevoice_sherpa_language(key: str, default: str = 'auto') -> str:
     return normalized
 
 
+def _env_vllm_endpoint(key: str, default: str = 'chat') -> str:
+    """读取 vLLM 侧车接口选择。
+
+    仅允许 chat / transcriptions（去首尾空白并小写规范化）；未设置或纯空白
+    返回 default；其他值在加载配置时立刻抛 ValueError。
+    """
+    val = os.environ.get(key)
+    if val is None or not val.strip():
+        return default
+    normalized = val.strip().lower()
+    if normalized not in {'chat', 'transcriptions'}:
+        raise ValueError(f"{key} 必须是 chat 或 transcriptions，当前值: {val}")
+    return normalized
+
+
+def _env_positive_float(key: str, default: float) -> float:
+    """读取有限正浮点数。未设置、空串或纯空白返回 default；非法值 fail-fast。"""
+    raw = os.environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        num = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{key} 必须是有限正数，当前值: {raw}") from exc
+    if not (math.isfinite(num) and num > 0):
+        raise ValueError(f"{key} 必须是有限正数，当前值: {raw}")
+    return num
+
+
+def _env_nonneg_float(key: str, default: float) -> float:
+    """读取有限非负浮点数。未设置、空串或纯空白返回 default；非法值 fail-fast。"""
+    raw = os.environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        num = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{key} 必须是有限非负数，当前值: {raw}") from exc
+    if not (math.isfinite(num) and num >= 0):
+        raise ValueError(f"{key} 必须是有限非负数，当前值: {raw}")
+    return num
+
+
 # 服务端配置
 class ServerConfig:
     addr = _env_str('CW_ADDR', '0.0.0.0')   # 监听地址，环境变量可覆盖
@@ -189,8 +244,10 @@ class ServerConfig:
     # 标点模型 ONNX 推理线程数（CW_PUNC_THREADS 可覆盖）
     punc_num_threads = _env_positive_int('CW_PUNC_THREADS', 4)
 
-    # 语音模型选择：'qwen_asr', 'qwen_asr_mlx', 'fun_asr_nano', 'sensevoice', 'paraformer', 'sensevoice_sherpa'
+    # 语音模型选择：'qwen_asr', 'qwen_asr_mlx', 'qwen_asr_vllm', 'fun_asr_nano',
+    #   'sensevoice', 'paraformer', 'sensevoice_sherpa'
     #   'qwen_asr_mlx' 为 Apple MLX 版 Qwen3-ASR，仅 Apple Silicon (arm64 macOS) 可用
+    #   'qwen_asr_vllm' 把批解码投递到独立 vLLM OpenAI 兼容 HTTP 侧车，本进程不加载模型
     #   'sensevoice_sherpa' 为 sherpa-onnx C++ 内核高速版 SenseVoice，自带标点/ITN/时间戳
     #   部署时由 CW_MODEL_TYPE 覆盖，无需改源码
     model_type = _env_str('CW_MODEL_TYPE', 'qwen_asr')
@@ -430,6 +487,26 @@ class QwenASRMLXArgs:
     # mic / cmd / is_final 段永不等待，实时麦克风不饿死
     batch_wait_ms = _env_nonneg_int('CW_MLX_BATCH_WAIT_MS', 50)
     verbose = False
+
+
+class QwenASRVLLMArgs:
+    """Qwen3-ASR vLLM OpenAI HTTP 侧车参数。
+
+    公开类属性会被 EngineFactory 原样展开成 VLLMEngineConfig(**...)，
+    字段名必须与 VLLMEngineConfig 的 dataclass 字段严格一一对应。
+    非法环境变量在加载本模块时立刻抛 ValueError，不推迟到推理。
+    """
+
+    base_url = _env_str('CW_VLLM_BASE_URL', 'http://127.0.0.1:8018')
+    model = _env_str('CW_VLLM_MODEL', 'Qwen/Qwen3-ASR-1.7B')
+    api_key = _env_str('CW_VLLM_API_KEY', '')
+    endpoint = _env_vllm_endpoint('CW_VLLM_ENDPOINT', 'chat')
+    chunk_size = 80.0
+    batch_size = _env_positive_int('CW_VLLM_BATCH_SIZE', 16)
+    batch_wait_ms = _env_nonneg_int('CW_VLLM_BATCH_WAIT_MS', 50)
+    timeout_sec = _env_positive_float('CW_VLLM_TIMEOUT_SEC', 120.0)
+    max_tokens = _env_positive_int('CW_VLLM_MAX_TOKENS', 512)
+    temperature = _env_nonneg_float('CW_VLLM_TEMPERATURE', 0.0)
 
 
 class ForceAlignerMLXArgs:

@@ -24,7 +24,7 @@ if [[ ! "$health_timeout" =~ ^[1-9][0-9]*$ || ! "$health_interval" =~ ^[1-9][0-9
 fi
 
 case "$model_type" in
-    qwen_asr|qwen_asr_mlx|fun_asr_nano|sensevoice|paraformer|sensevoice_sherpa|proxy) ;;
+    qwen_asr|qwen_asr_mlx|qwen_asr_vllm|fun_asr_nano|sensevoice|paraformer|sensevoice_sherpa|proxy) ;;
     *) printf '不支持的 CW_MODEL_TYPE: %s\n' "$model_type" >&2; exit 2 ;;
 esac
 
@@ -39,10 +39,10 @@ if [[ ! -f "$deploy_python" || ! -x "$deploy_python" ]] && ! command -v -- "$dep
 fi
 platform="$(uname -s)"
 case "$platform:$model_type" in
-    Darwin:qwen_asr|Darwin:qwen_asr_mlx|Darwin:fun_asr_nano|Darwin:sensevoice|Darwin:paraformer|Darwin:sensevoice_sherpa|Darwin:proxy)
+    Darwin:qwen_asr|Darwin:qwen_asr_mlx|Darwin:qwen_asr_vllm|Darwin:fun_asr_nano|Darwin:sensevoice|Darwin:paraformer|Darwin:sensevoice_sherpa|Darwin:proxy)
         requirements_file="requirements-server-macos.txt"
         ;;
-    Linux:qwen_asr|Linux:fun_asr_nano|Linux:sensevoice|Linux:paraformer|Linux:sensevoice_sherpa|Linux:proxy)
+    Linux:qwen_asr|Linux:qwen_asr_vllm|Linux:fun_asr_nano|Linux:sensevoice|Linux:paraformer|Linux:sensevoice_sherpa|Linux:proxy)
         requirements_file="requirements-server-linux.txt"
         ;;
     Linux:qwen_asr_mlx)
@@ -57,13 +57,14 @@ git fetch --tags origin
 ref_commit="$(git rev-parse --verify "${ref}^{commit}")"
 
 case "$model_type" in
-    qwen_asr|qwen_asr_mlx|fun_asr_nano)
-        # qwen_asr_mlx + CW_ALIGNER_BACKEND=mlx：原生 MLX 对齐器完全不依赖
-        # llama.cpp，跳过预检；未设/纯空白或 gguf 时保持原预检不变。
+    qwen_asr|qwen_asr_mlx|qwen_asr_vllm|fun_asr_nano)
+        # qwen_asr_mlx：仅 CW_ALIGNER_BACKEND=mlx 跳过 llama 预检。
+        # qwen_asr_vllm：规范化后为 mlx 或 cuda 时跳过（侧车 / CUDA 对齐器都不链 llama.cpp）；
+        # 未设、纯空白或 gguf 保持原预检。qwen_asr / fun_asr_nano 仍总是预检。
         # 大小写规范化与去首尾空白（tr + sed，bash 3.2 兼容，不支持 ${var,,}），
         # 规范化后为空回退 gguf，与 config_server._env_aligner_backend 语义一致。
         aligner_backend="gguf"
-        if [[ "$model_type" == "qwen_asr_mlx" ]]; then
+        if [[ "$model_type" == "qwen_asr_mlx" || "$model_type" == "qwen_asr_vllm" ]]; then
             aligner_backend="$(printf '%s' "${CW_ALIGNER_BACKEND:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
             if [[ -z "$aligner_backend" ]]; then
                 aligner_backend="gguf"
@@ -71,6 +72,8 @@ case "$model_type" in
         fi
         if [[ "$aligner_backend" == "mlx" ]]; then
             printf 'CW_ALIGNER_BACKEND=mlx：原生 MLX 对齐器不依赖 llama.cpp，跳过 llama 预检\n'
+        elif [[ "$model_type" == "qwen_asr_vllm" && "$aligner_backend" == "cuda" ]]; then
+            printf 'CW_ALIGNER_BACKEND=cuda：CUDA 对齐器不依赖 llama.cpp，跳过 llama 预检\n'
         else
         llama_build_info_path="core/server/engines/llama_build_info.py"
         if git cat-file -e "${ref_commit}:${llama_build_info_path}" 2>/dev/null; then

@@ -4,7 +4,7 @@ from .base import BaseASREngine, BasePuncEngine, BaseAlignEngine
 from config_server import (
     ServerConfig as Config,
     ParaformerArgs, SenseVoiceArgs, SenseVoiceSherpaArgs,
-    FunASRNanoGGUFArgs, Qwen3ASRGGUFArgs, QwenASRMLXArgs,
+    FunASRNanoGGUFArgs, Qwen3ASRGGUFArgs, QwenASRMLXArgs, QwenASRVLLMArgs,
     ModelPaths, ForceAlignerGGUFArgs, ForceAlignerMLXArgs
 )
 
@@ -50,13 +50,20 @@ class EngineFactory:
         from .qwen_asr_mlx.asr_engine import QwenASRMLXEngine, MLXEngineConfig
         return QwenASRMLXEngine, MLXEngineConfig, QwenASRMLXArgs
 
+    @staticmethod
+    def _load_qwen_asr_vllm():
+        # 延迟导入：只在选中侧车引擎时加载 HTTP 适配层，不把 aiohttp 拖进其他引擎的导入链
+        from .qwen_asr_vllm.asr_engine import QwenASRVLLMEngine, VLLMEngineConfig
+        return QwenASRVLLMEngine, VLLMEngineConfig, QwenASRVLLMArgs
+
     _ASR_LOADERS = {
         'sensevoice': _load_sensevoice,
         'paraformer': _load_paraformer,
         'sensevoice_sherpa': _load_sensevoice_sherpa,
         'fun_asr_nano': _load_fun_asr_nano,
         'qwen_asr': _load_qwen_asr,
-        'qwen_asr_mlx': _load_qwen_asr_mlx
+        'qwen_asr_mlx': _load_qwen_asr_mlx,
+        'qwen_asr_vllm': _load_qwen_asr_vllm,
     }
 
     @staticmethod
