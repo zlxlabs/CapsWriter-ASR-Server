@@ -50,9 +50,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_MLX_BATCH_SIZE         单次 GPU 批解码段数上限：16(默认)，正整数；设为 1 即退回纯单段模式
 #   CW_MLX_BATCH_WAIT_MS      长文件凑批最大微等毫秒数：50(默认)，非负整数；0 表示不等待，
 #                             直接取当前已就绪段（mic / cmd / is_final 段始终零等待）
-#   --- 对齐器后端选择（外挂 GGUF / 原生 MLX）---
-#   CW_ALIGNER_BACKEND        对齐器后端：gguf(默认)/mlx；mlx 为原生 MLX 版
-#                             Qwen3-ForcedAligner（仅 Apple Silicon，完全不依赖 llama.cpp）
+#   --- 对齐器后端选择（外挂 GGUF / 原生 MLX / CUDA 原生 PyTorch）---
+#   CW_ALIGNER_BACKEND        对齐器后端：gguf(默认)/mlx/cuda；mlx 为原生 MLX 版
+#                             Qwen3-ForcedAligner（仅 Apple Silicon）；cuda 为
+#                             CUDA 原生 PyTorch 版（NVIDIA GPU，固定 bs=1，
+#                             实测 193× 实时且时间戳 0ms 偏差），后两者均不依赖
+#                             llama.cpp
 #   CW_MLX_ALIGNER_MODEL      MLX 对齐器模型：默认 Qwen/Qwen3-ForcedAligner-0.6B，
 #                             可为 HF repo id（首次联网下载）或本地模型目录
 #   CW_MLX_ALIGNER_DTYPE      MLX 对齐器权重 dtype：float16/bfloat16（大小写不敏感，
@@ -68,6 +71,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_VLLM_TIMEOUT_SEC       单请求超时秒：120(默认)，有限正数
 #   CW_VLLM_MAX_TOKENS        chat 最大生成 token：512(默认)，正整数
 #   CW_VLLM_TEMPERATURE       采样温度：0(默认)，有限非负数
+#   --- Qwen3-ForcedAligner CUDA 原生 PyTorch 对齐器（NVIDIA GPU）---
+#   CW_CUDA_ALIGNER_MODEL     CUDA 对齐器模型：默认 Qwen/Qwen3-ForcedAligner-0.6B，
+#                             可为 HF repo id（首次联网下载）或本地模型目录
+#   CW_CUDA_ALIGNER_DTYPE     CUDA 对齐器权重 dtype：bfloat16(默认)/float16（大小写
+#                             不敏感，非法值启动即报错）
+#   CW_CUDA_ALIGNER_DEVICE    CUDA 对齐器设备：cuda:0(默认)
 # 示例（Linux GPU 部署）：export CW_ONNX_PROVIDER=CUDA CW_LLM_USE_GPU=1
 # 示例（Mac MLX 部署到 6017）：export CW_MODEL_TYPE=qwen_asr_mlx CW_PORT=6017 CW_ALIGNER_LLM_USE_GPU=1
 # 示例（vLLM 侧车）：export CW_MODEL_TYPE=qwen_asr_vllm CW_VLLM_BASE_URL=http://127.0.0.1:8018
@@ -122,16 +131,32 @@ def _env_nonneg_int(key: str, default: int) -> int:
 def _env_aligner_backend(key: str, default: str = 'gguf') -> str:
     """读取对齐器后端选择环境变量。
 
-    允许值仅限 gguf/mlx（大小写不敏感，规范化为小写）；未设置或仅空白时回落
-    default；其他值在加载配置时立刻抛 ValueError，避免服务启动到一半才发现
-    后端拼写错误。
+    允许值仅限 gguf/mlx/cuda（大小写不敏感，规范化为小写）；未设置或仅空白时
+    回落 default；其他值在加载配置时立刻抛 ValueError，避免服务启动到一半才
+    发现后端拼写错误。
     """
     val = _env_str(key, '')
     if not val.strip():
         return default
     normalized = val.strip().lower()
-    if normalized not in {'gguf', 'mlx'}:
-        raise ValueError(f"{key} 必须是 gguf 或 mlx，当前值: {val}")
+    if normalized not in {'gguf', 'mlx', 'cuda'}:
+        raise ValueError(f"{key} 必须是 gguf、mlx 或 cuda，当前值: {val}")
+    return normalized
+
+
+def _env_cuda_aligner_dtype(key: str, default: str = 'bfloat16') -> str:
+    """读取 CUDA 对齐器权重 dtype 环境变量。
+
+    仅允许 bfloat16/float16（大小写不敏感，规范化为小写）；未设置或纯空白时
+    返回 default；其他值（如 int32/bool_ 等非权重浮点 dtype）在加载配置时
+    立刻抛 ValueError，避免拖到推理阶段才炸。
+    """
+    val = _env_str(key, '')
+    if not val.strip():
+        return default
+    normalized = val.strip().lower()
+    if normalized not in {'bfloat16', 'float16'}:
+        raise ValueError(f"{key} 必须是 bfloat16 或 float16，当前值: {val}")
     return normalized
 
 
@@ -252,7 +277,8 @@ class ServerConfig:
     #   部署时由 CW_MODEL_TYPE 覆盖，无需改源码
     model_type = _env_str('CW_MODEL_TYPE', 'qwen_asr')
 
-    # 对齐器后端：'gguf'（默认，外挂 GGUF 对齐器）/ 'mlx'（原生 MLX 对齐器，仅 Apple Silicon）
+    # 对齐器后端：'gguf'（默认，外挂 GGUF 对齐器）/ 'mlx'（原生 MLX 对齐器，
+    # 仅 Apple Silicon）/ 'cuda'（CUDA 原生 PyTorch 对齐器，NVIDIA GPU）
     aligner_backend = _env_aligner_backend('CW_ALIGNER_BACKEND', 'gguf')
 
     format_num = True       # 输出时是否将中文数字转为阿拉伯数字
@@ -522,6 +548,21 @@ class ForceAlignerMLXArgs:
     model = _env_str('CW_MLX_ALIGNER_MODEL', 'Qwen/Qwen3-ForcedAligner-0.6B')
     dtype = _env_mlx_aligner_dtype('CW_MLX_ALIGNER_DTYPE')   # 'float16' / 'bfloat16' / None=库默认
     bits = _env_mlx_aligner_bits('CW_MLX_ALIGNER_BITS', 4)
+
+
+class ForceAlignerCUDAArgs:
+    """CUDA 原生 Force-Aligner（NVIDIA GPU）参数配置。
+
+    公开类属性会被 EngineFactory 原样展开成 CUDAAlignerConfig(**...) 的 kwargs，
+    字段名必须与 CUDAAlignerConfig 的 dataclass 字段严格对应。推理适配器固定
+    按单段 bs=1 调用官方 qwen-asr 包（实测 bs>=4 变长批处理有 2.2s~4.4s 时间戳
+    漂移；bs=1 已达 193× 实时且时间戳 0ms 偏差，不对外暴露批大小开关）。
+    """
+
+    # 模型来源：HF repo id（首次运行联网下载）或本地模型目录绝对路径
+    model = _env_str('CW_CUDA_ALIGNER_MODEL', 'Qwen/Qwen3-ForcedAligner-0.6B')
+    dtype = _env_cuda_aligner_dtype('CW_CUDA_ALIGNER_DTYPE', 'bfloat16')
+    device = _env_str('CW_CUDA_ALIGNER_DEVICE', 'cuda:0')
 
 
 class ForceAlignerGGUFArgs:
