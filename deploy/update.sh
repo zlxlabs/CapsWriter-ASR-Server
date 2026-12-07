@@ -24,7 +24,7 @@ if [[ ! "$health_timeout" =~ ^[1-9][0-9]*$ || ! "$health_interval" =~ ^[1-9][0-9
 fi
 
 case "$model_type" in
-    qwen_asr|qwen_asr_mlx|fun_asr_nano|sensevoice|paraformer|proxy) ;;
+    qwen_asr|qwen_asr_mlx|fun_asr_nano|sensevoice|paraformer|sensevoice_sherpa|proxy) ;;
     *) printf '不支持的 CW_MODEL_TYPE: %s\n' "$model_type" >&2; exit 2 ;;
 esac
 
@@ -39,10 +39,10 @@ if [[ ! -f "$deploy_python" || ! -x "$deploy_python" ]] && ! command -v -- "$dep
 fi
 platform="$(uname -s)"
 case "$platform:$model_type" in
-    Darwin:qwen_asr|Darwin:qwen_asr_mlx|Darwin:fun_asr_nano|Darwin:sensevoice|Darwin:paraformer|Darwin:proxy)
+    Darwin:qwen_asr|Darwin:qwen_asr_mlx|Darwin:fun_asr_nano|Darwin:sensevoice|Darwin:paraformer|Darwin:sensevoice_sherpa|Darwin:proxy)
         requirements_file="requirements-server-macos.txt"
         ;;
-    Linux:qwen_asr|Linux:fun_asr_nano|Linux:sensevoice|Linux:paraformer|Linux:proxy)
+    Linux:qwen_asr|Linux:fun_asr_nano|Linux:sensevoice|Linux:paraformer|Linux:sensevoice_sherpa|Linux:proxy)
         requirements_file="requirements-server-linux.txt"
         ;;
     Linux:qwen_asr_mlx)
@@ -58,6 +58,20 @@ ref_commit="$(git rev-parse --verify "${ref}^{commit}")"
 
 case "$model_type" in
     qwen_asr|qwen_asr_mlx|fun_asr_nano)
+        # qwen_asr_mlx + CW_ALIGNER_BACKEND=mlx：原生 MLX 对齐器完全不依赖
+        # llama.cpp，跳过预检；未设/纯空白或 gguf 时保持原预检不变。
+        # 大小写规范化与去首尾空白（tr + sed，bash 3.2 兼容，不支持 ${var,,}），
+        # 规范化后为空回退 gguf，与 config_server._env_aligner_backend 语义一致。
+        aligner_backend="gguf"
+        if [[ "$model_type" == "qwen_asr_mlx" ]]; then
+            aligner_backend="$(printf '%s' "${CW_ALIGNER_BACKEND:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [[ -z "$aligner_backend" ]]; then
+                aligner_backend="gguf"
+            fi
+        fi
+        if [[ "$aligner_backend" == "mlx" ]]; then
+            printf 'CW_ALIGNER_BACKEND=mlx：原生 MLX 对齐器不依赖 llama.cpp，跳过 llama 预检\n'
+        else
         llama_build_info_path="core/server/engines/llama_build_info.py"
         if git cat-file -e "${ref_commit}:${llama_build_info_path}" 2>/dev/null; then
             llama_build_info="$(git show "${ref_commit}:${llama_build_info_path}")"
@@ -94,6 +108,7 @@ case "$model_type" in
             fi
         else
             printf 'llama 预检跳过：%s 无 llama_build_info.py\n' "$ref"
+        fi
         fi
         ;;
 esac

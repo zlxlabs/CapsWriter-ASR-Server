@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Optional
 
 # 版本信息
 __version__ = '2.6'
@@ -48,6 +49,14 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_MLX_BATCH_SIZE         单次 GPU 批解码段数上限：16(默认)，正整数；设为 1 即退回纯单段模式
 #   CW_MLX_BATCH_WAIT_MS      长文件凑批最大微等毫秒数：50(默认)，非负整数；0 表示不等待，
 #                             直接取当前已就绪段（mic / cmd / is_final 段始终零等待）
+#   --- 对齐器后端选择（外挂 GGUF / 原生 MLX）---
+#   CW_ALIGNER_BACKEND        对齐器后端：gguf(默认)/mlx；mlx 为原生 MLX 版
+#                             Qwen3-ForcedAligner（仅 Apple Silicon，完全不依赖 llama.cpp）
+#   CW_MLX_ALIGNER_MODEL      MLX 对齐器模型：默认 Qwen/Qwen3-ForcedAligner-0.6B，
+#                             可为 HF repo id（首次联网下载）或本地模型目录
+#   CW_MLX_ALIGNER_DTYPE      MLX 对齐器权重 dtype：float16/bfloat16（大小写不敏感，
+#                             非法值启动即报错），空=库默认
+#   CW_MLX_ALIGNER_BITS       MLX 对齐器量化位数：4(默认，0.9GB 显存)/8/0（0=FP16 不量化）
 # 示例（Linux GPU 部署）：export CW_ONNX_PROVIDER=CUDA CW_LLM_USE_GPU=1
 # 示例（Mac MLX 部署到 6017）：export CW_MODEL_TYPE=qwen_asr_mlx CW_PORT=6017 CW_ALIGNER_LLM_USE_GPU=1
 # ---------------------------------------------------------------------------
@@ -98,6 +107,53 @@ def _env_nonneg_int(key: str, default: int) -> int:
     return num
 
 
+def _env_aligner_backend(key: str, default: str = 'gguf') -> str:
+    """读取对齐器后端选择环境变量。
+
+    允许值仅限 gguf/mlx（大小写不敏感，规范化为小写）；未设置或仅空白时回落
+    default；其他值在加载配置时立刻抛 ValueError，避免服务启动到一半才发现
+    后端拼写错误。
+    """
+    val = _env_str(key, '')
+    if not val.strip():
+        return default
+    normalized = val.strip().lower()
+    if normalized not in {'gguf', 'mlx'}:
+        raise ValueError(f"{key} 必须是 gguf 或 mlx，当前值: {val}")
+    return normalized
+
+
+def _env_mlx_aligner_dtype(key: str, default: Optional[str] = None) -> Optional[str]:
+    """读取 MLX 对齐器权重 dtype 环境变量。
+
+    仅允许 float16/bfloat16（大小写不敏感，规范化为小写）；未设置或空串时
+    返回 default（None=库默认）；其他值（如 int32/bool_ 等非权重浮点 dtype）
+    在加载配置时立刻抛 ValueError，避免拖到推理阶段才炸。
+    """
+    val = _env_str(key, '')
+    if not val.strip():
+        return default
+    normalized = val.strip().lower()
+    if normalized not in {'float16', 'bfloat16'}:
+        raise ValueError(f"{key} 必须是 float16 或 bfloat16，当前值: {val}")
+    return normalized
+
+
+def _env_mlx_aligner_bits(key: str, default: int = 4) -> int:
+    """读取 MLX 对齐器量化位数环境变量。
+
+    仅允许 0（FP16/不量化）/4（4-bit）/8（8-bit）；未设置或空字符串时回落
+    default；其他值立刻抛 ValueError，避免模型加载后才发现量化配置非法。
+    """
+    val = _env_str(key, '')
+    if not val.strip():
+        return default
+    normalized = val.strip()
+    if normalized not in {'0', '4', '8'}:
+        raise ValueError(f"{key} 必须是 0、4 或 8，当前值: {val}")
+    return int(normalized)
+
+
 def _env_sensevoice_sherpa_language(key: str, default: str = 'auto') -> str:
     """读取 SenseVoice-Sherpa 识别语言环境变量。
 
@@ -138,6 +194,9 @@ class ServerConfig:
     #   'sensevoice_sherpa' 为 sherpa-onnx C++ 内核高速版 SenseVoice，自带标点/ITN/时间戳
     #   部署时由 CW_MODEL_TYPE 覆盖，无需改源码
     model_type = _env_str('CW_MODEL_TYPE', 'qwen_asr')
+
+    # 对齐器后端：'gguf'（默认，外挂 GGUF 对齐器）/ 'mlx'（原生 MLX 对齐器，仅 Apple Silicon）
+    aligner_backend = _env_aligner_backend('CW_ALIGNER_BACKEND', 'gguf')
 
     format_num = True       # 输出时是否将中文数字转为阿拉伯数字
     format_spell = True     # 输出时是否调整中英之间的空格
@@ -371,6 +430,21 @@ class QwenASRMLXArgs:
     # mic / cmd / is_final 段永不等待，实时麦克风不饿死
     batch_wait_ms = _env_nonneg_int('CW_MLX_BATCH_WAIT_MS', 50)
     verbose = False
+
+
+class ForceAlignerMLXArgs:
+    """原生 MLX Force-Aligner（Apple Silicon）参数配置。
+
+    公开类属性会被 EngineFactory 原样展开成 MLXAlignerConfig(**...) 的 kwargs，
+    字段名必须与 MLXAlignerConfig 的 dataclass 字段严格对应。默认 4-bit 量化：
+    峰值显存约 0.9GB 且实测对齐时间戳（start_time）与 FP16 一致（1 小时素材
+    对齐 37.7s，快外挂 GGUF 3.9 倍）；设 CW_MLX_ALIGNER_BITS=0 回到 FP16。
+    """
+
+    # 模型来源：HF repo id（首次运行联网下载）或本地模型目录绝对路径
+    model = _env_str('CW_MLX_ALIGNER_MODEL', 'Qwen/Qwen3-ForcedAligner-0.6B')
+    dtype = _env_mlx_aligner_dtype('CW_MLX_ALIGNER_DTYPE')   # 'float16' / 'bfloat16' / None=库默认
+    bits = _env_mlx_aligner_bits('CW_MLX_ALIGNER_BITS', 4)
 
 
 class ForceAlignerGGUFArgs:
