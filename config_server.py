@@ -437,8 +437,8 @@ class ForceAlignerMLXArgs:
 
     公开类属性会被 EngineFactory 原样展开成 MLXAlignerConfig(**...) 的 kwargs，
     字段名必须与 MLXAlignerConfig 的 dataclass 字段严格对应。默认 4-bit 量化：
-    峰值显存约 0.9GB 且实测启动耗时与 FP16 一致（1 小时素材对齐 37.7s，
-    快外挂 GGUF 3.9 倍）；设 CW_MLX_ALIGNER_BITS=0 回到 FP16。
+    峰值显存约 0.9GB 且实测对齐时间戳（start_time）与 FP16 一致（1 小时素材
+    对齐 37.7s，快外挂 GGUF 3.9 倍）；设 CW_MLX_ALIGNER_BITS=0 回到 FP16。
     """
 
     # 模型来源：HF repo id（首次运行联网下载）或本地模型目录绝对路径

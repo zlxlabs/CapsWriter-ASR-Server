@@ -18,6 +18,10 @@ CI 环境没有 mlx / mlx-qwen3-asr，因此本文件用「假 mlx.core + 假 Fo
 from __future__ import annotations
 
 import importlib.util
+import os
+import re
+import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -40,6 +44,8 @@ from core.server.engines.force_aligner_mlx.align_engine import (
 from core.server.schema import Task
 from core.server.state import WorkerState
 from core.server.worker import pipeline as pipeline_module
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 # ═══════════════════════════════════════════════════ 1. 配置解析（隔离加载）
@@ -236,6 +242,37 @@ def test_reconcile_unmatched_token_failfast():
     assert "curr_ptr=0" in message
 
 
+def test_reconcile_missing_leading_chars_failfast():
+    """对齐器漏掉首部正文（"你好"）：间隙含保留字符必须 fail-fast，
+    绝不能把正文字符打上零时长时间戳。"""
+    with pytest.raises(RuntimeError, match="漏掉原文中的正文字符") as excinfo:
+        reconcile_aligned_items(
+            "你好，世界",
+            [ForcedAlignItem(text="世", start_time=1.0, end_time=1.5),
+             ForcedAlignItem(text="界", start_time=1.5, end_time=2.0)],
+        )
+    assert "gap_text='你好，'" in str(excinfo.value)
+
+
+def test_reconcile_missing_middle_chars_failfast():
+    """对齐器漏掉中部正文（"好"）：间隙含保留字符必须 fail-fast。"""
+    with pytest.raises(RuntimeError, match="漏掉原文中的正文字符"):
+        reconcile_aligned_items(
+            "你好，世界",
+            [ForcedAlignItem(text="你", start_time=0.0, end_time=0.5),
+             ForcedAlignItem(text="界", start_time=1.5, end_time=2.0)],
+        )
+
+
+def test_reconcile_missing_tail_chars_failfast():
+    """对齐器漏掉尾部正文（"好世界"）：残余含保留字符必须 fail-fast。"""
+    with pytest.raises(RuntimeError, match="漏掉原文末尾的正文字符"):
+        reconcile_aligned_items(
+            "你好，世界",
+            [ForcedAlignItem(text="你", start_time=0.0, end_time=0.5)],
+        )
+
+
 def test_forced_align_result_container_protocol():
     """ForcedAlignResult 支持 __iter__ / __len__ / __getitem__，供 TaskPipeline 消费。"""
     items = [
@@ -390,6 +427,13 @@ def test_non_float_dtype_rejected_by_engine(fake_mlx_aligner, bad_dtype):
 def test_dtype_none_not_passed(fake_mlx_aligner):
     _make_engine(dtype=None)
     assert _aligner().init_kwargs == {"model_path": "test-aligner"}
+
+
+def test_dtype_with_whitespace_and_case_normalized(fake_mlx_aligner):
+    """编程直传 dtype=" Float16 "：先 strip().lower() 规范化再白名单/映射，
+    正常映射到 mx.float16，不能在 hasattr 处漏网报错。"""
+    _make_engine(dtype=" Float16 ")
+    assert _aligner().init_kwargs == {"model_path": "test-aligner", "dtype": "MX_FLOAT16"}
 
 
 def test_invalid_dtype_raises(fake_mlx_aligner):
@@ -586,3 +630,137 @@ def test_pipeline_failfast_when_aligner_returns_empty(monkeypatch, fake_mlx_alig
     _aligner().raw_items = []
     with pytest.raises(RuntimeError, match="对齐器未返回时间戳"):
         _run_file_segment(monkeypatch, engine, "过来，宝贝，过来。")
+
+
+# ══════════════════════════════════ 6. deploy/update.sh 对齐后端空白处理（R2 门禁）
+
+
+def _run_git(*args, cwd=None):
+    return subprocess.run(
+        ["git", *map(str, args)], cwd=cwd, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def _make_update_script_repo(root):
+    """seed → bare origin → clone 的最小 git 链（含 update.sh + llama_build_info）。
+
+    参照 tests/test_deploy_scripts.py 的 deployment_clone 精简而来：只保留
+    预检阶段必需的文件；llama 动态库目录刻意不建（缺库触发预检失败路径）。
+    """
+    origin = root / "origin.git"
+    seed = root / "seed"
+    clone = root / "clone"
+    seed.mkdir(parents=True)
+    _run_git("init", "--bare", "--initial-branch=main", origin)
+    _run_git("init", "--initial-branch=main", cwd=seed)
+    _run_git("-C", seed, "config", "user.name", "mlx-aligner-test")
+    _run_git("-C", seed, "config", "user.email", "mlx-aligner-test@example.invalid")
+    for name in ("requirements-server-macos.txt", "requirements-server-linux.txt",
+                 "requirements-server.txt"):
+        (seed / name).write_text("# fake requirements\n", encoding="utf-8")
+    (seed / "deploy").mkdir()
+    shutil.copy2(REPO_ROOT / "deploy" / "update.sh", seed / "deploy" / "update.sh")
+    (seed / "core" / "server" / "engines").mkdir(parents=True)
+    (seed / "core" / "server" / "engines" / "llama_build_info.py").write_text(
+        'LLAMA_BUILD = "b10621"\n', encoding="utf-8"
+    )
+    _run_git("-C", seed, "add", "requirements-server-macos.txt",
+             "requirements-server-linux.txt", "requirements-server.txt",
+             "deploy/update.sh", "core/server/engines/llama_build_info.py")
+    _run_git("-C", seed, "commit", "-m", "update script fixture")
+    _run_git("-C", seed, "remote", "add", "origin", origin)
+    _run_git("-C", seed, "push", "-u", "origin", "main")
+    _run_git("clone", origin, clone)
+    return clone
+
+
+def _make_fake_tools(bin_dir):
+    """fake deploy-python / pm2 / uname；不提供 fake curl（health 轮询按超时快速退出）。"""
+    deploy_python = bin_dir / "deploy-python"
+    deploy_python.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$UPDATE_TEST_PYTHON_ARGS\"\nexit 0\n",
+        encoding="utf-8",
+    )
+    pm2 = bin_dir / "pm2"
+    pm2.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$UPDATE_TEST_PM2_ARGS\"\nexit 0\n",
+        encoding="utf-8",
+    )
+    uname = bin_dir / "uname"
+    uname.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"${UPDATE_TEST_UNAME:-Darwin}\"\n", encoding="utf-8",
+    )
+    for tool in (deploy_python, pm2, uname):
+        tool.chmod(0o755)
+
+
+def _run_update_script(clone, bin_dir, *, aligner_backend):
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env.update({
+        "DEPLOY_PYTHON": str(bin_dir / "deploy-python"),
+        "CW_MODEL_TYPE": "qwen_asr_mlx",
+        "DEPLOY_PROCESS_NAME": "fake-server",
+        "DEPLOY_PORT": "6017",
+        "DEPLOY_HEALTH_TIMEOUT": "1",
+        "DEPLOY_HEALTH_INTERVAL": "1",
+        "UPDATE_TEST_PYTHON_ARGS": str(clone.parent / "python-args.log"),
+        "UPDATE_TEST_PM2_ARGS": str(clone.parent / "pm2-args.log"),
+        "CW_ALIGNER_BACKEND": aligner_backend,
+    })
+    return subprocess.run(
+        ["bash", str(clone / "deploy" / "update.sh"), "main"],
+        cwd=clone, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
+    )
+
+
+def test_update_script_aligner_backend_whitespace_handling(tmp_path):
+    """CW_ALIGNER_BACKEND 空白/大小写处理与 config_server 语义一致：
+    " Mlx " 规范化为 mlx 跳过 llama 预检；纯空白回退 gguf，缺库时阻止部署。
+    （bash -n 语法检查内联在本函数首步。）"""
+    # bash -n 语法护栏
+    syntax = subprocess.run(
+        ["bash", "-n", str(REPO_ROOT / "deploy" / "update.sh")],
+        capture_output=True, text=True,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 场景 A：" Mlx "（首尾空白 + 混合大小写）→ 规范化为 mlx → 跳过预检走到 pm2
+    clone_a = _make_update_script_repo(tmp_path / "case-mixed")
+    bin_dir_a = tmp_path / "bin-a"
+    bin_dir_a.mkdir()
+    _make_fake_tools(bin_dir_a)
+    result_a = _run_update_script(clone_a, bin_dir_a, aligner_backend=" Mlx ")
+    assert "跳过 llama 预检" in result_a.stdout, (
+        f"带空白的 mlx 后端未跳过预检：stdout={result_a.stdout!r} stderr={result_a.stderr!r}"
+    )
+    assert "llama 预检失败" not in result_a.stderr
+    assert (tmp_path / "case-mixed" / "pm2-args.log").is_file(), (
+        "跳过预检后应继续走到 pm2 restart（pm2 argv log 缺失说明被预检拦截）"
+    )
+
+    # 场景 B："   "（纯空白）→ 回退 gguf → 缺 llama 动态库时预检失败阻止部署
+    clone_b = _make_update_script_repo(tmp_path / "case-blank")
+    bin_dir_b = tmp_path / "bin-b"
+    bin_dir_b.mkdir()
+    _make_fake_tools(bin_dir_b)
+    result_b = _run_update_script(clone_b, bin_dir_b, aligner_backend="   ")
+    assert result_b.returncode != 0, "纯空白后端应回退 gguf 并被缺库预检阻止"
+    assert "llama 预检失败" in result_b.stderr
+    assert not (tmp_path / "case-blank" / "pm2-args.log").is_file(), (
+        "预检失败后不得走到 pm2 restart"
+    )
+
+
+def test_mlx_aligner_dependencies_declared():
+    """requirements-server-macos.txt 必须显式声明 mlx 与 mlx-qwen3-asr。
+
+    R2 门禁 finding reliability.mlx-aligner-dependency-not-declared 的核验证据：
+    依赖声明一直存在（mlx>=0.18.0 / mlx-qwen3-asr==0.3.5），本测试防后续误删，
+    并在 CI/diff 中给出可查的明确契约。
+    """
+    content = (REPO_ROOT / "requirements-server-macos.txt").read_text(encoding="utf-8")
+    assert re.search(r"(?m)^mlx[><=~!]", content), "缺少 mlx 依赖声明"
+    assert re.search(r"(?m)^mlx-qwen3-asr[><=~!]", content), "缺少 mlx-qwen3-asr 依赖声明"

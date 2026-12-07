@@ -59,12 +59,15 @@ ref_commit="$(git rev-parse --verify "${ref}^{commit}")"
 case "$model_type" in
     qwen_asr|qwen_asr_mlx|fun_asr_nano)
         # qwen_asr_mlx + CW_ALIGNER_BACKEND=mlx：原生 MLX 对齐器完全不依赖
-        # llama.cpp，跳过预检；未设或 gguf 时保持原预检不变。
-        # 大小写规范化与 config_server._env_aligner_backend 一致；macOS 自带
-        # bash 3.2 不支持 ${var,,}，用 tr。
+        # llama.cpp，跳过预检；未设/纯空白或 gguf 时保持原预检不变。
+        # 大小写规范化与去首尾空白（tr + sed，bash 3.2 兼容，不支持 ${var,,}），
+        # 规范化后为空回退 gguf，与 config_server._env_aligner_backend 语义一致。
         aligner_backend="gguf"
         if [[ "$model_type" == "qwen_asr_mlx" ]]; then
-            aligner_backend="$(printf '%s' "${CW_ALIGNER_BACKEND:-gguf}" | tr '[:upper:]' '[:lower:]')"
+            aligner_backend="$(printf '%s' "${CW_ALIGNER_BACKEND:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [[ -z "$aligner_backend" ]]; then
+                aligner_backend="gguf"
+            fi
         fi
         if [[ "$aligner_backend" == "mlx" ]]; then
             printf 'CW_ALIGNER_BACKEND=mlx：原生 MLX 对齐器不依赖 llama.cpp，跳过 llama 预检\n'

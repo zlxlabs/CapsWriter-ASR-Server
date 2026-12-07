@@ -128,6 +128,14 @@ def reconcile_aligned_items(original_text: str, items: List[ForcedAlignItem]) ->
             # 1. 处理间隙项（标点/空格），对齐到左侧字的结束
             if start_pos > curr_ptr:
                 gap_text = original_text[curr_ptr:start_pos]
+                # 间隙只允许标点/空白：出现保留字符（字母/数字/撤号）说明对齐器
+                # 漏掉了正文，若打零时长时间戳会静默产出错误字幕，必须 fail-fast。
+                if any(_is_kept_char(ch) for ch in gap_text):
+                    raise RuntimeError(
+                        f"对齐器漏掉原文中的正文字符（间隙含保留字符）: "
+                        f"gap_text='{gap_text}', item='{item.text}', idx={idx}, "
+                        f"curr_ptr={curr_ptr}, start_pos={start_pos}"
+                    )
                 reconciled.append(ForcedAlignItem(
                     text=gap_text,
                     start_time=last_ts,
@@ -154,10 +162,17 @@ def reconcile_aligned_items(original_text: str, items: List[ForcedAlignItem]) ->
                 f"index={idx}, curr_ptr={curr_ptr}, original_text='{original_text}'"
             )
 
-    # 3. 处理末尾残余（标点/空格），挂最后一个字的 end_time
+    # 3. 处理末尾残余（标点/空格），挂最后一个字的 end_time；
+    #    残余含保留字符说明对齐器漏掉了末尾正文，同样 fail-fast 拒绝。
     if curr_ptr < len(original_text):
+        tail_text = original_text[curr_ptr:]
+        if any(_is_kept_char(ch) for ch in tail_text):
+            raise RuntimeError(
+                f"对齐器漏掉原文末尾的正文字符（残余含保留字符）: "
+                f"tail_text='{tail_text}', curr_ptr={curr_ptr}"
+            )
         reconciled.append(ForcedAlignItem(
-            text=original_text[curr_ptr:],
+            text=tail_text,
             start_time=last_ts,
             end_time=last_ts,
         ))
@@ -192,21 +207,24 @@ class MLXForceAligner(BaseAlignEngine):
             ) from e
 
         kwargs = {"model_path": config.model}
-        if config.dtype:
+        # dtype 规范化（去首尾空白 + 小写）：编程直传 MLXAlignerConfig(dtype=" Float16 ")
+        # 这类变体与 config_server 解析语义对齐；纯空白等同未设置（库默认）。
+        normalized_dtype = (config.dtype or "").strip().lower()
+        if normalized_dtype:
             # 权重 dtype 白名单：int32/bool_ 等非浮点 dtype 也能通过
             # hasattr(mx, ...)，但直到推理阶段才炸，必须在启动预检期拒绝。
-            if config.dtype.lower() not in {'float16', 'bfloat16'}:
+            if normalized_dtype not in {'float16', 'bfloat16'}:
                 raise RuntimeError(
                     f"无效的 dtype '{config.dtype}'，仅允许 float16 / bfloat16"
                 )
             # ForcedAligner 期望 mx.Dtype 对象（与 QwenASRMLXEngine 同一套映射），
-            # 把配置里的 dtype 名映射成 mlx.core 的 dtype 对象。
+            # 用规范化后的名字映射，避免 " Float16 " 这类变体在 hasattr 处漏网。
             import mlx.core as mx
-            if not hasattr(mx, config.dtype):
+            if not hasattr(mx, normalized_dtype):
                 raise RuntimeError(
                     f"无效的 dtype '{config.dtype}'，应为 mlx.core 支持的 dtype 名（如 float16 / bfloat16）"
                 )
-            kwargs["dtype"] = getattr(mx, config.dtype)
+            kwargs["dtype"] = getattr(mx, normalized_dtype)
 
         self._aligner = ForcedAligner(**kwargs)
         # 启动预检即完成加载：懒加载的库若拖到首次请求才失败，故障会晚几十分钟才暴露

@@ -21,7 +21,7 @@ export CW_MLX_BATCH_SIZE=16          # 单次 GPU 批解码段数上限；64GB �
 export CW_MLX_BATCH_WAIT_MS=50       # 长文件凑批最大微等毫秒数；0 表示不等待
 export CW_MAX_INFLIGHT_SEGMENTS=32   # 每任务在途段上限，配合凑批窗口
 export CW_ALIGNER_BACKEND=mlx        # 原生 MLX 对齐器：免 llama.cpp 动态库，1 小时素材约 37.7s（4-bit）
-export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 0.9GB，实测启动耗时与 FP16 一致）
+export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 0.9GB，实测对齐时间戳 start_time 与 FP16 一致）
 ```
 
 环境变量说明：
