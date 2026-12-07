@@ -50,4 +50,14 @@ class QwenForceAligner(BaseAlignEngine):
             del self.engine.ctx
         if hasattr(self.engine, 'model'):
             del self.engine.model
+        if hasattr(self.engine, 'encoder'):
+            self.engine.encoder.sess_fe = None   # 释放前端 ONNX session
+            self.engine.encoder.sess_be = None   # 释放后端 ONNX session
+            del self.engine.encoder
+        if hasattr(self.engine, 'embedding_table'):
+            # 关闭 GGUF memmap 视图底层映射
+            mmap_obj = getattr(self.engine.embedding_table.raw_data, '_mmap', None)
+            if mmap_obj is not None:
+                mmap_obj.close()
+            del self.engine.embedding_table
         self.engine = None

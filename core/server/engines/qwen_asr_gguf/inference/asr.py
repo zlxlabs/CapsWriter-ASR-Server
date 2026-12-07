@@ -64,6 +64,18 @@ class QwenASREngine:
         self.ID_ASR_TEXT = self.model.token_to_id("<asr_text>")
 
     def shutdown(self):
+        """释放原生资源：llama 上下文/模型、ONNX 编码器 session 与 memmap embedding 表"""
+        # LlamaContext 持有 LlamaModel 引用，必须先释放上下文再释放模型本体
+        self.ctx = None      # 触发 LlamaContext.__del__ -> llama_free
+        self.model = None    # 触发 LlamaModel.__del__ -> llama_model_free
+        self.encoder.sess_fe = None   # 释放前端 ONNX session
+        self.encoder.sess_be = None   # 释放后端 ONNX session
+        self.encoder = None
+        raw = self.embedding_table.raw_data
+        mmap_obj = getattr(raw, '_mmap', None)
+        if mmap_obj is not None:
+            mmap_obj.close()
+        self.embedding_table = None
         if self.verbose: print("--- [QwenASR] 引擎已关闭 ---")
 
     def _build_prompt_embd(self, audio_embd: np.ndarray, prefix_text: str, context: Optional[str], language: Optional[str]):
