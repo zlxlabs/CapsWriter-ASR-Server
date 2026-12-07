@@ -32,6 +32,7 @@ import pytest
 import config_server
 from config_server import ForceAlignerCUDAArgs, ServerConfig
 from core.server.engines import aligner_reconcile
+from core.server.engines.aligner_reconcile import clamp_aligned_items
 from core.server.engines.base import EngineCapabilities
 from core.server.engines.factory import EngineFactory
 from core.server.engines.force_aligner_cuda.align_engine import (
@@ -291,7 +292,7 @@ def test_align_fixed_bs1_contract(fake_cuda_env):
     engine = _make_engine()
     aligner = _aligner()
     aligner.raw_batch = [[SimpleNamespace(text="过来", start_time=0.0, end_time=0.5)]]
-    audio = np.zeros(1600, dtype=np.float64)  # 故意给 float64
+    audio = np.zeros(32000, dtype=np.float64)  # 故意给 float64；2.0s 覆盖 0.5s 假时间戳
     res = engine.align(audio, "过来", language="chinese")
 
     call = aligner.align_calls[0]
@@ -341,7 +342,8 @@ def test_align_reconciles_punctuation(fake_cuda_env):
         SimpleNamespace(text="过来", start_time=0.0, end_time=0.5),
         SimpleNamespace(text="宝贝", start_time=0.6, end_time=1.0),
     ]]
-    res = engine.align(np.zeros(1600, dtype=np.float32), "过来，宝贝。")
+    # 32000 采样 = 2.0s，覆盖 1.0s 内的假时间戳（分段时长裁剪不影响合法值）
+    res = engine.align(np.zeros(32000, dtype=np.float32), "过来，宝贝。")
     assert [(it.text, it.start_time, it.end_time) for it in res.items] == [
         ("过来", 0.0, 0.5),
         ("，", 0.5, 0.5),
@@ -360,7 +362,7 @@ def test_align_offset_sec_added(fake_cuda_env):
         SimpleNamespace(text="宝贝", start_time=0.6, end_time=1.0),
     ]]
     res = engine.align(
-        np.zeros(1600, dtype=np.float32), "过来，宝贝。", offset_sec=30.0,
+        np.zeros(32000, dtype=np.float32), "过来，宝贝。", offset_sec=30.0,
     )
     assert [(it.text, it.start_time, it.end_time) for it in res.items] == [
         ("过来", 30.0, 30.5),
@@ -380,7 +382,7 @@ def test_align_missing_kept_char_failfast(fake_cuda_env):
         SimpleNamespace(text="界", start_time=1.5, end_time=2.0),
     ]]
     with pytest.raises(RuntimeError, match="对齐器漏掉原文中的正文字符") as excinfo:
-        engine.align(np.zeros(1600, dtype=np.float32), "你好，世界")
+        engine.align(np.zeros(32000, dtype=np.float32), "你好，世界")
     assert "gap_text='好，世'" in str(excinfo.value)
 
 
@@ -432,6 +434,110 @@ def test_shared_reconcile_failfast_contract():
             "你好世界",
             [ForcedAlignItem(text="不存在", start_time=0.1, end_time=0.2)],
         )
+
+
+# ═══════════ clamp_aligned_items：段级时间戳裁剪（纯标准库，跨平台可单测）
+
+
+def test_clamp_negative_start_clamped_to_zero():
+    """负 start 裁到 0.0，end 保留原值。"""
+    out = clamp_aligned_items(
+        [ForcedAlignItem(text="测", start_time=-0.5, end_time=0.3)], max_duration=1.0,
+    )
+    assert (out[0].start_time, out[0].end_time) == (0.0, 0.3)
+
+
+def test_clamp_end_beyond_limit_trimmed():
+    """end 超出分段时长裁到上限，start 保留原值。"""
+    out = clamp_aligned_items(
+        [ForcedAlignItem(text="测", start_time=0.2, end_time=5.0)], max_duration=1.0,
+    )
+    assert (out[0].start_time, out[0].end_time) == (0.2, 1.0)
+
+
+def test_clamp_end_before_start_becomes_zero_length():
+    """end < start 时 end 被抬到 start（零时长项），不产生倒序时间戳。"""
+    out = clamp_aligned_items(
+        [ForcedAlignItem(text="测", start_time=0.8, end_time=0.2)], max_duration=1.0,
+    )
+    assert (out[0].start_time, out[0].end_time) == (0.8, 0.8)
+
+
+def test_clamp_in_range_items_pass_through_exactly():
+    """全部落在 [0, max_duration] 且 start <= end 的项零误差原样保留。"""
+    items = [
+        ForcedAlignItem(text="测", start_time=0.0, end_time=0.5),
+        ForcedAlignItem(text="试", start_time=0.5, end_time=1.0),
+    ]
+    out = clamp_aligned_items(items, max_duration=1.0)
+    assert [(it.text, it.start_time, it.end_time) for it in out] == [
+        ("测", 0.0, 0.5),
+        ("试", 0.5, 1.0),
+    ]
+
+
+def test_clamp_empty_items_returns_empty():
+    assert clamp_aligned_items([], max_duration=1.0) == []
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf"), True, "1.0"])
+def test_clamp_invalid_max_duration_failfast(bad):
+    """非法 max_duration（负数/NaN/inf/bool/字符串）一律立即抛 ValueError。"""
+    with pytest.raises(ValueError):
+        clamp_aligned_items(
+            [ForcedAlignItem(text="测", start_time=0.0, end_time=0.1)],
+            max_duration=bad,
+        )
+
+
+# ═══════════ CUDAForceAligner.align：越界时间戳裁剪端到端
+
+
+def test_align_far_beyond_segment_clamped_into_segment_window(fake_cuda_env):
+    """底层吐出远超分段时长的时间戳（51.0s/52.0s vs 1.0s 音频）且带末尾
+    标点：全部 token 与标点严格裁进 [offset_sec, offset_sec + seg_duration]，
+    join 保持原文。复现真实压测中 3636.096s > 3600s 越界与跨段交错缺陷。"""
+    engine = _make_engine()
+    aligner = _aligner()
+    aligner.raw_batch = [[
+        SimpleNamespace(text="过来", start_time=51.0, end_time=51.5),
+        SimpleNamespace(text="宝贝", start_time=51.6, end_time=52.0),
+    ]]
+    # 16000 采样 = 1.0s 分段；offset 3585.0 → 合法窗口 [3585.0, 3586.0]
+    res = engine.align(
+        np.zeros(16000, dtype=np.float32), "过来，宝贝。", offset_sec=3585.0,
+    )
+    assert [(it.text, it.start_time, it.end_time) for it in res.items] == [
+        ("过来", 3586.0, 3586.0),
+        ("，", 3586.0, 3586.0),
+        ("宝贝", 3586.0, 3586.0),
+        ("。", 3586.0, 3586.0),
+    ]
+    assert "".join(it.text for it in res.items) == "过来，宝贝。"
+    for it in res.items:
+        assert 3585.0 <= it.start_time <= it.end_time <= 3586.0
+
+
+def test_align_mixed_normal_and_overflow_timestamps(fake_cuda_env):
+    """正常 token 零误差保留、越界 token 裁到段尾：同一分段内两种情形并存。"""
+    engine = _make_engine()
+    aligner = _aligner()
+    aligner.raw_batch = [[
+        SimpleNamespace(text="过来", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="宝贝", start_time=51.0, end_time=52.0),
+    ]]
+    res = engine.align(
+        np.zeros(16000, dtype=np.float32), "过来，宝贝。", offset_sec=3585.0,
+    )
+    assert [(it.text, it.start_time, it.end_time) for it in res.items] == [
+        ("过来", 3585.0, 3585.5),
+        ("，", 3585.5, 3585.5),
+        ("宝贝", 3586.0, 3586.0),
+        ("。", 3586.0, 3586.0),
+    ]
+    assert "".join(it.text for it in res.items) == "过来，宝贝。"
+    for it in res.items:
+        assert 3585.0 <= it.start_time <= it.end_time <= 3586.0
 
 
 # ═════════════════════════════════════ 4. EngineFactory 后端分流
@@ -486,7 +592,8 @@ class _FakeRecognizer:
         pass
 
 
-def _make_task(task_id, samples=3200):
+def _make_task(task_id, samples=32000):
+    # 32000 采样 = 2.0s：假时间戳最长 1.5s，必须落在分段音频时长内（越界会被裁剪）
     data = np.zeros(samples, dtype=np.float32).tobytes()
     return Task(
         type="file", data=data, offset=0.0, overlap=0.0, task_id=task_id,

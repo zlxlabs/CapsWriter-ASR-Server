@@ -11,6 +11,7 @@ Qwen3-ForcedAligner 各推理后端（force_aligner_mlx / force_aligner_cuda）�
 纯标准库实现（dataclasses + unicodedata + typing），不导入任何推理后端，
 跨平台 CI 可直接单测。
 """
+import math
 import unicodedata
 from dataclasses import dataclass
 from typing import List, Optional
@@ -38,6 +39,39 @@ class ForcedAlignResult:
 
     def __getitem__(self, idx) -> ForcedAlignItem:
         return self.items[idx]
+
+
+def clamp_aligned_items(items: List[ForcedAlignItem], max_duration: float) -> List[ForcedAlignItem]:
+    """把对齐项时间戳硬裁进 [0.0, max_duration]，返回新列表。
+
+    背景：Qwen3-ForcedAligner 用 5000 类（0..400s，80ms 步长）分类头预测时间戳，
+    不受输入分段音频时长约束；密集/重复文本下底层 align() 会吐出远超分段时长的
+    时间戳。若直接叠加 offset_sec，越界时间戳既违反总时长契约，又会在
+    overlap_merge 按时间归并时把本段文字交错插入后续数段正文。因此两个推理
+    后端（CUDA / MLX）都在叠加 offset_sec 之前按当前分段音频时长裁剪。
+
+    fail-fast 契约：max_duration 收到 bool、非数值、NaN/inf 或负数一律立即抛
+    ValueError，绝不静默截断或回落默认值；items 内部数值由 float() 强转，
+    非数值同样自然抛 ValueError 上抛。
+    """
+    if isinstance(max_duration, bool) or not isinstance(max_duration, (int, float)):
+        raise ValueError(
+            f"max_duration 必须是数值，当前值: {max_duration!r}"
+        )
+    limit = float(max_duration)
+    if not math.isfinite(limit) or limit < 0.0:
+        raise ValueError(
+            f"max_duration 必须是有限非负数（当前分段音频时长秒数），当前值: {max_duration!r}"
+        )
+    if not items:
+        return []
+    clamped = []
+    for item in items:
+        # 先夹进 [0, limit]，再保证 start <= end：正常项零误差原样保留。
+        start = min(max(float(item.start_time), 0.0), limit)
+        end = min(max(float(item.end_time), start), limit)
+        clamped.append(ForcedAlignItem(text=item.text, start_time=start, end_time=end))
+    return clamped
 
 
 def _is_kept_char(ch: str) -> bool:

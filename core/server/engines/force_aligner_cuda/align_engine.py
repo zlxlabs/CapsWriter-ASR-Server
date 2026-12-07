@@ -32,7 +32,12 @@ import numpy as np
 
 from ..base import BaseAlignEngine
 from ..language import get_language, ENGINE_ALIGNER
-from ..aligner_reconcile import ForcedAlignItem, ForcedAlignResult, reconcile_aligned_items
+from ..aligner_reconcile import (
+    ForcedAlignItem,
+    ForcedAlignResult,
+    clamp_aligned_items,
+    reconcile_aligned_items,
+)
 
 
 @dataclass
@@ -124,15 +129,28 @@ class CUDAForceAligner(BaseAlignEngine):
             # 上游按「对齐器未返回时间戳」显式 fail-fast，这里绝不造假时间戳
             return ForcedAlignResult(items=[])
 
-        converted = [
+        # 底层用 5000 类（0..400s）分类头预测时间戳，不受本段音频时长约束；
+        # 密集/重复文本下会吐出远超分段时长的时间戳，直接叠加 offset_sec 会
+        # 越界并在 overlap_merge 归并时把本段文字交错插入后续段。先按本段
+        # 音频时长（相对时间）硬裁，再叠加 offset_sec。
+        seg_duration = len(audio) / 16000.0
+        raw_converted = [
             ForcedAlignItem(
                 text=it.text,
-                start_time=float(it.start_time) + offset_sec,
-                end_time=float(it.end_time) + offset_sec,
+                start_time=float(it.start_time),
+                end_time=float(it.end_time),
             )
             for it in batch_res[0]
         ]
-        return ForcedAlignResult(items=reconcile_aligned_items(text, converted))
+        shifted = [
+            ForcedAlignItem(
+                text=it.text,
+                start_time=it.start_time + offset_sec,
+                end_time=it.end_time + offset_sec,
+            )
+            for it in clamp_aligned_items(raw_converted, max_duration=seg_duration)
+        ]
+        return ForcedAlignResult(items=reconcile_aligned_items(text, shifted))
 
     def cleanup(self):
         """释放资源"""

@@ -39,6 +39,7 @@ from core.server.engines.force_aligner_mlx.align_engine import (
     ForcedAlignResult,
     MLXAlignerConfig,
     MLXForceAligner,
+    clamp_aligned_items,
     reconcile_aligned_items,
 )
 from core.server.schema import Task
@@ -286,6 +287,20 @@ def test_forced_align_result_container_protocol():
     assert res.items is items
 
 
+def test_mlx_engine_clamp_is_shared_implementation():
+    """force_aligner_mlx.align_engine 再导出的 clamp_aligned_items 必须就是
+    aligner_reconcile 的同一实现（与 reconcile_aligned_items 同源，无副本）。"""
+    import core.server.engines.aligner_reconcile as aligner_reconcile_mod
+    assert clamp_aligned_items is aligner_reconcile_mod.clamp_aligned_items
+
+
+def test_clamp_aligned_items_reexported_in_all():
+    """clamp_aligned_items 在模块 __all__ 中再导出（既有导出全部保留）。"""
+    from core.server.engines.force_aligner_mlx import align_engine as mlx_align_engine
+    assert "clamp_aligned_items" in mlx_align_engine.__all__
+    assert "reconcile_aligned_items" in mlx_align_engine.__all__
+
+
 # ═══════════════════════════════════════ 3. MLXForceAligner 假 MLX 全流程
 
 
@@ -445,7 +460,7 @@ def test_align_converts_audio_to_float32(fake_mlx_aligner):
     engine = _make_engine()
     aligner = _aligner()
     aligner.raw_items = [SimpleNamespace(text="测", start_time=0.0, end_time=0.5)]
-    audio = np.zeros(1600, dtype=np.float64)  # 故意给 float64
+    audio = np.zeros(32000, dtype=np.float64)  # 故意给 float64；2.0s 覆盖 0.5s 假时间戳
     res = engine.align(audio, "测", language="chinese")
     call = aligner.align_calls[0]
     assert call["audio_dtype"] == "float32"
@@ -462,7 +477,7 @@ def test_language_mapping(fake_mlx_aligner, lang, expected):
     engine = _make_engine()
     aligner = _aligner()
     aligner.raw_items = [SimpleNamespace(text="测", start_time=0.0, end_time=0.5)]
-    engine.align(np.zeros(1600, dtype=np.float32), "测", language=lang)
+    engine.align(np.zeros(32000, dtype=np.float32), "测", language=lang)
     assert aligner.align_calls[0]["language"] == expected
 
 
@@ -475,7 +490,7 @@ def test_offset_sec_added_to_all_items(fake_mlx_aligner):
         SimpleNamespace(text="宝贝", start_time=0.6, end_time=1.0),
     ]
     res = engine.align(
-        np.zeros(1600, dtype=np.float32), "过来，宝贝。", offset_sec=30.0,
+        np.zeros(32000, dtype=np.float32), "过来，宝贝。", offset_sec=30.0,
     )
     assert [(it.text, it.start_time, it.end_time) for it in res.items] == [
         ("过来", 30.0, 30.5),
@@ -507,6 +522,53 @@ def test_cleanup_sets_none_and_clears_cache(fake_mlx_aligner):
     engine.cleanup()
     assert engine._aligner is None
     assert fake_mlx_aligner["clear_cache"] == 2  # 构造期 1 次 + cleanup 1 次
+
+
+def test_align_far_beyond_segment_clamped_into_segment_window(fake_mlx_aligner):
+    """底层吐出远超分段时长的时间戳（51.0s/52.0s vs 1.0s 音频）且带末尾
+    标点：全部 token 与标点严格裁进 [offset_sec, offset_sec + seg_duration]，
+    join 保持原文。复现真实压测中越界时间戳跨段交错缺陷。"""
+    engine = _make_engine()
+    aligner = _aligner()
+    aligner.raw_items = [
+        SimpleNamespace(text="过来", start_time=51.0, end_time=51.5),
+        SimpleNamespace(text="宝贝", start_time=51.6, end_time=52.0),
+    ]
+    # 16000 采样 = 1.0s 分段；offset 3585.0 → 合法窗口 [3585.0, 3586.0]
+    res = engine.align(
+        np.zeros(16000, dtype=np.float32), "过来，宝贝。", offset_sec=3585.0,
+    )
+    assert [(it.text, it.start_time, it.end_time) for it in res.items] == [
+        ("过来", 3586.0, 3586.0),
+        ("，", 3586.0, 3586.0),
+        ("宝贝", 3586.0, 3586.0),
+        ("。", 3586.0, 3586.0),
+    ]
+    assert "".join(it.text for it in res.items) == "过来，宝贝。"
+    for it in res.items:
+        assert 3585.0 <= it.start_time <= it.end_time <= 3586.0
+
+
+def test_align_mixed_normal_and_overflow_timestamps(fake_mlx_aligner):
+    """正常 token 零误差保留、越界 token 裁到段尾：同一分段内两种情形并存。"""
+    engine = _make_engine()
+    aligner = _aligner()
+    aligner.raw_items = [
+        SimpleNamespace(text="过来", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="宝贝", start_time=51.0, end_time=52.0),
+    ]
+    res = engine.align(
+        np.zeros(16000, dtype=np.float32), "过来，宝贝。", offset_sec=3585.0,
+    )
+    assert [(it.text, it.start_time, it.end_time) for it in res.items] == [
+        ("过来", 3585.0, 3585.5),
+        ("，", 3585.5, 3585.5),
+        ("宝贝", 3586.0, 3586.0),
+        ("。", 3586.0, 3586.0),
+    ]
+    assert "".join(it.text for it in res.items) == "过来，宝贝。"
+    for it in res.items:
+        assert 3585.0 <= it.start_time <= it.end_time <= 3586.0
 
 
 # ═══════════════════════════════════════ 4. EngineFactory 后端分流
@@ -590,7 +652,8 @@ class _FakeRecognizer:
         pass
 
 
-def _make_task(samples=3200):
+def _make_task(samples=32000):
+    # 32000 采样 = 2.0s：假时间戳最长 1.5s，必须落在分段音频时长内（越界会被裁剪）
     data = np.zeros(samples, dtype=np.float32).tobytes()
     return Task(
         type="file", data=data, offset=0.0, overlap=0.0, task_id="align-t",

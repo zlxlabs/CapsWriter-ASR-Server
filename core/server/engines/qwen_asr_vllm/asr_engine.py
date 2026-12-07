@@ -80,6 +80,7 @@ class VLLMEngineConfig:
     timeout_sec: float = 120.0
     max_tokens: int = 512
     temperature: float = 0.0
+    frequency_penalty: float = 0.1
 
 
 class QwenASRVLLMStream(RecognitionStream):
@@ -143,6 +144,23 @@ def normalize_iso_language(language: Optional[str]) -> Optional[str]:
     raise ValueError(f"无法识别的语种: {language}")
 
 
+def _validate_frequency_penalty(name: str, value) -> float:
+    """校验 frequency_penalty 为 [0.0, 2.0] 内的有限数值，非法立即抛 ValueError。
+
+    拒绝 bool（bool 是 int 子类，True 会被误当 1.0）、非数值、NaN/inf 与越界。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{name} 必须是 [0.0, 2.0] 内的有限数值，当前值: {value!r}"
+        )
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0 or number > 2.0:
+        raise ValueError(
+            f"{name} 必须是 [0.0, 2.0] 内的有限数值，当前值: {value!r}"
+        )
+    return number
+
+
 def build_chat_payload(
     wav_bytes: bytes,
     *,
@@ -151,12 +169,19 @@ def build_chat_payload(
     context: str = "",
     temperature: float = 0.0,
     max_tokens: int = 512,
+    frequency_penalty: float = 0.0,
 ) -> dict:
-    """构造 ``/v1/chat/completions`` 请求体。context 非空白时带 system message。"""
+    """构造 ``/v1/chat/completions`` 请求体。context 非空白时带 system message。
+
+    frequency_penalty 校验 [0.0, 2.0] 有限数值（非法立即抛 ValueError）；
+    仅当 > 0.0 时写入请求体，等于 0.0 时省略该键：既保持
+    CW_VLLM_FREQUENCY_PENALTY=0 完全禁用的语义，也兼容拒绝未知参数的严格代理。
+    """
     if not isinstance(wav_bytes, (bytes, bytearray)):
         raise ValueError("wav_bytes 必须是字节串")
     if not isinstance(context, str):
         raise ValueError(f"context 必须是字符串，当前类型: {type(context).__name__}")
+    penalty = _validate_frequency_penalty("frequency_penalty", frequency_penalty)
     encoded = base64.b64encode(bytes(wav_bytes)).decode("ascii")
     content: list = [
         {
@@ -173,12 +198,15 @@ def build_chat_payload(
     if context.strip():
         messages.append({"role": "system", "content": context})
     messages.append({"role": "user", "content": content})
-    return {
+    payload = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if penalty > 0.0:
+        payload["frequency_penalty"] = float(penalty)
+    return payload
 
 
 def _resolve_language(language: Optional[str], endpoint: str) -> Optional[str]:
@@ -267,6 +295,9 @@ class QwenASRVLLMEngine(BaseASREngine):
         cfg.chunk_size = require_finite("chunk_size", cfg.chunk_size, positive=True)
         cfg.timeout_sec = require_finite("timeout_sec", cfg.timeout_sec, positive=True)
         cfg.temperature = require_finite("temperature", cfg.temperature, positive=False)
+        cfg.frequency_penalty = _validate_frequency_penalty(
+            "frequency_penalty", cfg.frequency_penalty,
+        )
 
     def _probe_health(self) -> None:
         """启动期 GET {base_url}/health。连不上或非 200 立刻失败，避免 /health 误报 ok。"""
@@ -436,6 +467,7 @@ class QwenASRVLLMEngine(BaseASREngine):
                 context=context,
                 temperature=self.config.temperature,
                 max_tokens=self.config.max_tokens,
+                frequency_penalty=self.config.frequency_penalty,
             )
             form = None
             json_payload = payload
