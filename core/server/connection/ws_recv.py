@@ -116,7 +116,8 @@ async def _submit_segments(
     （silero-VAD 优先，RMS 能量兜底），避免硬切在连续语音中间导致
     对齐器时间戳畸变：
     - file 任务：窗口内无可信断点时暂不下刀，等更多音频到达后延长
-      搜索（上限 seg_max_cut，保证段长不超过引擎 chunk_size）；
+      搜索（上限 shared_segmenter.effective_max_cut()，按引擎取值，
+      保证段长不超过引擎 chunk_size）；
     - mic 任务：音频按 1 倍速实时到达，只在已有缓冲内就地取最优点，
       绝不额外等待，不增加实时反馈延迟。
     """
@@ -126,7 +127,7 @@ async def _submit_segments(
         cut_snap=Config.seg_cut_snap,
         search_before=Config.seg_search_before,
         search_after=Config.seg_search_after,
-        max_cut=Config.seg_max_cut,
+        max_cut=shared_segmenter.effective_max_cut(),
     )
     segments = await cache.drain_ready(
         source=msg.source,
