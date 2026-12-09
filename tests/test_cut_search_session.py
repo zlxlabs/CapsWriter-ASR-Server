@@ -213,9 +213,31 @@ def _audio_with_gaps(total_sec: float, seed: int = 7) -> np.ndarray:
 
 
 def _audio_no_gap(total_sec: float, seed: int = 11) -> np.ndarray:
-    """全程持续噪声，没有静音缝隙：复现 #209 的长时间延长搜索。"""
+    """全程持续噪声，没有静音缝隙。
+
+    注意：silero 把白噪声判成静音（人声概率约 0.003），这段音频只对
+    RMS 模式复现 #209 的长时间延长；VAD 模式请用 `_audio_continuous_speech`。
+    """
     rng = np.random.default_rng(seed)
     return (rng.standard_normal(int(total_sec * SR)) * 0.3).astype('<f4')
+
+
+def _audio_continuous_speech(total_sec: float) -> np.ndarray:
+    """谐波叠音加 6Hz 音节包络：silero 全程报人声，最长静音为 0。
+
+    这是 VAD 模式下复现 #209 的音频。白噪声不行——silero 对白噪声的
+    人声概率远低于阈值 0.15，会被当成整段静音直接下刀，延长搜索
+    根本不发生。包络每秒过零约 12 次，但过零只占一个采样，构不成
+    ≥0.4s 的静音段。
+    """
+    n = int(total_sec * SR)
+    t = np.arange(n) / SR
+    sig = np.zeros(n)
+    env = np.abs(np.sin(2 * np.pi * 6 * t)) ** 0.6
+    for k in range(1, 6):
+        sig += np.sin(2 * np.pi * 120 * k * t) / k
+    out = sig * env
+    return (out / np.max(np.abs(out)) * 0.5).astype('<f4')
 
 
 def _chunk_bytes(audio: np.ndarray, chunk_samples: int) -> List[bytes]:
@@ -325,6 +347,17 @@ def test_gap_audio_matches_legacy(mode, chunk_samples):
     assert any(not s.is_final for s in fresh)
 
 
+def _extension_audio(mode: str) -> np.ndarray:
+    """能触发「找不到可信断点、一直延长到 max_cut」的音频。
+
+    VAD 把白噪声判成静音，必须用持续人声；RMS 对持续人声的谐波过零
+    敏感，必须用白噪声。两种模式各用自己能卡住的音频。
+    """
+    if mode == 'vad':
+        return _audio_continuous_speech(26.0)
+    return _audio_no_gap(26.0)
+
+
 @pytest.mark.parametrize('mode', ['vad', 'rms'])
 @pytest.mark.parametrize('chunk_samples', CHUNK_CASES)
 def test_no_gap_extension_matches_legacy(mode, chunk_samples):
@@ -333,7 +366,7 @@ def test_no_gap_extension_matches_legacy(mode, chunk_samples):
     # 缩小的搜索窗参数：语义与生产一致（先小窗、找不到就扩到 max_cut），
     # 但音频短，远程跑得动。
     fresh, _, _ = _compare(
-        mode, _audio_no_gap(26.0), chunk_samples,
+        mode, _extension_audio(mode), chunk_samples,
         source='file', nominal=6.0, overlap=1.0,
         search_before=2.0, search_after=2.0, max_cut=12.0, final=False,
     )
@@ -357,8 +390,9 @@ def test_warmup_boundary_matches_legacy(mode, chunk_samples):
 def test_final_drain_matches_legacy(mode, chunk_samples):
     """is_final 尾部 drain：同一会话上继续扩窗到尾部，再交 final_segment。"""
     _skip_without_vad(mode)
+    audio = _audio_continuous_speech(18.0) if mode == 'vad' else _audio_no_gap(18.0, seed=17)
     fresh, _, _ = _compare(
-        mode, _audio_no_gap(18.0, seed=17), chunk_samples,
+        mode, audio, chunk_samples,
         source='file', nominal=6.0, overlap=1.0,
         search_before=2.0, search_after=2.0, max_cut=12.0, final=True,
     )
@@ -399,7 +433,7 @@ def test_extension_recomputes_each_frame_at_most_once():
     nominal, overlap = 6.0, 1.0
     search_before, search_after, max_cut = 2.0, 2.0, 12.0
     fresh, _, counts = _drive(
-        PcmSegmenter, _new_finder('vad'), _audio_no_gap(26.0), SR,
+        PcmSegmenter, _new_finder('vad'), _audio_continuous_speech(26.0), SR,
         source='file', nominal=nominal, overlap=overlap,
         search_before=search_before, search_after=search_after,
         max_cut=max_cut, final=False,
@@ -454,7 +488,7 @@ def test_session_kept_while_waiting_then_dropped_by_reset_and_chunks():
             search_before=2.0, search_after=2.0, max_cut=12.0,
         )
         # 9s 无缝隙：hi=8 < max_cut=12，旧实现只记 search_to 并返回
-        segmenter.append(_audio_no_gap(9.0).tobytes())
+        segmenter.append(_audio_continuous_speech(9.0).tobytes())
         segments = await segmenter.drain_ready(
             source='file', nominal=6.0, overlap=1.0, is_final=False,
         )
@@ -539,7 +573,7 @@ def test_production_entry_matches_legacy_and_bounds_frames():
         pytest.skip('缺 silero-VAD 模型或 onnxruntime')
     from core.server.connection.segmenter import get_cut_finder
 
-    audio = _audio_no_gap(20.0, seed=23)
+    audio = _audio_continuous_speech(20.0)
     nominal, overlap = 6.0, 1.0
     search_before, search_after, max_cut = 2.0, 2.0, 10.0
     drive_kwargs = dict(
