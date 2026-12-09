@@ -35,6 +35,52 @@ FRAME_SEC = FRAME_SAMPLES / AudioFormat.SAMPLE_RATE
 WARMUP_SEC = 1.0
 
 
+class VadStream:
+    """silero-VAD 有状态流：按任意分块喂入，逐帧产出人声概率。
+
+    每个流独立持有 v5 的 state/context（或 v4 的 h/c）以及不足一帧的尾巴，
+    因此任意分块边界上的拼接结果与一次性整段喂入逐位相等。同一 SileroVAD
+    可以并发创建多个流（onnxruntime session.run 本身线程安全）。
+    """
+
+    def __init__(self, session, layout: str):
+        self._session = session
+        self._layout = layout
+        self._sr = np.array(AudioFormat.SAMPLE_RATE, dtype=np.int64)
+        self._tail = np.zeros(0, dtype=np.float32)   # 不足一帧的尾巴
+        if layout == 'v5':
+            self._state = np.zeros((2, 1, 128), dtype=np.float32)
+            self._context = np.zeros((1, 64), dtype=np.float32)
+        else:  # v4
+            self._h = np.zeros((2, 1, 64), dtype=np.float32)
+            self._c = np.zeros((2, 1, 64), dtype=np.float32)
+
+    def feed(self, samples: np.ndarray) -> np.ndarray:
+        """喂入任意长度 float32 单声道 16k 采样，返回本次新完成的整帧人声概率。
+
+        不足 FRAME_SAMPLES 采样的尾巴缓存在流内，下次喂入时拼接。
+        """
+        buf = np.concatenate([self._tail, samples]) if len(self._tail) else samples
+        n_frames = len(buf) // FRAME_SAMPLES
+        result = np.zeros(n_frames, dtype=np.float32)
+        for i in range(n_frames):
+            chunk = buf[i * FRAME_SAMPLES:(i + 1) * FRAME_SAMPLES][None, :]
+            if self._layout == 'v5':
+                # v5 每帧把上一帧末尾 64 个采样作为 context 拼接
+                x = np.concatenate([self._context, chunk], axis=1)
+                out, self._state = self._session.run(
+                    None, {'input': x, 'state': self._state, 'sr': self._sr}
+                )
+                self._context = x[:, -64:]
+            else:  # v4
+                out, self._h, self._c = self._session.run(
+                    None, {'input': chunk, 'sr': self._sr, 'h': self._h, 'c': self._c}
+                )
+            result[i] = out[0, 0]
+        self._tail = buf[n_frames * FRAME_SAMPLES:].copy()
+        return result
+
+
 class SileroVAD:
     """silero-VAD ONNX 推理封装（兼容 v5 / v4 两代输入布局）。
 
@@ -58,29 +104,41 @@ class SileroVAD:
         else:
             raise RuntimeError(f'无法识别的 silero-VAD 模型输入布局: {input_names}')
 
+    def stream(self) -> VadStream:
+        """新建一个自带初始状态的有状态流（每个流互不干扰）。"""
+        return VadStream(self.session, self._layout)
+
     def probs(self, samples: np.ndarray) -> np.ndarray:
         """对 float32 单声道 16k 音频逐帧计算人声概率，帧长 32ms。"""
-        n_frames = len(samples) // FRAME_SAMPLES
-        result = np.zeros(n_frames, dtype=np.float32)
-        sr = np.array(AudioFormat.SAMPLE_RATE, dtype=np.int64)
+        return self.stream().feed(samples)
 
-        if self._layout == 'v5':
-            state = np.zeros((2, 1, 128), dtype=np.float32)
-            context = np.zeros((1, 64), dtype=np.float32)
-            for i in range(n_frames):
-                chunk = samples[i * FRAME_SAMPLES:(i + 1) * FRAME_SAMPLES][None, :]
-                x = np.concatenate([context, chunk], axis=1)
-                out, state = self.session.run(None, {'input': x, 'state': state, 'sr': sr})
-                context = x[:, -64:]
-                result[i] = out[0, 0]
-        else:  # v4
-            h = np.zeros((2, 1, 64), dtype=np.float32)
-            c = np.zeros((2, 1, 64), dtype=np.float32)
-            for i in range(n_frames):
-                chunk = samples[i * FRAME_SAMPLES:(i + 1) * FRAME_SAMPLES][None, :]
-                out, h, c = self.session.run(None, {'input': chunk, 'sr': sr, 'h': h, 'c': c})
-                result[i] = out[0, 0]
-        return result
+
+class RmsStream:
+    """RMS 能量流：无模型状态，只缓存不足一帧的尾巴。"""
+
+    def __init__(self):
+        self._tail = np.zeros(0, dtype=np.float32)
+
+    def feed(self, samples: np.ndarray) -> np.ndarray:
+        """喂入任意长度采样，返回本次新完成的整帧 RMS（float32 一维）。"""
+        buf = np.concatenate([self._tail, samples]) if len(self._tail) else samples
+        n_frames = len(buf) // FRAME_SAMPLES
+        self._tail = buf[n_frames * FRAME_SAMPLES:].copy()
+        if n_frames == 0:
+            return np.zeros(0, dtype=np.float32)
+        frames = buf[:n_frames * FRAME_SAMPLES].reshape(n_frames, FRAME_SAMPLES)
+        return np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1)).astype(np.float32)
+
+
+def rms_threshold(scores: np.ndarray) -> float:
+    """RMS 兜底阈值：语音电平（95 分位）的 12%，下限 1e-4。
+
+    空数组返回 1.0，与改造前 CutFinder._rms_scores 对不足一帧输入的行为一致。
+    """
+    if len(scores) == 0:
+        return 1.0
+    speech_level = float(np.percentile(scores, 95))
+    return max(speech_level * 0.12, 1e-4)
 
 
 def pick_cut(
@@ -223,14 +281,8 @@ class CutFinder:
         对干净人声等价于静音检测；持续背景音乐下可能找不到可信断点
         （返回的阈值判定不出低分段），此时 pick_cut 会走兜底最低点。
         """
-        n_frames = len(region) // FRAME_SAMPLES
-        if n_frames == 0:
-            return np.zeros(0, dtype=np.float32), 1.0
-        frames = region[:n_frames * FRAME_SAMPLES].reshape(n_frames, FRAME_SAMPLES)
-        rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1)).astype(np.float32)
-        speech_level = float(np.percentile(rms, 95))
-        threshold = max(speech_level * 0.12, 1e-4)
-        return rms, threshold
+        rms = RmsStream().feed(region)
+        return rms, rms_threshold(rms)
 
 
 # 进程内单例（网络主进程使用；模型懒加载，首次调用时初始化）
