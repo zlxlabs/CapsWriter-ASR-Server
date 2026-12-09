@@ -3,6 +3,7 @@
 # websockets 在此不锁版本，CI 矩阵以 "websockets==15.0.1" 等约束追加控制。
 
 numpy                   # 数组运算，PCM 音频数据
+onnxruntime             # silero-VAD ONNX 推理（切点吸附 tests/test_vad_stream.py 需要真实模型）
 rich                    # 服务端终端输出
 websockets              # WebSocket 服务端与 SDK 客户端（版本由 CI 矩阵追加约束）
 colorama                # 终端颜色支持
