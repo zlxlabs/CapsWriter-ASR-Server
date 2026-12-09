@@ -268,11 +268,27 @@ class PcmSegmenter:
                 start_samples * AudioFormat.BYTES_PER_SAMPLE
                 / AudioFormat.BYTES_PER_SECOND
             )
-            cut, confident = await loop.run_in_executor(
-                None,
-                self._advance_search,
-                start_samples, end_samples, lo, hi, nominal,
-            )
+            if self._finder_is_incremental():
+                cut, confident = await loop.run_in_executor(
+                    None,
+                    self._advance_search,
+                    start_samples, end_samples, lo, hi, nominal,
+                )
+            else:
+                # 测试替身只实现 find(chunks, lo, hi, nominal)：保持旧的
+                # 整窗字节片调用方式，坐标平移与加回起点不变。
+                cut, confident = await loop.run_in_executor(
+                    None,
+                    self.cut_finder.find,
+                    bytes(self._chunks[
+                        start_samples * AudioFormat.BYTES_PER_SAMPLE
+                        :end_samples * AudioFormat.BYTES_PER_SAMPLE
+                    ]),
+                    lo - slice_start,
+                    hi - slice_start,
+                    nominal - slice_start,
+                )
+                cut += slice_start
             if (
                 not is_final
                 and not confident
@@ -294,16 +310,21 @@ class PcmSegmenter:
                     f"取最低分点 {cut:.2f}s 下刀"
                 )
             session = self.search_session
-            logger.info(
-                f"切点搜索: 延长 {session.extensions} 次，"
-                f"实算 {session.frames_computed} 帧，"
-                f"累计耗时 {session.elapsed:.3f}s"
-            )
+            if session is not None:
+                logger.info(
+                    f"切点搜索: 延长 {session.extensions} 次，"
+                    f"实算 {session.frames_computed} 帧，"
+                    f"累计耗时 {session.elapsed:.3f}s"
+                )
             self.search_to = 0.0
             # 下刀会裁掉缓冲前缀，会话坐标随缓冲原点失效
             self.last_search = session
             self.search_session = None
             segments.append(self._cut(cut, overlap))
+
+    def _finder_is_incremental(self) -> bool:
+        """真实 CutFinder 走增量会话；只实现 find 的测试替身走整窗路径。"""
+        return hasattr(self.cut_finder, 'open_search')
 
     def _advance_search(
         self, start_samples: int, end_samples: int,
