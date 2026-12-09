@@ -573,7 +573,7 @@ class HttpFileRunner:
             cut_snap=Config.seg_cut_snap,
             search_before=Config.seg_search_before,
             search_after=Config.seg_search_after,
-            max_cut=Config.seg_max_cut,
+            max_cut=shared_segmenter.effective_max_cut(),
         )
         return segmenter
 

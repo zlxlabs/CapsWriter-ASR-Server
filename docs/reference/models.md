@@ -100,6 +100,8 @@ export CW_CUDA_ALIGNER_DEVICE=cuda:0             # torch device
 
 追求识别速度的多语种部署推荐 `sensevoice_sherpa`：sherpa-onnx C++ 内核直接加载官方 int8 模型，中/英/粤/日/韩 5 语种均原生输出标点与字级 CTC 时间戳，不需要外置 Punct-CT-Transformer 与强制对齐器。**模型版本锁定官方原版 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17`，切勿使用 2025-09-09 的无标点粤语微调版**（该版本缺失标点与 ITN，会破坏输出契约）。语言由 `CW_SENSEVOICE_SHERPA_LANGUAGE` 在启动期绑定（默认 `auto`，允许 `zh`/`en`/`ja`/`ko`/`yue`）；线程数用 `CW_SENSEVOICE_SHERPA_THREADS` 调整（默认 4）。
 
+`sensevoice_sherpa` 的文件任务切点弹性延长上限按引擎取值：取 `min(seg_max_cut, 30)` 秒（`config_server.py::ServerConfig.seg_max_cut_sensevoice_sherpa = 30.0`），其余引擎维持全局 `seg_max_cut`（默认 72 秒）。原因是 SenseVoice 识别长段的成本超线性上涨——同样本（2231.3s 音频，4 Worker × 2 线程）把上限从 72 秒压到 30 秒，端到端由 86 倍实时升到 113 倍，正文字数不降（13338 → 13504）。取值逻辑见 `core/server/segmenter.py::effective_max_cut`。
+
 如需原生标点和热词支持，可选择 `sensevoice`。Fun-ASR-Nano 和 Qwen3-ASR 使用 GGUF 解码器或对齐器，除模型文件外还要准备与当前代码版本匹配的 llama.cpp 动态库。MLX 后端仅适用于 Apple Silicon。
 
 | 引擎 | 模型目录 |

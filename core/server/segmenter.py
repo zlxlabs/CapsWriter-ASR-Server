@@ -45,6 +45,18 @@ def engine_segment_limit() -> float | None:
     return None
 
 
+def effective_max_cut() -> float:
+    """文件任务切点弹性延长的实际上限（秒），按当前引擎取值。
+
+    只读 Config.model_type，不加载识别模型；每次调用现读，运行时改配置即生效。
+    sensevoice_sherpa 的长段识别成本超线性上涨，压到 30 秒段后同样本端到端
+    由 86 倍升到 113 倍实时；取 min 是为了让全局值被调得更小时依然生效。
+    """
+    if Config.model_type.lower() == 'sensevoice_sherpa':
+        return min(Config.seg_max_cut, Config.seg_max_cut_sensevoice_sherpa)
+    return Config.seg_max_cut
+
+
 def validate_segment_params(nominal: float, overlap: float) -> None:
     """无状态校验分段参数取值范围与引擎单段上限预算。
 
@@ -61,10 +73,14 @@ def validate_segment_params(nominal: float, overlap: float) -> None:
     limit = engine_segment_limit()
     if limit is not None:
         if Config.seg_cut_snap:
-            max_cut = max(Config.seg_max_cut, nominal + Config.seg_search_after)
+            # max_cut_cap 按引擎取值（sensevoice_sherpa 为 30），报错文案必须展示
+            # 实际生效的上限；请求的 seg_duration 超过它也不拒绝，沿用下面的
+            # max(...) 延长预算。
+            max_cut_cap = effective_max_cut()
+            max_cut = max(max_cut_cap, nominal + Config.seg_search_after)
             max_segment = max_cut + overlap
             values = (
-                f"seg_max_cut={Config.seg_max_cut:g}, seg_duration={nominal:g}, "
+                f"seg_max_cut={max_cut_cap:g}, seg_duration={nominal:g}, "
                 f"seg_search_after={Config.seg_search_after:g}, seg_overlap={overlap:g}"
             )
         else:

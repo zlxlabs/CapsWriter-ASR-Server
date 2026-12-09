@@ -317,7 +317,12 @@ class ServerConfig:
     seg_cut_snap = True         # 总开关；关闭则回到固定时长盲切
     seg_search_before = 5.0     # 名义切点向前搜索窗口（秒）
     seg_search_after = 5.0      # 名义切点向后搜索窗口（秒）
-    seg_max_cut = 72.0          # file 任务弹性延长上限（秒）；段长=切点+overlap，须 ≤ 引擎 chunk_size(80)
+    seg_max_cut = 72.0          # file 任务弹性延长上限的全局默认值（秒）；段长=切点+overlap，须 ≤ 引擎 chunk_size(80)。
+                                # 按引擎生效的实际上限见 core/server/segmenter.py::effective_max_cut
+    # sensevoice_sherpa 的弹性延长上限（秒）：SenseVoice 长段识别成本超线性上涨，
+    # 同样本 2231.3s 音频从 72 秒段压到 30 秒段，端到端由 86 倍升到 113 倍实时，
+    # 正文字数不降（13338 → 13504），因此该引擎取 min(seg_max_cut, 本值)。
+    seg_max_cut_sensevoice_sherpa = 30.0
     seg_vad_threshold = 0.15    # VAD 人声概率低于该值视为静音帧（嘈杂多人声下 0.2~0.4 仍可能是弱语音，须收紧）
     seg_min_quiet = 0.4         # 可信断点要求的静音持续时长下限（秒），与 ffmpeg silencedetect 惯例一致
 
