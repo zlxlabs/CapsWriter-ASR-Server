@@ -1,11 +1,11 @@
 # coding: utf-8
-"""有界默认执行器与切点搜索窗字节切片的单元测试（卡 cw-261207-card4）。
+"""有界默认执行器与切点搜索会话锚点的单元测试（卡 cw-261207-card4，
+卡 cw-261209-cardB 起整窗字节片改为增量会话）。
 
 覆盖两件事：
-1. PcmSegmenter 切点吸附只向 cut_finder.find() 投递搜索窗字节片
-   （起点 4.0s 网格向下对齐并预留 WARMUP_SEC 预热，终点帧对齐
-   min(hi, total_sec)），且切点秒数与 confident 标志和全量缓冲调用
-   逐位一致；覆盖 lo > WARMUP_SEC 与 lo ≤ WARMUP_SEC（起点钳到 0）
+1. PcmSegmenter 切点吸附的搜索会话锚定在与旧实现相同的切片起点
+   （4.0s 网格向下对齐并预留 WARMUP_SEC 预热），且下刀位置与全量缓冲
+   调用逐位一致；覆盖 lo > WARMUP_SEC 与 lo ≤ WARMUP_SEC（起点钳到 0）
    两种边界。
 2. SocketManager.start() 给事件循环挂载的默认执行器是有界
    ThreadPoolExecutor（thread_name_prefix="cw-io"，max_workers ≤ 8，
@@ -53,17 +53,20 @@ def _synth_buffer(seconds: int) -> bytes:
     return out.tobytes()
 
 
-class RecordingCutFinder:
-    """记录 find() 收到的实参与返回值，再委托真实 CutFinder 打分。"""
+class RecordingCutFinder(CutFinder):
+    """记录每次 open_search 的锚点，打分委托真实 CutFinder。
+
+    卡 B 起分段器不再整窗调用 find()，会话起点就是原来的切片起点。
+    """
 
     def __init__(self):
-        self.real = CutFinder()
-        self.calls = []
+        super().__init__()
+        self.real = self
+        self.opened = []
 
-    def find(self, chunks, lo, hi, nominal):
-        result = self.real.find(chunks, lo, hi, nominal)
-        self.calls.append((chunks, lo, hi, nominal, result))
-        return result
+    def open_search(self, start_sample, mode):
+        self.opened.append((start_sample, mode))
+        return super().open_search(start_sample, mode)
 
 
 def _expected_window_bytes(buf_len: int, lo: float, hi: float, total: float):
@@ -111,32 +114,20 @@ def test_segmenter_slices_window_bytes_and_keeps_cut_identical(
 
     lo = max(nominal - search_before, min(nominal, 1.0))
     hi = nominal + 5.0
-    # 60s 缓冲够长，drain 循环会连续下刀：每次 find 都以当前缓冲原点为
-    # 坐标零点，逐次迭代均与全量缓冲语义等价；这里对首次调用（完整缓冲、
-    # 原始坐标）做窗口与等价断言。
-    assert len(finder.calls) == len(segments) >= 1
-    chunks, lo_in, hi_in, nominal_in, (win_cut, win_confident) = finder.calls[0]
+    # 60s 缓冲够长，drain 循环会连续下刀：每段一个会话，首段的会话锚在
+    # 完整缓冲的原始坐标上。
+    assert len(finder.opened) == len(segments) >= 1
+    start_sample, mode = finder.opened[0]
 
     start_byte, end_byte = _expected_window_bytes(len(full), lo, hi, 60.0)
     slice_start = start_byte / BPS
-    # 投递的是缓冲 [start, end) 字节片而非整块：位置、内容、体量三重断言
-    assert chunks == full[start_byte:end_byte]
-    assert len(chunks) < len(full) // 2
-    # find() 收到的是减去切片起点的局部坐标
-    assert (lo_in, hi_in, nominal_in) == (
-        lo - slice_start, hi - slice_start, nominal - slice_start,
-    )
-    # 切点与 confident 与全量缓冲直接调用真实 find() 语义等价：帧序号一致
-    # （4.0s = 125 帧整数倍）、采样级下刀位置一致（_cut 按 round(cut*SR) 取样，
-    # 加回起点的 ≤1ulp 浮点舍入差不影响）；浮点值本身允许帧内的平移舍入差。
-    ref_cut, ref_confident = finder.real.find(full, lo, hi, nominal)
-    assert win_confident == ref_confident
-    assert round(win_cut / FRAME_SEC) == (
-        round(ref_cut / FRAME_SEC) - round(slice_start / FRAME_SEC)
-    )
-    assert round((win_cut + slice_start) * SR) == round(ref_cut * SR)
-    assert abs((win_cut + slice_start) - ref_cut) < FRAME_SEC / 2
-    # 分段器实际下刀位置（段长反推采样点）与全量缓冲语义逐位一致
+    # 会话起点与旧实现的切片起点一致，且只覆盖搜索窗而非整块缓冲
+    assert start_sample * AudioFormat.BYTES_PER_SAMPLE == start_byte
+    assert end_byte < len(full) // 2
+    assert mode == 'vad'
+    # 下刀位置与全量缓冲直接调用 find() 逐位一致（_cut 按 round(cut*SR) 取样）
+    ref_cut, ref_confident = CutFinder.find(finder, full, lo, hi, nominal)
+    assert ref_confident
     stride_samples = len(segments[0].data) // AudioFormat.BYTES_PER_SAMPLE - round(1.0 * SR)
     assert stride_samples == round(ref_cut * SR)
 

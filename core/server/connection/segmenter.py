@@ -209,6 +209,131 @@ def _snap_to_frame(sec: float) -> float:
     return round(sec / FRAME_SEC) * FRAME_SEC
 
 
+class CutSearchSession:
+    """一段切点搜索的增量打分会话。
+
+    锚定在与旧实现完全相同的切片起点（缓冲相对的整数样本）：VAD 模式
+    起点是 `lo − WARMUP_SEC` 向下对齐到 4.0s 网格，RMS 模式预热为 0、
+    起点就是 `lo` 对齐后的位置。只推理新到达的帧，分数缓存在会话里；
+    每轮 `pick` 把分数精确截到旧实现 `int(hi*SR)` 会得到的帧数再调用
+    `pick_cut`，多给或少给一帧都会因连续段识别与 `np.convolve(mode='same')`
+    改变结果。
+
+    同一时刻只允许一个推理在执行：调用方（HTTP 单协程、WS final 前
+    await decoder_task）是串行的，重入说明调用方破了这个前提，直接抛错。
+    """
+
+    def __init__(self, start_sample: int, mode: str, vad: Optional[SileroVAD]):
+        if mode not in ('vad', 'rms'):
+            raise ValueError(f'未知的切点搜索模式: {mode}')
+        if mode == 'vad' and vad is None:
+            raise RuntimeError('VAD 模式的切点搜索会话缺少 SileroVAD')
+        self.start_sample = start_sample
+        self.mode = mode
+        self._vad = vad
+        # 流的尾巴可能使 frontier 停在非帧边界上，故 frontier 以采样计
+        self._frontier = start_sample
+        self._scores = np.zeros(0, dtype=np.float32)
+        # scores[0] 覆盖的采样位置。RMS 模式在打分起点丢弃前缀后，
+        # 它大于 start_sample。
+        self._score_origin = start_sample
+        self._stream = vad.stream() if mode == 'vad' else RmsStream()
+        self._advancing = False
+        self.frames_computed = 0
+        # 本段内 pick 因不可信而返回的次数，即「等待更多音频延长搜索」的次数
+        self.extensions = 0
+
+    def advance(self, samples: np.ndarray, n_frames: int) -> None:
+        """把新到的采样喂进流，直到缓存分数凑满 n_frames 帧。
+
+        samples 覆盖缓冲的 [_frontier, end)（end 可大于目标帧尾，尾巴
+        留在流里）；n_frames 是截至 hi 的目标帧数，必须不小于已缓存帧数。
+        """
+        if self._advancing:
+            raise RuntimeError('切点搜索会话已有推理在执行')
+        if n_frames < 0:
+            raise RuntimeError(f'切点搜索目标帧数为负: {n_frames}')
+        self._advancing = True
+        try:
+            fresh = self._stream.feed(samples)
+            self._frontier += len(samples)
+            # 喂到帧对齐的 end_samples 会比 int(hi*SR) 多出最多一帧，
+            # 多出的帧留在缓存里由 pick 截掉。不能把采样退回流再重算：
+            # VAD 状态已经吃过这些帧，退回后重推状态就错了。
+            self._scores = np.concatenate([self._scores, fresh])
+            self.frames_computed += len(fresh)
+            if n_frames > 0 and len(self._scores) < n_frames:
+                raise RuntimeError(
+                    f'切点搜索喂入不足: 需要 {n_frames} 帧，'
+                    f'喂入 {len(samples)} 采样后只有 {len(self._scores)} 帧'
+                )
+        finally:
+            self._advancing = False
+
+    def pick(
+        self, n_frames: int, region_start: float,
+        lo: float, hi: float, nominal: float, offset_frames: int = 0,
+    ) -> Tuple[float, bool]:
+        """在缓存分数的 [offset_frames, n_frames) 上重跑 pick_cut。
+
+        offset_frames 丢掉网格对齐多覆盖、但旧 find 不分析的前缀帧
+        （仅 RMS 模式：网格按 1 秒预热对齐，打分却从 lo 开始），
+        使 scores[0] 精确对应 region_start。
+        """
+        if offset_frames < 0 or offset_frames > n_frames:
+            raise RuntimeError(
+                f'切点搜索截取范围非法: [{offset_frames}, {n_frames})'
+            )
+        if n_frames > len(self._scores):
+            raise RuntimeError(
+                f'切点搜索分数不足: 需要 [{offset_frames}, {n_frames}) 帧，'
+                f'已有 {len(self._scores)} 帧'
+            )
+        scores = self._scores[offset_frames:n_frames]
+        if self.mode == 'vad':
+            threshold = Config.seg_vad_threshold
+        else:
+            threshold = rms_threshold(scores)
+        cut, confident = pick_cut(
+            scores, region_start, lo, hi, nominal,
+            threshold=threshold, min_quiet=Config.seg_min_quiet,
+        )
+        if not confident:
+            self.extensions += 1
+        return cut, confident
+
+    def drop_prefix(self, sample_pos: int) -> None:
+        """丢弃 sample_pos 之前的分数，并把流尾巴留到 sample_pos。
+
+        RMS 模式的网格起点（按 1 秒预热对齐）早于打分起点 lo：若让流
+        连续跨过 lo，帧边界会落在 lo 之前的余数上，与旧实现从 lo 重新
+        分帧的相位不同。丢弃后 scores[0] 精确覆盖 [sample_pos,
+        sample_pos + 512)，与旧 find 的 region 逐位相同。
+        """
+        if sample_pos < self._score_origin or sample_pos > self._frontier:
+            raise RuntimeError(
+                f'切点搜索丢弃位置越界: {sample_pos} 不在'
+                f' [{self._score_origin}, {self._frontier}]'
+            )
+        frame_pos = self._score_origin + len(self._scores) * FRAME_SAMPLES
+        if sample_pos < frame_pos:
+            shift = (sample_pos - self._score_origin) // FRAME_SAMPLES
+            self._scores = self._scores[shift:]
+            self._score_origin += shift * FRAME_SAMPLES
+        if sample_pos > self._score_origin:
+            # sample_pos 落在已完成帧与 frontier 之间，帧相位对不齐。
+            # 旧 find 从 region_start 冷启动重新分帧，这里同样重置流
+            # （VAD 状态一并归零），调用方负责把预热区重新喂入。
+            # 已产出的分数全部作废，实算帧数按最终保留的计。
+            self.frames_computed -= len(self._scores)
+            self._stream = (
+                self._vad.stream() if self.mode == 'vad' else RmsStream()
+            )
+            self._scores = np.zeros(0, dtype=np.float32)
+            self._score_origin = sample_pos
+            self._frontier = sample_pos
+
+
 class CutFinder:
     """切点搜索门面：VAD 优先，RMS 能量兜底。线程安全，进程内单例使用。"""
 
@@ -237,6 +362,15 @@ class CutFinder:
                 )
         return self._vad
 
+    def open_search(self, start_sample: int, mode: str) -> CutSearchSession:
+        """开一个锚定在 start_sample 的搜索会话。
+
+        mode 在创建时确定：'vad' 要求模型可用，'rms' 走能量兜底。
+        会话中途不切换模式。
+        """
+        vad = self._get_vad() if mode == 'vad' else None
+        return CutSearchSession(start_sample, mode, vad)
+
     def find(self, chunks: bytes, lo: float, hi: float, nominal: float) -> Tuple[float, bool]:
         """在音频缓冲的 [lo, hi] 秒范围内找切点。
 
@@ -254,24 +388,18 @@ class CutFinder:
         if hi <= lo:
             return min(nominal, total_sec), False
 
-        # 只分析 [lo - 预热, hi] 区域，避免对整个缓冲做无谓推理
+        # 只分析 [lo - 预热, hi] 区域，避免对整个缓冲做无谓推理。
+        # 一次性调用走与增量会话相同的打分路径，保证两条路径逐位一致。
         vad = self._get_vad()
         warmup = WARMUP_SEC if vad else 0.0
         region_start = max(0.0, lo - warmup)
         start_idx = int(region_start * AudioFormat.SAMPLE_RATE)
         end_idx = min(len(samples), int(hi * AudioFormat.SAMPLE_RATE))
-        region = samples[start_idx:end_idx]
-        region_start = start_idx / AudioFormat.SAMPLE_RATE   # 按实际截取修正
-
-        if vad is not None:
-            scores = vad.probs(region)
-            threshold = Config.seg_vad_threshold
-        else:
-            scores, threshold = self._rms_scores(region)
-
-        return pick_cut(
-            scores, region_start, lo, hi, nominal,
-            threshold=threshold, min_quiet=Config.seg_min_quiet,
+        n_frames = max(0, (end_idx - start_idx) // FRAME_SAMPLES)
+        session = self.open_search(start_idx, 'vad' if vad else 'rms')
+        session.advance(samples[start_idx:end_idx], n_frames)
+        return session.pick(
+            n_frames, start_idx / AudioFormat.SAMPLE_RATE, lo, hi, nominal,
         )
 
     @staticmethod
