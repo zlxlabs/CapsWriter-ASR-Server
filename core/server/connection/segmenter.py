@@ -234,6 +234,9 @@ class CutSearchSession:
         # 流的尾巴可能使 frontier 停在非帧边界上，故 frontier 以采样计
         self._frontier = start_sample
         self._scores = np.zeros(0, dtype=np.float32)
+        # scores[0] 覆盖的采样位置。RMS 模式在打分起点丢弃前缀后，
+        # 它大于 start_sample。
+        self._score_origin = start_sample
         self._stream = vad.stream() if mode == 'vad' else RmsStream()
         self._advancing = False
         self.frames_computed = 0
@@ -248,17 +251,18 @@ class CutSearchSession:
         """
         if self._advancing:
             raise RuntimeError('切点搜索会话已有推理在执行')
-        if n_frames < len(self._scores):
-            raise RuntimeError(
-                f'切点搜索窗口回退: 已有 {len(self._scores)} 帧，要求 {n_frames} 帧'
-            )
+        if n_frames < 0:
+            raise RuntimeError(f'切点搜索目标帧数为负: {n_frames}')
         self._advancing = True
         try:
             fresh = self._stream.feed(samples)
             self._frontier += len(samples)
+            # 喂到帧对齐的 end_samples 会比 int(hi*SR) 多出最多一帧，
+            # 多出的帧留在缓存里由 pick 截掉。不能把采样退回流再重算：
+            # VAD 状态已经吃过这些帧，退回后重推状态就错了。
             self._scores = np.concatenate([self._scores, fresh])
             self.frames_computed += len(fresh)
-            if len(self._scores) < n_frames:
+            if n_frames > 0 and len(self._scores) < n_frames:
                 raise RuntimeError(
                     f'切点搜索喂入不足: 需要 {n_frames} 帧，'
                     f'喂入 {len(samples)} 采样后只有 {len(self._scores)} 帧'
@@ -268,14 +272,24 @@ class CutSearchSession:
 
     def pick(
         self, n_frames: int, region_start: float,
-        lo: float, hi: float, nominal: float,
+        lo: float, hi: float, nominal: float, offset_frames: int = 0,
     ) -> Tuple[float, bool]:
-        """在缓存分数的前 n_frames 帧上重跑 pick_cut，坐标是缓冲绝对时间。"""
+        """在缓存分数的 [offset_frames, n_frames) 上重跑 pick_cut。
+
+        offset_frames 丢掉网格对齐多覆盖、但旧 find 不分析的前缀帧
+        （仅 RMS 模式：网格按 1 秒预热对齐，打分却从 lo 开始），
+        使 scores[0] 精确对应 region_start。
+        """
+        if offset_frames < 0 or offset_frames > n_frames:
+            raise RuntimeError(
+                f'切点搜索截取范围非法: [{offset_frames}, {n_frames})'
+            )
         if n_frames > len(self._scores):
             raise RuntimeError(
-                f'切点搜索分数不足: 需要 {n_frames} 帧，已有 {len(self._scores)} 帧'
+                f'切点搜索分数不足: 需要 [{offset_frames}, {n_frames}) 帧，'
+                f'已有 {len(self._scores)} 帧'
             )
-        scores = self._scores[:n_frames]
+        scores = self._scores[offset_frames:n_frames]
         if self.mode == 'vad':
             threshold = Config.seg_vad_threshold
         else:
@@ -287,6 +301,37 @@ class CutSearchSession:
         if not confident:
             self.extensions += 1
         return cut, confident
+
+    def drop_prefix(self, sample_pos: int) -> None:
+        """丢弃 sample_pos 之前的分数，并把流尾巴留到 sample_pos。
+
+        RMS 模式的网格起点（按 1 秒预热对齐）早于打分起点 lo：若让流
+        连续跨过 lo，帧边界会落在 lo 之前的余数上，与旧实现从 lo 重新
+        分帧的相位不同。丢弃后 scores[0] 精确覆盖 [sample_pos,
+        sample_pos + 512)，与旧 find 的 region 逐位相同。
+        """
+        if sample_pos < self._score_origin or sample_pos > self._frontier:
+            raise RuntimeError(
+                f'切点搜索丢弃位置越界: {sample_pos} 不在'
+                f' [{self._score_origin}, {self._frontier}]'
+            )
+        frame_pos = self._score_origin + len(self._scores) * FRAME_SAMPLES
+        if sample_pos < frame_pos:
+            shift = (sample_pos - self._score_origin) // FRAME_SAMPLES
+            self._scores = self._scores[shift:]
+            self._score_origin += shift * FRAME_SAMPLES
+        if sample_pos > self._score_origin:
+            # sample_pos 落在已完成帧与 frontier 之间，帧相位对不齐。
+            # 旧 find 从 region_start 冷启动重新分帧，这里同样重置流
+            # （VAD 状态一并归零），调用方负责把预热区重新喂入。
+            # 已产出的分数全部作废，实算帧数按最终保留的计。
+            self.frames_computed -= len(self._scores)
+            self._stream = (
+                self._vad.stream() if self.mode == 'vad' else RmsStream()
+            )
+            self._scores = np.zeros(0, dtype=np.float32)
+            self._score_origin = sample_pos
+            self._frontier = sample_pos
 
 
 class CutFinder:
