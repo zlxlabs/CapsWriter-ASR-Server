@@ -557,11 +557,13 @@ async def ws_recv(websocket, app) -> None:
             except Exception as e:
                 logger.warning(f"客户端 {socket_id} 发送坏请求: {type(e).__name__}: {e}")
                 active = state.connection_tasks.get(socket_id)
-                # 首帧就坏掉：任务尚未登记，记一条准入拒绝而不是终态
-                if active is None and task_id:
+                # 每个坏首帧恰好一条台账：带 task_id 的由下方终态收口（failed）。
+                # 没有 task_id 且连接上没有活动任务时无从登记终态，只记一条准入拒绝。
+                if active is None and not task_id:
                     emit_rejected(
-                        owner_kind='ws', owner=socket_id, task_id=task_id,
+                        owner_kind='ws', owner=socket_id, task_id='',
                         code='bad_request',
+                        git_sha=getattr(state, 'git_sha', None),
                     )
                 if active:
                     await _cancel_audio_cache(cache)
@@ -614,6 +616,7 @@ async def ws_recv(websocket, app) -> None:
                     emit_rejected(
                         owner_kind='ws', owner=socket_id, task_id=msg.task_id,
                         code='overloaded', source=msg.source,
+                        git_sha=getattr(state, 'git_sha', None),
                     )
                     await queue_error_and_close(
                         state, websocket, socket_id, msg.task_id, 'overloaded',

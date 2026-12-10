@@ -392,6 +392,9 @@ class HttpServer:
     @staticmethod
     def _is_admission_rejection(request, code: str) -> bool:
         """是否属于 begin_task 之前的准入/受理拒绝（读取与鉴权失败不算）。"""
+        # 鉴权失败必须先排除：写路由上的缺令牌同样会落到下面的路径兜底
+        if code == "unauthorized":
+            return False
         if code in _REJECTED_LEDGER_CODES:
             return True
         path = request.path
@@ -399,8 +402,7 @@ class HttpServer:
             return True
         return request.method == "POST" and path.endswith("/commit")
 
-    @staticmethod
-    def _ledger_rejected(request, code: str) -> None:
+    def _ledger_rejected(self, request, code: str) -> None:
         """未受理请求的台账行；写入失败由台账模块吞掉，不影响错误响应。"""
         from core.server.task_ledger import emit_rejected
 
@@ -411,6 +413,7 @@ class HttpServer:
             task_id="",
             code=code,
             source="file",
+            git_sha=getattr(self._app.state, "git_sha", None),
         )
 
     def _mark_fatal(self, exc: BaseException) -> None:

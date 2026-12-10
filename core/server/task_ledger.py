@@ -253,12 +253,23 @@ def emit_rejected(
     task_id: str,
     code: str,
     source: str | None = None,
+    model: str | None = None,
+    git_sha: str | None = None,
 ) -> None:
-    """begin_task 之前被拒绝的请求：没有任务记录，单独一条 status=rejected。"""
+    """begin_task 之前被拒绝的请求：没有任务记录，单独一条 status=rejected。
+
+    ``model`` 缺省取 ``Config.model_type``（与终态行同一来源），汇总脚本按
+    model 聚合时 rejected 行才归属真实模型而不是空桶；``git_sha`` 由调用方
+    按 state 传入。
+    """
     if not code:
         raise ValueError("emit_rejected 必须携带非空 code")
     if owner_kind not in {"ws", "http"}:
         raise ValueError(f"未知任务归属类型: {owner_kind!r}")
+    if model is None:
+        from config_server import ServerConfig as Config
+
+        model = Config.model_type
     _write({
         "v": LEDGER_SCHEMA_VERSION,
         "event": "task",
@@ -266,6 +277,8 @@ def emit_rejected(
         "code": code,
         "ts": _utc_now(),
         "run_id": current_run_id(),
+        "git_sha": git_sha,
+        "model": model,
         "owner_kind": owner_kind,
         "owner": owner,
         "task_id": task_id,

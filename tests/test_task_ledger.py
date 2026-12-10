@@ -7,6 +7,9 @@
 * 断连失败产出 status=failed 且 code 非空，未收齐音频时 recv_s/tail_s 为 null；
 * transition_terminal(..., 'FAILED') 缺少 code 时直接抛 ValueError；
 * begin_task 之前的准入拒绝产出 status=rejected 且 code 非空；
+* 坏首帧恰好一条台账：带 task_id 记 failed，没有 task_id 记 rejected（均 bad_request）；
+* rejected 行带 model 与 git_sha，汇总脚本按 model 聚合时归属真实模型；
+* HTTP 写路由的鉴权失败（401 unauthorized）不写台账；
 * 不可写路径 fail-open 并记 task-ledger-init-degraded；关闭开关不写文件；
 * scripts/task_ledger_summary.py 直接读真实产出的 JSONL 并汇总一致。
 
@@ -17,6 +20,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import hashlib
 import json
 import logging
 import multiprocessing
@@ -34,6 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SUMMARY = REPO_ROOT / "scripts" / "task_ledger_summary.py"
 
 from config_server import ServerConfig  # noqa: E402
+from core.server.connection.ws_recv import ws_recv  # noqa: E402
 from core.server.schema import SegmentResult, Task  # noqa: E402
 from core.server.state import (  # noqa: E402
     ServerState,
@@ -233,6 +239,25 @@ def test_emit_rejected_before_begin_task(ledger_path):
 def test_emit_rejected_requires_code(ledger_path):
     with pytest.raises(ValueError):
         emit_rejected(owner_kind="http", owner="", task_id="", code="")
+
+
+def test_emit_rejected_carries_model_and_git_sha(ledger_path):
+    """rejected 行带 model 与 git_sha：汇总按 model 聚合时不再落进空桶。"""
+    emit_rejected(
+        owner_kind="ws", owner="socket-1", task_id="",
+        code="overloaded", git_sha="abc1234",
+    )
+    emit_rejected(
+        owner_kind="http", owner="upload-1", task_id="",
+        code="server_busy", git_sha="def5678", model="model-x",
+    )
+    default_row, explicit_row = _rows(ledger_path)
+    # model 缺省取 Config.model_type，与已受理任务的终态行同一来源
+    assert default_row["model"] == ServerConfig.model_type
+    assert default_row["git_sha"] == "abc1234"
+    # 显式传入时不被默认值覆盖
+    assert explicit_row["model"] == "model-x"
+    assert explicit_row["git_sha"] == "def5678"
 
 
 # ---------------------------------------------------------------- fail-open / 开关
@@ -512,6 +537,53 @@ async def test_ws_paths_emit_done_failed_and_rejected(ledger_path, monkeypatch):
     assert len(rejected_rows) == 1
     assert rejected_rows[0]["status"] == "rejected"
     assert rejected_rows[0]["code"] == "overloaded"
+    assert rejected_rows[0]["model"] == ServerConfig.model_type
+    assert rejected_rows[0]["git_sha"] == state.git_sha
+
+
+@pytest.mark.parametrize(
+    ("frame", "task_id", "status"),
+    [
+        ({"task_id": "task-bad-first", "source": "tel"}, "task-bad-first", "failed"),
+        ({"source": "mic"}, "", "rejected"),
+        ({"task_id": 123, "source": "mic"}, "", "rejected"),
+    ],
+    ids=["with-task-id", "missing-task-id", "non-string-task-id"],
+)
+@pytest.mark.asyncio
+async def test_ws_bad_first_frame_writes_exactly_one_ledger_row(
+    ledger_path, frame, task_id, status,
+):
+    """真实 ws_recv：坏首帧恰好一条台账——带 task_id 记 failed，没有 task_id 记 rejected。"""
+    state = ServerState()
+    state.sockets_id = []
+    app = SimpleNamespace(state=state)
+    server = await websockets.serve(
+        functools.partial(ws_recv, app=app), "127.0.0.1", 0,
+        max_size=None, ping_interval=None,
+    )
+    url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    try:
+        async with websockets.connect(url, max_size=None, ping_interval=None) as client:
+            await client.send(json.dumps({
+                "data": "", "is_final": False, "time_start": 0, **frame,
+            }))
+            error = json.loads(await asyncio.wait_for(client.recv(), 5))
+            assert error["code"] == "bad_request"
+            assert error["task_id"] == task_id
+    finally:
+        # wait_closed 等全部连接的 ws_recv 协程（含 finally 清理）跑完
+        server.close()
+        await server.wait_closed()
+
+    rows = _rows(ledger_path)
+    assert len(rows) == 1
+    assert rows[0]["status"] == status
+    assert rows[0]["code"] == "bad_request"
+    assert rows[0]["task_id"] == task_id
+    assert rows[0]["owner_kind"] == "ws"
+    assert rows[0]["model"] == ServerConfig.model_type
+    assert rows[0]["git_sha"] == state.git_sha
 
 
 # ---------------------------------------------------------------- 真实 HTTP 端到端
@@ -707,6 +779,60 @@ async def test_http_server_busy_is_rejected(ledger_path, tmp_path, monkeypatch):
     assert len(rows) == 1
     assert rows[0]["code"] == "server_busy"
     assert rows[0]["owner_kind"] == "http"
+    assert rows[0]["model"] == ServerConfig.model_type
+    assert rows[0]["git_sha"] == state.git_sha
+
+
+@pytest.mark.asyncio
+async def test_http_unauthorized_is_not_ledgered(ledger_path, tmp_path):
+    """真实 HttpServer：写路由上的 401 unauthorized 是鉴权失败，不写 rejected 行。
+
+    对照：同一路由上带令牌但未被受理的 400 仍记一条 rejected，证明 401 的零行
+    不是因为台账没开。
+    """
+    pytest.importorskip("aiohttp")
+    from core.server.http_server import HttpServer
+
+    state = ServerState()
+    app = SimpleNamespace(state=state, loop=asyncio.get_running_loop())
+    http_server = HttpServer(app, "127.0.0.1", 0, tmp_path / "httpdata")
+    http_server.prepare()
+    await http_server._runner.setup()
+    site = http_server._web.TCPSite(http_server._runner, "127.0.0.1", 0)
+    await site.start()
+    base = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    body = {"size_bytes": 4, "sha256": hashlib.sha256(b"abcd").hexdigest()}
+    unknown_upload = "00000000-0000-4000-8000-000000000000"
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=10) as client:
+            missing_token = await client.post(
+                f"{base}/v1/uploads",
+                headers={"Idempotency-Key": "key-1"},
+                json=body,
+            )
+            assert (missing_token.status_code, missing_token.json()["code"]) == (
+                401, "unauthorized",
+            )
+            missing_token_commit = await client.post(
+                f"{base}/v1/uploads/{unknown_upload}/commit",
+                headers={"Content-Length": "0"},
+            )
+            assert (missing_token_commit.status_code, missing_token_commit.json()["code"]) == (
+                401, "unauthorized",
+            )
+            not_admitted = await client.post(
+                f"{base}/v1/uploads",
+                headers={"Authorization": "Bearer token-1"},
+                json=body,
+            )
+            assert not_admitted.status_code == 400
+    finally:
+        await http_server.stop()
+
+    assert [(row["status"], row["code"]) for row in _rows(ledger_path)] == [
+        ("rejected", "idempotency_key_required"),
+    ]
 
 
 # ---------------------------------------------------------------- 读者脚本消费真实产出
@@ -758,6 +884,11 @@ def test_summary_script_reads_real_ledger(ledger_path):
     assert codes["decode_failed"] == 1
     assert codes["overloaded"] == 1
     assert summary["node_starts"] == 1
+    # rejected 行带 model：三种状态都归属真实模型，没有 model=None 的空桶
+    by_model = {(item["model"], item["status"]): item["count"] for item in summary["by_model"]}
+    assert by_model == {
+        (ServerConfig.model_type, name): 1 for name in ("done", "failed", "rejected")
+    }
     # null 字段不进入均值：失败行 infer_s 为 null，不把 done 的均值拉低
     assert by_status["failed"]["infer_s_avg"] is None
 
