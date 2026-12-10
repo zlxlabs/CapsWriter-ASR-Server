@@ -8,7 +8,8 @@ CI 环境没有 mlx / mlx-qwen3-asr，因此本文件用「numpy 支撑的假 ml
 1. 配置解析：CW_MLX_BATCH_SIZE / CW_MLX_BATCH_WAIT_MS 的默认值、合法值、
    非法值 fail-fast（隔离 exec 加载 config_server.py，严禁 reload）。
 2. 变长左填充与掩码的数学正确性：纯 numpy helper，逐格断言。
-3. 假 MLX 端到端 decode_streams：分片切批、EOS / 重复 / token 预算三种提前停、
+3. 假 MLX 端到端 decode_streams：分片切批（超批时按音频长度升序分组）、
+   EOS / 重复 / token 预算三种提前停、
    超 chunk_size 在进 GPU 前 fail-fast 且批内不留脏状态、单条 / 空流早退、
    加载后与 cleanup 的 mx.clear_cache。
 4. Worker 侧微批调度：批量 file 段合并成一次 decode_streams、mic / cmd 零等待
@@ -580,8 +581,11 @@ def test_decode_streams_respects_per_sample_token_budget(fake_mlx_batch):
 
 
 def test_decode_streams_rejects_over_chunk_size_before_any_gpu_work(fake_mlx_batch):
-    """超 chunk_size 必须在任何 GPU 计算之前拒绝，且批内不留脏状态。"""
-    engine = _batch_engine(fake_mlx_batch, batch_size=4, chunk_size=80.0)
+    """超 chunk_size 必须在任何 GPU 计算之前拒绝，且批内不留脏状态。
+
+    3 条流 > batch_size=2：走的是超批排序分批路径，校验仍先于排序与分批。
+    """
+    engine = _batch_engine(fake_mlx_batch, batch_size=2, chunk_size=80.0)
     streams = [_stream(engine, 1.0, sid=0), _stream(engine, 100.0, sid=1),
                _stream(engine, 2.0, sid=2)]
     with pytest.raises(ValueError, match=r"100\.000s.*80\.000s"):
@@ -609,6 +613,81 @@ def test_decode_streams_shards_by_batch_size(fake_mlx_batch):
     ]
     for i, stream in enumerate(streams):
         assert stream.result.text == f"<{100 + i}>"
+
+
+def _fake_prompt_len(seconds, *, language, context):
+    """与假 tokenizer 同式的 prompt 长度：<start> + n_audio_tokens + <end> [+ 语言] + context。"""
+    n_audio_tokens = (int(seconds * 16000) // 160) // 4 + 1
+    return 2 + n_audio_tokens + (1 if language else 0) + len(context)
+
+
+def test_decode_streams_over_batch_size_groups_by_ascending_audio_length(fake_mlx_batch):
+    """段数超过 batch_size：按音频采样长度升序（稳定排序）分组后再切片。
+
+    每批 ≤ batch_size；长短相近的段同批，音频塔右填充与文本解码器左填充
+    都少于按下标顺序分批；context / language 跟着流走，文本写回原 stream。
+    """
+    engine = _batch_engine(fake_mlx_batch, batch_size=2)
+    seconds = [3.0, 1.0, 4.0, 2.0, 5.0]
+    contexts = [f"c{i}" for i in range(5)]
+    languages = ["chinese", None, "english", None, "chinese"]
+    for i in range(5):
+        fake_mlx_batch.scripts[i] = [100 + i, 151645]
+    streams = [_stream(engine, sec, sid=i) for i, sec in enumerate(seconds)]
+    engine.decode_streams(streams, contexts=contexts, languages=languages)
+
+    records = fake_mlx_batch.records
+    tower_calls = records["audio_tower"]
+    batches = [call["sids"] for call in tower_calls]
+    assert batches == [[1, 3], [0, 2], [4]]
+    assert all(len(batch) <= 2 for batch in batches)
+    for i, stream in enumerate(streams):
+        assert stream.result.text == f"<{100 + i}>"
+    # context / language 跟着流走，不跟着批内位置走（prompts 按批内顺序记录）
+    mapped = {"chinese": "Chinese", "english": "English"}
+    sids = [sid for batch in batches for sid in batch]
+    for sid, prompt in zip(sids, records["prompts"]):
+        assert prompt["context"] == f"c{sid}"
+        assert prompt["language"] == mapped.get(languages[sid])
+
+    # 音频塔右填充：批内 mel 补到最长帧数，浪费 = max_frames×B − Σ真实帧数
+    frames = {sec: int(sec * 16000) // 160 for sec in seconds}
+
+    def mel_waste(groups):
+        return sum(
+            max(frames[sec] for sec in group) * len(group) - sum(frames[sec] for sec in group)
+            for group in groups
+        )
+
+    actual_mel_waste = sum(
+        call["mel_shape"][2] * len(call["lens"]) - sum(call["lens"])
+        for call in tower_calls
+    )
+    index_order_groups = [[3.0, 1.0], [4.0, 2.0], [5.0]]
+    assert actual_mel_waste == mel_waste([[1.0, 2.0], [3.0, 4.0], [5.0]])
+    assert actual_mel_waste < mel_waste(index_order_groups)
+
+    # 文本解码器左填充：每批 prefill（seq>1）的 position_ids 里，真实区间从 0 起，
+    # 「第一个 >0 的下标 − 1」即该条左填充量
+    prefills = [call for call in records["decoder_calls"] if call["seq"] > 1]
+    assert [call["batch"] for call in prefills] == [2, 2, 1]
+    actual_left_pad = sum(
+        int(np.argmax(call["position_ids"][b, 0] > 0)) - 1
+        for call in prefills for b in range(call["batch"])
+    )
+    prompt_len = [
+        _fake_prompt_len(sec, language=languages[i], context=contexts[i])
+        for i, sec in enumerate(seconds)
+    ]
+
+    def left_pad(groups):
+        return sum(
+            max(prompt_len[i] for i in group) - prompt_len[i]
+            for group in groups for i in group
+        )
+
+    assert actual_left_pad == left_pad([[1, 3], [0, 2], [4]])
+    assert actual_left_pad < left_pad([[0, 1], [2, 3], [4]])
 
 
 def test_decode_streams_single_valid_stream_falls_back_to_decode_stream(fake_mlx_batch):

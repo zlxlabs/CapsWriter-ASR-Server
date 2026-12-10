@@ -3,13 +3,18 @@
 qwen_asr_mlx 适配层逻辑测试（无需真机 MLX，使用注入的假 Session）。
 
 覆盖 decode_stream 的关键分支：能力声明、空音频早退、文本写回、
-超 chunk_size 报错、语言映射、cleanup。
+超 chunk_size 报错、语言映射、cleanup，以及 quant_bits 的配置解析与
+加载期量化顺序（quantize_model → mx.eval → mx.clear_cache）。
 """
+import sys
+
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 from core.server.engines.base import EngineCapabilities, RecognitionStream
 from tests.conftest import make_audio
+from tests.test_qwen_asr_mlx_batch import _load_config_isolated
 
 
 def test_capabilities_asr_punc(mlx_engine):
@@ -140,3 +145,129 @@ def test_invalid_dtype_raises(monkeypatch, fake_mlx):
     from core.server.engines.qwen_asr_mlx.asr_engine import QwenASRMLXEngine, MLXEngineConfig
     with pytest.raises(RuntimeError):
         QwenASRMLXEngine(MLXEngineConfig(model="x", dtype="not_a_dtype"))
+
+
+# ------------------------------------------------------------------ quant_bits
+
+@pytest.fixture
+def fake_mlx_quant(monkeypatch):
+    """注入带 .model 的假 Session + 假 mlx.core + 假 quantize_model。
+
+    三者的每次调用按发生顺序写进 events，用来断言「量化 → eval → clear_cache」
+    的先后，以及非法 quant_bits 在构造 Session 之前就被拒绝。
+    """
+    import types
+    events = []
+    sessions = []
+
+    class _Model:
+        def __init__(self):
+            self.params = ["weights"]
+
+        def parameters(self):
+            return self.params
+
+    class _Session:
+        def __init__(self, **kwargs):
+            events.append(("session", dict(kwargs)))
+            self.model = _Model()
+            sessions.append(self)
+
+    def quantize_model(model, *, bits, group_size):
+        events.append(("quantize", model, bits, group_size))
+
+    mx = types.ModuleType("mlx.core")
+    mx.eval = lambda *args: events.append(("eval", args))
+    mx.clear_cache = lambda: events.append(("clear_cache",))
+    mlx_pkg = types.ModuleType("mlx")
+    mlx_pkg.core = mx
+    pkg = types.ModuleType("mlx_qwen3_asr")
+    pkg.Session = _Session
+    convert = types.ModuleType("mlx_qwen3_asr.convert")
+    convert.quantize_model = quantize_model
+    pkg.convert = convert
+    for name, module in (
+        ("mlx", mlx_pkg), ("mlx.core", mx),
+        ("mlx_qwen3_asr", pkg), ("mlx_qwen3_asr.convert", convert),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    return SimpleNamespace(events=events, sessions=sessions)
+
+
+def test_quant_env_defaults_to_zero(monkeypatch):
+    """CW_MLX_QUANT_BITS 未设或为空串时默认 0（FP16，零回归）。"""
+    monkeypatch.delenv("CW_MLX_QUANT_BITS", raising=False)
+    assert _load_config_isolated().QwenASRMLXArgs.quant_bits == 0
+    monkeypatch.setenv("CW_MLX_QUANT_BITS", "")
+    assert _load_config_isolated().QwenASRMLXArgs.quant_bits == 0
+
+
+@pytest.mark.parametrize("raw", ["0", "4", "8"])
+def test_quant_env_reads_valid_values(monkeypatch, raw):
+    monkeypatch.setenv("CW_MLX_QUANT_BITS", raw)
+    assert _load_config_isolated().QwenASRMLXArgs.quant_bits == int(raw)
+
+
+@pytest.mark.parametrize("bad", ["2", "16", "-4", "1.5", "abc"])
+def test_quant_env_rejects_invalid(monkeypatch, bad):
+    """非 0/4/8 的值在加载配置时立刻报错，不拖到模型加载之后。"""
+    monkeypatch.setenv("CW_MLX_QUANT_BITS", bad)
+    with pytest.raises(ValueError, match="CW_MLX_QUANT_BITS 必须是 0、4 或 8"):
+        _load_config_isolated()
+
+
+def test_factory_passes_quant_bits_to_engine_config(fake_mlx, monkeypatch):
+    """工厂把 QwenASRMLXArgs.quant_bits 原样展开进 MLXEngineConfig（字段名严格一致）。"""
+    import dataclasses
+
+    from config_server import QwenASRMLXArgs
+    from core.server.engines.factory import EngineFactory
+    from core.server.engines.qwen_asr_mlx.asr_engine import MLXEngineConfig
+
+    monkeypatch.setattr(QwenASRMLXArgs, "quant_bits", 8)
+    engine = EngineFactory.create_asr_engine("qwen_asr_mlx")
+    assert engine.config.quant_bits == 8
+    assert "quant_bits" in {f.name for f in dataclasses.fields(MLXEngineConfig)}
+
+
+@pytest.mark.parametrize("bits", [0, 4, 8])
+def test_engine_accepts_legal_quant_bits_without_model(fake_mlx, bits):
+    """0/4/8 均合法；假 Session 没有 .model 时不量化也不碰 mlx.core。"""
+    from core.server.engines.qwen_asr_mlx.asr_engine import QwenASRMLXEngine, MLXEngineConfig
+
+    engine = QwenASRMLXEngine(MLXEngineConfig(model="x", quant_bits=bits))
+    assert engine.config.quant_bits == bits
+
+
+@pytest.mark.parametrize("bad", [2, 16, -4, "8"])
+def test_engine_rejects_invalid_quant_bits_before_loading_model(fake_mlx_quant, bad):
+    """非法 quant_bits 在构造 Session 之前就抛 ValueError：加载要下载/转换数 GB 权重。"""
+    from core.server.engines.qwen_asr_mlx.asr_engine import QwenASRMLXEngine, MLXEngineConfig
+
+    with pytest.raises(ValueError, match="quant_bits 必须是 0、4 或 8"):
+        QwenASRMLXEngine(MLXEngineConfig(model="x", quant_bits=bad))
+    assert fake_mlx_quant.events == []
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_engine_quantizes_then_evals_and_clears_cache(fake_mlx_quant, bits):
+    """quant_bits=4/8：先 quantize_model(model, bits=…, group_size=64)，
+    再 eval 落图，最后 clear_cache，顺序与 MLXForceAligner 同源。"""
+    from core.server.engines.qwen_asr_mlx.asr_engine import QwenASRMLXEngine, MLXEngineConfig
+
+    QwenASRMLXEngine(MLXEngineConfig(model="x", quant_bits=bits))
+
+    model = fake_mlx_quant.sessions[0].model
+    events = fake_mlx_quant.events
+    assert [event[0] for event in events] == ["session", "quantize", "eval", "clear_cache"]
+    assert events[1] == ("quantize", model, bits, 64)
+    assert events[2] == ("eval", (model.params,))
+
+
+def test_engine_quant_bits_zero_keeps_fp16_weights(fake_mlx_quant):
+    """默认 quant_bits=0 不量化：没有 quantize 调用，eval + clear_cache 照常。"""
+    from core.server.engines.qwen_asr_mlx.asr_engine import QwenASRMLXEngine, MLXEngineConfig
+
+    QwenASRMLXEngine(MLXEngineConfig(model="x"))
+
+    assert [event[0] for event in fake_mlx_quant.events] == ["session", "eval", "clear_cache"]
