@@ -88,7 +88,7 @@ def test_aligner_backend_blank_falls_back_to_default(monkeypatch):
 @pytest.mark.parametrize("bad", ["onnx", "gguf2", "mlx gguf"])
 def test_aligner_backend_rejects_invalid(monkeypatch, bad):
     monkeypatch.setenv("CW_ALIGNER_BACKEND", bad)
-    with pytest.raises(ValueError, match="CW_ALIGNER_BACKEND 必须是 gguf、mlx 或 cuda"):
+    with pytest.raises(ValueError, match="CW_ALIGNER_BACKEND 必须是 gguf、mlx、cuda 或 interpolate"):
         _load_config_isolated()
 
 

@@ -51,12 +51,13 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_MLX_BATCH_WAIT_MS      长文件凑批最大微等毫秒数：50(默认)，非负整数；0 表示不等待，
 #                             直接取当前已就绪段（mic / cmd / is_final 段始终零等待）
 #   CW_MLX_QUANT_BITS         模型量化位数：0(默认，FP16 不量化)/4/8，其他值加载配置即报错
-#   --- 对齐器后端选择（外挂 GGUF / 原生 MLX / CUDA 原生 PyTorch）---
-#   CW_ALIGNER_BACKEND        对齐器后端：gguf(默认)/mlx/cuda；mlx 为原生 MLX 版
-#                             Qwen3-ForcedAligner（仅 Apple Silicon）；cuda 为
-#                             CUDA 原生 PyTorch 版（NVIDIA GPU，固定 bs=1，
-#                             实测 193× 实时且时间戳 0ms 偏差），后两者均不依赖
-#                             llama.cpp
+#   --- 对齐器后端选择（外挂 GGUF / 原生 MLX / CUDA 原生 PyTorch / 段内插值）---
+#   CW_ALIGNER_BACKEND        对齐器后端：gguf(默认)/mlx/cuda/interpolate；mlx 为
+#                             原生 MLX 版 Qwen3-ForcedAligner（仅 Apple Silicon）；
+#                             cuda 为 CUDA 原生 PyTorch 版（NVIDIA GPU，固定 bs=1，
+#                             实测 193× 实时且时间戳 0ms 偏差），两者均不依赖
+#                             llama.cpp；interpolate 为零推理开销的段内线性插值
+#                             （无模型无 GPU，仅段级时间定位，误差约 ±1~2s）
 #   CW_MLX_ALIGNER_MODEL      MLX 对齐器模型：默认 Qwen/Qwen3-ForcedAligner-0.6B，
 #                             可为 HF repo id（首次联网下载）或本地模型目录
 #   CW_MLX_ALIGNER_DTYPE      MLX 对齐器权重 dtype：float16/bfloat16（大小写不敏感，
@@ -132,16 +133,18 @@ def _env_nonneg_int(key: str, default: int) -> int:
 def _env_aligner_backend(key: str, default: str = 'gguf') -> str:
     """读取对齐器后端选择环境变量。
 
-    允许值仅限 gguf/mlx/cuda（大小写不敏感，规范化为小写）；未设置或仅空白时
-    回落 default；其他值在加载配置时立刻抛 ValueError，避免服务启动到一半才
-    发现后端拼写错误。
+    允许值仅限 gguf/mlx/cuda/interpolate（大小写不敏感，规范化为小写）；未设置
+    或仅空白时回落 default；其他值在加载配置时立刻抛 ValueError，避免服务启动
+    到一半才发现后端拼写错误。
     """
     val = _env_str(key, '')
     if not val.strip():
         return default
     normalized = val.strip().lower()
-    if normalized not in {'gguf', 'mlx', 'cuda'}:
-        raise ValueError(f"{key} 必须是 gguf、mlx 或 cuda，当前值: {val}")
+    if normalized not in {'gguf', 'mlx', 'cuda', 'interpolate'}:
+        raise ValueError(
+            f"{key} 必须是 gguf、mlx、cuda 或 interpolate，当前值: {val}"
+        )
     return normalized
 
 

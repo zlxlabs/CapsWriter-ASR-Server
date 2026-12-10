@@ -92,7 +92,7 @@ class EngineFactory:
 
     @staticmethod
     def create_align_engine() -> BaseAlignEngine:
-        """创建对齐引擎：按 CW_ALIGNER_BACKEND 分流 gguf（默认）/ mlx / cuda。"""
+        """创建对齐引擎：按 CW_ALIGNER_BACKEND 分流 gguf（默认）/ mlx / cuda / interpolate。"""
         backend = Config.aligner_backend.lower()
         if backend == 'gguf':
             try:
@@ -137,5 +137,9 @@ class EngineFactory:
             config = CUDAAlignerConfig(**cuda_cfg_data)
             # 构造失败原样上抛：缺依赖/坏配置都在启动预检期可见，不吞错
             return CUDAForceAligner(config)
+        elif backend == 'interpolate':
+            # 零推理开销的段内线性插值后端：不加载模型，也不引入任何推理依赖
+            from .interpolate_aligner import InterpolateAligner
+            return InterpolateAligner()
         else:
-            raise ValueError(f"EngineFactory: 不支持的对齐器后端 '{backend}'（仅支持 gguf / mlx / cuda）")
+            raise ValueError(f"EngineFactory: 不支持的对齐器后端 '{backend}'（仅支持 gguf / mlx / cuda / interpolate）")

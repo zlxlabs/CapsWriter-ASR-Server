@@ -417,6 +417,32 @@ def test_paraformer_skips_llama_preflight(deployment_clone, tmp_path):
     assert (tmp_path / "pm2-argv.log").is_file()
 
 
+@pytest.mark.parametrize(
+    "model_type,platform",
+    [("qwen_asr_mlx", "Darwin"), ("qwen_asr_vllm", "Linux")],
+)
+def test_interpolate_aligner_skips_llama_preflight(
+    deployment_clone, tmp_path, model_type, platform
+):
+    """CW_ALIGNER_BACKEND=interpolate 不依赖 llama.cpp：llama 库缺失也继续重启。"""
+    bin_dir = prepare_fake_tools(tmp_path)
+    git_sha = run_git("-C", deployment_clone, "rev-parse", "--short", "main").stdout.strip()
+    with HealthService(200, {"status": "ok", "git_sha": git_sha}) as health:
+        env = update_environment(tmp_path, bin_dir, health.port)
+        env["CW_MODEL_TYPE"] = model_type
+        env["DEPLOY_TEST_UNAME"] = platform
+        # 带首尾空白与大写：脚本内规范化后应为 interpolate
+        env["CW_ALIGNER_BACKEND"] = " Interpolate "
+        result = run_update(deployment_clone, env)
+    assert result.returncode == 0, result.stderr
+    assert "CW_ALIGNER_BACKEND=interpolate" in result.stdout
+    assert "跳过 llama 预检" in result.stdout
+    assert not (deployment_clone / "core/server/engines/llama/bin/b10621").exists()
+    assert (tmp_path / "pm2-argv.log").read_text(encoding="utf-8").splitlines() == [
+        "restart", "fake-server",
+    ]
+
+
 def test_old_ref_without_build_info_skips_llama_preflight(deployment_clone, tmp_path):
     bin_dir = prepare_fake_tools(tmp_path)
     git_sha = run_git("-C", deployment_clone, "rev-parse", "--short", "old").stdout.strip()
