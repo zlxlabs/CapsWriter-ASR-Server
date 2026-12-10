@@ -50,6 +50,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_MLX_BATCH_SIZE         单次 GPU 批解码段数上限：16(默认)，正整数；设为 1 即退回纯单段模式
 #   CW_MLX_BATCH_WAIT_MS      长文件凑批最大微等毫秒数：50(默认)，非负整数；0 表示不等待，
 #                             直接取当前已就绪段（mic / cmd / is_final 段始终零等待）
+#   CW_MLX_QUANT_BITS         模型量化位数：0(默认，FP16 不量化)/4/8，其他值加载配置即报错
 #   --- 对齐器后端选择（外挂 GGUF / 原生 MLX / CUDA 原生 PyTorch）---
 #   CW_ALIGNER_BACKEND        对齐器后端：gguf(默认)/mlx/cuda；mlx 为原生 MLX 版
 #                             Qwen3-ForcedAligner（仅 Apple Silicon）；cuda 为
@@ -176,8 +177,9 @@ def _env_mlx_aligner_dtype(key: str, default: Optional[str] = None) -> Optional[
     return normalized
 
 
-def _env_mlx_aligner_bits(key: str, default: int = 4) -> int:
-    """读取 MLX 对齐器量化位数环境变量。
+def _env_mlx_bits(key: str, default: int) -> int:
+    """读取 MLX 量化位数环境变量（ASR 的 CW_MLX_QUANT_BITS 与对齐器的
+    CW_MLX_ALIGNER_BITS 共用这一份解析）。
 
     仅允许 0（FP16/不量化）/4（4-bit）/8（8-bit）；未设置或空字符串时回落
     default；其他值立刻抛 ValueError，避免模型加载后才发现量化配置非法。
@@ -323,6 +325,10 @@ class ServerConfig:
     # 同样本 2231.3s 音频从 72 秒段压到 30 秒段，端到端由 86 倍升到 113 倍实时，
     # 正文字数不降（13338 → 13504），因此该引擎取 min(seg_max_cut, 本值)。
     seg_max_cut_sensevoice_sherpa = 30.0
+    # qwen_asr_mlx 的弹性延长上限（秒），同样取 min(seg_max_cut, 本值)：Mac Studio M1 Max
+    # 上 2231.3s 真实音频对照实测，段长由 60 秒压到 30 秒后 4-bit MLX 对齐器单组件
+    # 由 23.41s 降到 19.90s；配合 Q8 量化与超批按长度排序，端到端 19.9 倍升到 55.4 倍实时。
+    seg_max_cut_qwen_asr_mlx = 30.0
     seg_vad_threshold = 0.15    # VAD 人声概率低于该值视为静音帧（嘈杂多人声下 0.2~0.4 仍可能是弱语音，须收紧）
     seg_min_quiet = 0.4         # 可信断点要求的静音持续时长下限（秒），与 ffmpeg silencedetect 惯例一致
 
@@ -539,6 +545,10 @@ class QwenASRMLXArgs:
     # 长文件首批凑批的最大微等毫秒数；0 表示不等待，直接取当前已就绪段。
     # mic / cmd / is_final 段永不等待，实时麦克风不饿死
     batch_wait_ms = _env_nonneg_int('CW_MLX_BATCH_WAIT_MS', 50)
+    # 权重量化位数：0 = FP16 不量化（默认，零回归）；4 / 8 = 模型加载后用
+    # mlx_qwen3_asr.convert.quantize_model(group_size=64) 原地量化，省显存、提速度，
+    # 实测对比见 docs/reference/models.md
+    quant_bits = _env_mlx_bits('CW_MLX_QUANT_BITS', 0)
     verbose = False
 
 
@@ -581,7 +591,7 @@ class ForceAlignerMLXArgs:
     # 模型来源：HF repo id（首次运行联网下载）或本地模型目录绝对路径
     model = _env_str('CW_MLX_ALIGNER_MODEL', 'Qwen/Qwen3-ForcedAligner-0.6B')
     dtype = _env_mlx_aligner_dtype('CW_MLX_ALIGNER_DTYPE')   # 'float16' / 'bfloat16' / None=库默认
-    bits = _env_mlx_aligner_bits('CW_MLX_ALIGNER_BITS', 4)
+    bits = _env_mlx_bits('CW_MLX_ALIGNER_BITS', 4)
 
 
 class ForceAlignerCUDAArgs:

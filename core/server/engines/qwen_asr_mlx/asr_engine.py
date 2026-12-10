@@ -21,12 +21,16 @@ decode_stream 处理流水线：
 decode_streams（GPU 批解码）绕过 Session.transcribe 的 bs=1 逐段推理，直接驱动
 底层 Qwen3ASRModel：音频塔一次前向跑一批、文本解码器用变长左填充 + 显式
 attention mask 跑一批。数学上与 bs=1 逐条等价（实测 CER 差异 0.00%）。
+段数超过 batch_size 时按音频采样长度升序分组后再切片，让同批长度相近，
+左填充与 encoder 右填充最少；结果按原下标写回，调用方顺序不变。
 
 设计约束（见 docs/archive/research/mlx-qwen-integration-plan.md 评审报告）：
   - mlx / mlx-qwen3-asr 仅 Apple Silicon → 延迟导入，放在 __init__ 内
   - 能力 [ASR, PUNC]，不声明 TIMESTAMPS（段级≠字级，交外挂 Aligner）
   - 初版单段路径不支持 context 续写（已知限制，见 TODOS.md）
   - 模型来源默认 HF repo id，首次运行联网下载（见 README / CLAUDE.md）
+  - 可选 4/8-bit 组量化（MLXEngineConfig.quant_bits），与 MLXForceAligner 同源：
+    加载后 quantize_model(group_size=64) → mx.eval → mx.clear_cache；默认 0 = FP16
 """
 import sys
 from dataclasses import dataclass
@@ -53,6 +57,7 @@ class MLXEngineConfig:
     chunk_size: float = 80.0             # 单段最大音频时长（秒）
     batch_size: int = 16                 # 单次 GPU 批解码段数上限；1 = 纯单段模式
     batch_wait_ms: int = 50              # Worker 凑批最大微等毫秒；0 = 不等待
+    quant_bits: int = 0                  # 权重量化位数：0 = FP16 不量化；4 / 8 = 加载后组量化
     verbose: bool = False
 
 
@@ -143,6 +148,9 @@ class QwenASRMLXEngine(BaseASREngine):
             raise ValueError(f"batch_size 必须 >= 1，当前值: {config.batch_size}")
         if int(config.batch_wait_ms) < 0:
             raise ValueError(f"batch_wait_ms 必须 >= 0，当前值: {config.batch_wait_ms}")
+        # 量化位数同理：加载模型要下载 / 转换数 GB 权重，非法值必须先报错
+        if config.quant_bits not in (0, 4, 8):
+            raise ValueError(f"MLX ASR quant_bits 必须是 0、4 或 8，当前值: {config.quant_bits}")
         # 延迟导入：mlx / mlx-qwen3-asr 仅 Apple Silicon 可用，
         # 绝不能在模块顶层 import，否则污染跨平台打包链。
         try:
@@ -165,7 +173,10 @@ class QwenASRMLXEngine(BaseASREngine):
                 )
             kwargs["dtype"] = getattr(mx, config.dtype)
 
-        logger.info(f"加载 MLX Qwen3-ASR：model={config.model}, dtype={config.dtype or '默认'}")
+        logger.info(
+            f"加载 MLX Qwen3-ASR：model={config.model}, "
+            f"dtype={config.dtype or '默认'}, quant_bits={config.quant_bits}"
+        )
         try:
             self._session = Session(**kwargs)
         except Exception as e:  # noqa: BLE001
@@ -175,11 +186,17 @@ class QwenASRMLXEngine(BaseASREngine):
                 f"\n原始错误：{e}"
             ) from e
 
-        # load_model() 转换权重时会暂存约 4.7GB 缓冲；立即 eval 落图 + 清缓存把它还回去。
         # 假 Session（单测）没有 .model，跳过即可，不影响无 mlx 环境的用例。
-        if getattr(self._session, "model", None) is not None:
+        model = getattr(self._session, "model", None)
+        if model is not None:
             import mlx.core as mx
-            mx.eval(self._session.model.parameters())
+            if config.quant_bits in (4, 8):
+                # 与 MLXForceAligner 同源的组量化：原地替换线性层权重，先量化再 eval 落图
+                from mlx_qwen3_asr.convert import quantize_model
+                quantize_model(model, bits=config.quant_bits, group_size=64)
+            # load_model() 转换权重 / 量化都会暂存缓冲（FP16 约 4.7GB）；
+            # eval 落图 + 清缓存把它还回去。
+            mx.eval(model.parameters())
             mx.clear_cache()
 
     @property
@@ -237,6 +254,7 @@ class QwenASRMLXEngine(BaseASREngine):
 
         单条 / batch_size<=1 / 全部空流时退回 decode_stream，单条路径完全不变。
         任何超 chunk_size 的输入在发起 GPU 计算前就拒绝，不截断、不跳过。
+        段数超过 batch_size 时按音频采样长度升序分组后再切片（见下方注释）。
         """
         if not streams:
             return
@@ -270,6 +288,14 @@ class QwenASRMLXEngine(BaseASREngine):
             return
 
         size = int(self.config.batch_size)
+        if len(indices) > size:
+            # 超批：按音频采样长度升序（稳定排序，等长保持原顺序）分组后再切片。
+            # 音频塔右填充与文本解码器左填充、KV cache 与 token 预算都按批内
+            # 最长者计，长短混批会把整批拖到最长那条的算力与显存上。
+            # 只重排送 GPU 的顺序；结果写回 streams[i]，与批内位置无关。
+            indices = sorted(indices, key=lambda i: len(streams[i].audio_data))
+            batch_contexts = [contexts[i] if contexts is not None else None for i in indices]
+            batch_languages = [languages[i] if languages is not None else None for i in indices]
         for start in range(0, len(indices), size):
             chunk = indices[start:start + size]
             self._decode_batch_mlx(

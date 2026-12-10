@@ -9,7 +9,7 @@
 | `sensevoice_sherpa` | sherpa-onnx / ONNX | ASR、标点、时间戳 | sherpa-onnx C++ 内核高速版 SenseVoice（中/英/粤/日/韩），原生标点与字级时间戳，CPU int8 推理，不支持热词；速度显著快于 `sensevoice` |
 | `fun_asr_nano` | ONNX + GGUF | ASR、标点、热词、时间戳 | GGUF 解码器，需要 llama.cpp 动态库 |
 | `qwen_asr` | ONNX + GGUF | ASR、标点 | Qwen3-ASR 1.7B；时间戳需额外的 Qwen3 ForcedAligner |
-| `qwen_asr_mlx` | Apple MLX | ASR、标点 | 只适用于 Apple Silicon；首次运行可从 Hugging Face 下载模型，或用 `CW_MLX_MODEL` 指向本地模型目录；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=mlx` 切换原生 MLX 版，免 llama.cpp） |
+| `qwen_asr_mlx` | Apple MLX | ASR、标点 | 只适用于 Apple Silicon；首次运行可从 Hugging Face 下载模型，或用 `CW_MLX_MODEL` 指向本地模型目录；可选 4/8-bit 量化（`CW_MLX_QUANT_BITS`）；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=mlx` 切换原生 MLX 版，免 llama.cpp） |
 | `qwen_asr_vllm` | vLLM OpenAI HTTP 侧车 | ASR、标点 | 把批解码投递到独立 `vllm serve` 进程（OpenAI 兼容 HTTP），本服务进程不加载 PyTorch/vLLM；Linux/NVIDIA GPU 推荐；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=cuda` 切换 CUDA 原生 PyTorch 版） |
 
 ## Qwen3-ASR MLX 引擎调优（Apple Silicon）
@@ -20,6 +20,7 @@
 export CW_MODEL_TYPE=qwen_asr_mlx
 export CW_MLX_BATCH_SIZE=16          # 单次 GPU 批解码段数上限；64GB 内存机器可试 32
 export CW_MLX_BATCH_WAIT_MS=50       # 长文件凑批最大微等毫秒数；0 表示不等待
+export CW_MLX_QUANT_BITS=8           # ASR 模型 8-bit 量化（0=FP16 不量化 / 4 / 8，默认 0；实测对比见下文）
 export CW_MAX_INFLIGHT_SEGMENTS=32   # 每任务在途段上限，配合凑批窗口
 export CW_ALIGNER_BACKEND=mlx        # 原生 MLX 对齐器：免 llama.cpp 动态库，1 小时素材对齐器单组件约 37.7s（4-bit；全链路见下文实测对比）
 export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 0.9GB，实测对齐时间戳 start_time 与 FP16 一致）
@@ -29,12 +30,27 @@ export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 
 
 - `CW_MLX_BATCH_SIZE`：单次 GPU 批解码段数上限（默认 16，正整数）；设为 1 退回逐段推理。批解码与逐段数学等价。
 - `CW_MLX_BATCH_WAIT_MS`：长文件首批凑批的最大微等毫秒数（默认 50，非负整数）；mic/命令/is_final 段永不等待。
+- `CW_MLX_QUANT_BITS`：ASR 模型权重量化位数（默认 `0` = FP16 不量化；`4` / `8` = 模型加载后用 `mlx_qwen3_asr.convert.quantize_model`（`group_size=64`）原地组量化，再 `mx.eval` + `mx.clear_cache`；其他值加载配置即报错）。与 `CW_MLX_ALIGNER_BITS` 共用同一套取值规则。
 - `CW_ALIGNER_BACKEND`：文件任务字级时间戳的对齐器后端，`gguf`（默认，外挂 GGUF 对齐器，需 llama.cpp 动态库）或 `mlx`（原生 MLX 版，仅 Apple Silicon）。实测同素材下 4-bit 原生 MLX 版比外挂 GGUF 版快约 3.9 倍。
 - `CW_MLX_ALIGNER_MODEL`：MLX 对齐器模型来源（默认 `Qwen/Qwen3-ForcedAligner-0.6B`，HF repo id 或本地目录）。
 - `CW_MLX_ALIGNER_DTYPE`：MLX 对齐器权重 dtype（`float16`/`bfloat16`，空为库默认）。
 - `CW_MLX_ALIGNER_BITS`：MLX 对齐器量化位数（默认 `4`；`8` 更高精度；`0` 为 FP16 不量化）。
 
 选择 `CW_ALIGNER_BACKEND=mlx` 时不再需要 llama.cpp 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产；`deploy/update.sh` 的 llama 预检也会相应跳过。与 CUDA 对齐器一样，原生 MLX 对齐器也会按当前分段音频时长裁剪越界时间戳（对齐器分类头不受输入分段时长约束），防止跨段正文交错污染。
+
+### Qwen3-ASR MLX 量化与切段实测（Mac Studio M1 Max）
+
+口径：Mac Studio M1 Max，`BV14Fh86CEew.m4a`，2231.3 秒（约 37 分钟）真实音频；实时倍率 = 音频时长 ÷ 端到端耗时。「字差异率」是该行正文相对 FP16 行的差异占比。
+
+| 配置 | 端到端耗时 | 实时倍率 | 峰值内存 | 字差异率 |
+| --- | --- | --- | --- | --- |
+| FP16，60 秒切段，不排序 | 112.07s | 19.9× | 17.8 GB | 基准 |
+| Q8，30 秒切段，超批按长度排序 | 40.31s | 55.4× | 9.0 GB | 0.06% |
+| Q4，30 秒切段，超批按长度排序 | 43.00s | 51.9× | 7.9 GB | 0.70% |
+
+- 后两行相对第一行同时改变了量化位数、切段上限与超批排序三项，19.9× → 55.4× 是三项合计的收益，不能归到单独一项。切段上限单独量到的贡献：段长 60 秒改 30 秒后，4-bit MLX ForcedAligner 单组件由 23.41s 降到 19.90s。
+- 推荐生产实例设 `CW_MLX_QUANT_BITS=8`：三行里最快，字差异率 0.06%；`4` 比 `8` 再省约 1.1 GB 内存，但略慢且字差异率升到 0.70%。不设则保持 FP16，行为与之前一致。
+- 超批排序与 30 秒切段上限都不需要配置：段数超过 `CW_MLX_BATCH_SIZE` 时，`decode_streams` 自动按音频长度升序分组后按 `CW_MLX_BATCH_SIZE` 切片，同批长度相近，左填充与 encoder padding 最少，结果仍按原位置写回；不超过时单批直跑，行为与之前一致。切段上限见下文「首次选择」一节。
 
 ## Qwen3-ASR vLLM 侧车 + CUDA 对齐器（Linux / NVIDIA GPU）
 
@@ -100,7 +116,7 @@ export CW_CUDA_ALIGNER_DEVICE=cuda:0             # torch device
 
 追求识别速度的多语种部署推荐 `sensevoice_sherpa`：sherpa-onnx C++ 内核直接加载官方 int8 模型，中/英/粤/日/韩 5 语种均原生输出标点与字级 CTC 时间戳，不需要外置 Punct-CT-Transformer 与强制对齐器。**模型版本锁定官方原版 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17`，切勿使用 2025-09-09 的无标点粤语微调版**（该版本缺失标点与 ITN，会破坏输出契约）。语言由 `CW_SENSEVOICE_SHERPA_LANGUAGE` 在启动期绑定（默认 `auto`，允许 `zh`/`en`/`ja`/`ko`/`yue`）；线程数用 `CW_SENSEVOICE_SHERPA_THREADS` 调整（默认 4）。
 
-`sensevoice_sherpa` 的文件任务切点弹性延长上限按引擎取值：取 `min(seg_max_cut, 30)` 秒（`config_server.py::ServerConfig.seg_max_cut_sensevoice_sherpa = 30.0`），其余引擎维持全局 `seg_max_cut`（默认 72 秒）。原因是 SenseVoice 识别长段的成本超线性上涨——同样本（2231.3s 音频，4 Worker × 2 线程）把上限从 72 秒压到 30 秒，端到端由 86 倍实时升到 113 倍，正文字数不降（13338 → 13504）。取值逻辑见 `core/server/segmenter.py::effective_max_cut`。
+`sensevoice_sherpa` 与 `qwen_asr_mlx` 的文件任务切点弹性延长上限按引擎取值：取 `min(seg_max_cut, 30)` 秒（`config_server.py::ServerConfig.seg_max_cut_sensevoice_sherpa` 与 `seg_max_cut_qwen_asr_mlx`，均为 `30.0`），其余引擎维持全局 `seg_max_cut`（默认 72 秒）。SenseVoice 的原因是长段识别成本超线性上涨——同样本（2231.3s 音频，4 Worker × 2 线程）把上限从 72 秒压到 30 秒，端到端由 86 倍实时升到 113 倍，正文字数不降（13338 → 13504）。`qwen_asr_mlx` 的原因是 30 秒段更短更均匀：Mac Studio M1 Max 上 4-bit MLX 对齐器单组件由 23.41s 降到 19.90s，配合量化与超批排序端到端由 19.9 倍升到 55.4 倍实时（见上文「Qwen3-ASR MLX 量化与切段实测」）。取值逻辑见 `core/server/segmenter.py::effective_max_cut`。
 
 如需原生标点和热词支持，可选择 `sensevoice`。Fun-ASR-Nano 和 Qwen3-ASR 使用 GGUF 解码器或对齐器，除模型文件外还要准备与当前代码版本匹配的 llama.cpp 动态库。MLX 后端仅适用于 Apple Silicon。
 
