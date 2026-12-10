@@ -75,7 +75,7 @@ case "$model_type" in
             printf 'CW_ALIGNER_BACKEND=mlx：原生 MLX 对齐器不依赖 llama.cpp，跳过 llama 预检\n'
         elif [[ "$model_type" == "qwen_asr_vllm" && "$aligner_backend" == "cuda" ]]; then
             printf 'CW_ALIGNER_BACKEND=cuda：CUDA 对齐器不依赖 llama.cpp，跳过 llama 预检\n'
-        elif [[ "$aligner_backend" == "interpolate" ]]; then
+        elif [[ ( "$model_type" == "qwen_asr_mlx" || "$model_type" == "qwen_asr_vllm" ) && "$aligner_backend" == "interpolate" ]]; then
             printf 'CW_ALIGNER_BACKEND=interpolate：插值对齐器不依赖 llama.cpp，跳过 llama 预检\n'
         else
         llama_build_info_path="core/server/engines/llama_build_info.py"

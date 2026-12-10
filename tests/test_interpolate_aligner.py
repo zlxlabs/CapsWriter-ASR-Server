@@ -9,8 +9,8 @@
 2. EngineFactory.create_align_engine 在 aligner_backend='interpolate' 时返回
    InterpolateAligner，且不触发任何模型加载或推理第三方导入。
 3. InterpolateAligner.align 契约：逐字切分（"".join(tokens)==text）、长度相等、
-   时间戳单调非降且落在 [offset_sec, offset_sec+段长]、空文本/纯空白返回空 items、
-   0 长度音频退化为 offset_sec 零时长、cleanup 幂等。
+   时间戳单调非降且落在 [offset_sec, offset_sec+段长]、空串返回空 items、
+   非空纯空白也逐字符保留、0 长度音频退化为 offset_sec 零时长、cleanup 幂等。
 4. 与 TaskPipeline._fill_segment 联调：tokens/timestamps 长度与逐字拼接契约。
 """
 from __future__ import annotations
@@ -153,11 +153,24 @@ def test_align_applies_offset_sec():
     assert res.items[-1].end_time == 14.5
 
 
-@pytest.mark.parametrize("text", ["", "   ", "\n\t "])
-def test_align_empty_text_returns_empty_items(text):
+def test_align_empty_text_returns_empty_items():
+    """仅空串返回空 items（空串无字符可切）。"""
     aligner = InterpolateAligner()
-    res = aligner.align(np.zeros(TWO_SECONDS, dtype=np.float32), text)
+    res = aligner.align(np.zeros(TWO_SECONDS, dtype=np.float32), "")
     assert res.items == []
+
+
+@pytest.mark.parametrize("text", ["   ", "\n\t ", " a "])
+@pytest.mark.parametrize("offset_sec", [0.0, 4.5])
+def test_align_whitespace_text_keeps_every_char(text, offset_sec):
+    """非空纯空白也逐字符插值：不许因 strip() 为空而静默丢弃字符。"""
+    aligner = InterpolateAligner()
+    res = aligner.align(
+        np.zeros(TWO_SECONDS, dtype=np.float32), text, offset_sec=offset_sec
+    )
+    _assert_contract(res, text, offset_sec, 2.0)
+    assert [it.text for it in res.items] == list(text)
+    assert "".join(it.text for it in res.items) == text
 
 
 @pytest.mark.parametrize("audio", [None, np.zeros(0, dtype=np.float32)])

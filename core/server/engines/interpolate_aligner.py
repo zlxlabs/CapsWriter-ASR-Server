@@ -8,10 +8,11 @@
 
 契约（与 MLX / CUDA 推理后端对外输出结构完全一致）：
 
-  - ``"".join(it.text for it in res.items) == text``：按字符切分，标点与空格原样保留，
-    不剥字、不重排，下游 ``"".join(tokens) == text_accu`` 校验逐字成立。
+  - ``"".join(it.text for it in res.items) == text``：按字符切分，标点、空格与原样保留的
+    纯空白也在内，不剥字、不重排，下游 ``"".join(tokens) == text_accu`` 校验逐字成立。
   - ``len(res.items) == len(text)``：每个字符一项，与 timestamps 长度天然相等。
   - 时间戳单调非降，且全部落在 ``[offset_sec, offset_sec + 本段音频时长]`` 内。
+  - 只有空串返回空 items；非空文本（含纯空白）一律逐字符插值，绝不静默丢弃字符。
 
 精度：≤30s 段内线性插值，字级时间误差约 ±1~2s；每个切点都按本段实际音频重新
 计算，误差不跨段累积漂移（切点归零）。需要字级精度的场景请用 gguf/mlx/cuda。
@@ -46,10 +47,13 @@ class InterpolateAligner(BaseAlignEngine):
     ) -> ForcedAlignResult:
         """按字符线性分配段内时间戳，返回与推理后端同构的 ForcedAlignResult。
 
+        仅空串返回空 items；非空文本（包括纯空白）逐字符插值，保证
+        ``"".join(tokens) == text`` 逐字成立，不静默丢弃字符。
+
         language / kwargs 仅为保持与 BaseAlignEngine 子类签名一致：插值不依赖
         语种，也不读额外参数。
         """
-        if not text or not text.strip():
+        if not text:
             return ForcedAlignResult(items=[])
 
         # 本段音频时长；audio 缺失或长度为 0 时时长按 0 处理，所有时间戳即 offset_sec

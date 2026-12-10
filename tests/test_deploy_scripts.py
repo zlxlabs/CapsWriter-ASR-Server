@@ -443,6 +443,40 @@ def test_interpolate_aligner_skips_llama_preflight(
     ]
 
 
+def test_interpolate_skip_is_scoped_to_models_without_llama_dependency(
+    deployment_clone, tmp_path
+):
+    """跳过预检只对不依赖 llama 的模型生效：qwen_asr 的 ASR 本体仍必须预检。
+
+    同一份克隆上先后两次升级：qwen_asr（ASR 本体走 llama.cpp）选 interpolate
+    也得因缺 llama 库而停下；只有 qwen_asr_vllm（侧车不链 llama.cpp）才跳过。
+    """
+    bin_dir = prepare_fake_tools(tmp_path)
+    blocked_env = update_environment(tmp_path, bin_dir, 6017)
+    blocked_env["CW_MODEL_TYPE"] = "qwen_asr"
+    blocked_env["DEPLOY_TEST_UNAME"] = "Linux"
+    blocked_env["CW_ALIGNER_BACKEND"] = "interpolate"
+
+    blocked = run_update(deployment_clone, blocked_env)
+
+    assert blocked.returncode != 0, blocked.stdout
+    assert "llama 预检失败" in blocked.stderr
+    assert "跳过 llama 预检" not in blocked.stdout
+    assert not (tmp_path / "pm2-argv.log").exists()
+    assert not (tmp_path / "python-argv.log").exists()
+
+    git_sha = run_git("-C", deployment_clone, "rev-parse", "--short", "main").stdout.strip()
+    with HealthService(200, {"status": "ok", "git_sha": git_sha}) as health:
+        env = update_environment(tmp_path, bin_dir, health.port)
+        env["CW_MODEL_TYPE"] = "qwen_asr_vllm"
+        env["DEPLOY_TEST_UNAME"] = "Linux"
+        env["CW_ALIGNER_BACKEND"] = "interpolate"
+        skipped = run_update(deployment_clone, env)
+    assert skipped.returncode == 0, skipped.stderr
+    assert "CW_ALIGNER_BACKEND=interpolate" in skipped.stdout
+    assert "跳过 llama 预检" in skipped.stdout
+
+
 def test_old_ref_without_build_info_skips_llama_preflight(deployment_clone, tmp_path):
     bin_dir = prepare_fake_tools(tmp_path)
     git_sha = run_git("-C", deployment_clone, "rev-parse", "--short", "old").stdout.strip()
