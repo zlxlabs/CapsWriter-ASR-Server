@@ -581,8 +581,11 @@ def test_decode_streams_respects_per_sample_token_budget(fake_mlx_batch):
 
 
 def test_decode_streams_rejects_over_chunk_size_before_any_gpu_work(fake_mlx_batch):
-    """超 chunk_size 必须在任何 GPU 计算之前拒绝，且批内不留脏状态。"""
-    engine = _batch_engine(fake_mlx_batch, batch_size=4, chunk_size=80.0)
+    """超 chunk_size 必须在任何 GPU 计算之前拒绝，且批内不留脏状态。
+
+    3 条流 > batch_size=2：走的是超批排序分批路径，校验仍先于排序与分批。
+    """
+    engine = _batch_engine(fake_mlx_batch, batch_size=2, chunk_size=80.0)
     streams = [_stream(engine, 1.0, sid=0), _stream(engine, 100.0, sid=1),
                _stream(engine, 2.0, sid=2)]
     with pytest.raises(ValueError, match=r"100\.000s.*80\.000s"):
