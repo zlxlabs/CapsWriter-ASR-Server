@@ -519,7 +519,7 @@ def test_state_lifecycle_drops_merger_entries():
     recorder = RecordingMerger()
     state.reorder_merger = recorder
     begin_task(state, KEY)
-    transition_terminal(state, KEY, "FAILED")
+    transition_terminal(state, KEY, "FAILED", code="inference_failed")
     assert recorder.dropped == [KEY, KEY]
 
 
