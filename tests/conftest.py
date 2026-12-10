@@ -86,6 +86,25 @@ def _capture_nonpropagating_repo_loggers(caplog):
         logger.removeHandler(forwarder)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_task_ledger(tmp_path_factory, monkeypatch):
+    """台账默认关闭并指向临时文件：既有测试不得污染仓库 logs/tasks.jsonl。
+
+    台账测试自己再 configure_task_ledger 打开；这里的 autouse 先把环境变量
+    钉死，覆盖调用方 shell 里残留的 CW_TASK_LEDGER_*。
+    """
+    from core.server.task_ledger import reset_task_ledger
+
+    monkeypatch.setenv("CW_TASK_LEDGER_ENABLED", "0")
+    monkeypatch.setenv(
+        "CW_TASK_LEDGER_PATH",
+        str(tmp_path_factory.mktemp("task-ledger") / "tasks.jsonl"),
+    )
+    reset_task_ledger()
+    yield
+    reset_task_ledger()
+
+
 class FakeResult:
     """模拟 mlx_qwen3_asr Session.transcribe 的返回对象。"""
     def __init__(self, text="你好世界。", language="Chinese", segments=None):

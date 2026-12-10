@@ -258,12 +258,10 @@ class ReorderMerger:
 
         result.is_final = True
 
-        # 打印统计
-        process_time = result.time_complete - result.time_submit
-        rtf = process_time / result.duration if result.duration > 0 else 0
-        logger.info(
-            f"任务完成: {cur.task_id[:8]}, 时长={result.duration:.2f}s, "
-            f"耗时={process_time:.3f}s, RTF={rtf:.3f}"
+        # 任务级耗时与 RTF 只在主进程台账收口（tasks.jsonl / task_end），
+        # 这里的 time_complete - time_submit 混入了排队与合并，不再单打日志。
+        logger.debug(
+            f"任务收尾完成: {cur.task_id[:8]}, 时长={result.duration:.2f}s"
         )
 
     def _snapshot(self, result: Result, seq_no: int, *, is_final: bool) -> Result:

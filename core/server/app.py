@@ -147,6 +147,10 @@ class CapsWriterServer:
             # 拉起识别子进程
             self.process_manager.start()
 
+            # worker 就绪后写节点启动快照；台账初始化失败只降级，不阻断启动
+            from .task_ledger import emit_node_start
+            emit_node_start(self)
+
             # 装配 HTTP listener：显式启用后任何初始化错误都 fail fast 非零退出，不退回 disabled
             http_settings = resolve_http_settings()
             if http_settings is not None:

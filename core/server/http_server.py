@@ -49,6 +49,12 @@ from core.server.http_store import (
 
 logger = logging.getLogger("server")
 
+# begin_task 之前就拒绝的原因：这些请求从未受理，只进台账的 rejected 行。
+# 上传/提交阶段的 HttpStoreError 同属未受理；读取类与鉴权失败不记台账。
+_REJECTED_LEDGER_CODES = frozenset({
+    "server_busy", "io_overloaded", "body_overloaded", "inference_unavailable",
+})
+
 SOURCE_CLEANUP_INTERVAL_SECONDS = 60 * 60
 
 
@@ -356,12 +362,15 @@ class HttpServer:
             request_id = uuid.uuid4().hex
             request["request_id"] = request_id
             if self._handler_slots.locked():
+                self._ledger_rejected(request, "server_busy")
                 return self._error_response(429, "server_busy", "HTTP handler 名额已满", request_id)
             await self._handler_slots.acquire()
             try:
                 try:
                     return await handler(request)
                 except HttpStoreError as exc:
+                    if self._is_admission_rejection(request, exc.code):
+                        self._ledger_rejected(request, exc.code)
                     return self._error_response(
                         exc.status, exc.code, exc.message, request_id,
                         exc.confirmed_offset, exc.error_code,
@@ -379,6 +388,30 @@ class HttpServer:
                 self._handler_slots.release()
 
         return wrapped
+
+    @staticmethod
+    def _is_admission_rejection(request, code: str) -> bool:
+        """是否属于 begin_task 之前的准入/受理拒绝（读取与鉴权失败不算）。"""
+        if code in _REJECTED_LEDGER_CODES:
+            return True
+        path = request.path
+        if request.method == "POST" and path == "/v1/uploads":
+            return True
+        return request.method == "POST" and path.endswith("/commit")
+
+    @staticmethod
+    def _ledger_rejected(request, code: str) -> None:
+        """未受理请求的台账行；写入失败由台账模块吞掉，不影响错误响应。"""
+        from core.server.task_ledger import emit_rejected
+
+        upload_id = request.match_info.get("upload_id", "")
+        emit_rejected(
+            owner_kind="http",
+            owner=upload_id,
+            task_id="",
+            code=code,
+            source="file",
+        )
 
     def _mark_fatal(self, exc: BaseException) -> None:
         if self.fatal is None:

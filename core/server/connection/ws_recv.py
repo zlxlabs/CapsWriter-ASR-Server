@@ -25,6 +25,7 @@ from ..state import (
     count_active_tasks,
     ensure_server_runtime,
     make_task_key,
+    note_audio_received,
     note_ws_progress,
     register_segment_submission,
     set_ws_phase,
@@ -44,6 +45,7 @@ from .segmenter import get_cut_finder
 from .audio_decoder import AudioDecodeError, AudioDecoder
 from .. import logger
 from .ws_send import queue_error_and_close
+from ..task_ledger import emit_rejected
 
 
 # 麦克风接收状态指示器
@@ -168,7 +170,7 @@ async def _acquire_segment_slot(state, key, websocket) -> bool:
             if acquire.done() and acquire.result():
                 semaphore.release()
             if closed in done:
-                transition_terminal(state, key, 'FAILED')
+                transition_terminal(state, key, 'FAILED', code='client_disconnected')
             return False
         return True
     finally:
@@ -283,6 +285,10 @@ async def _submit_final_audio(websocket, msg, cache, app, socket_id: str) -> boo
         msg, cache, app.state.queue_in, socket_id, app.state, is_final=True
     ):
         return False
+    # 末帧已收齐：之后的耗时属于推理尾延迟，不再计入接收时长
+    note_audio_received(
+        app.state, make_task_key('ws', msg.task_id, socket_id), source=msg.source
+    )
     segment = cache.final_segment(msg.seg_overlap)
     key = make_task_key('ws', msg.task_id, socket_id)
     if not await _acquire_segment_slot(
@@ -551,6 +557,12 @@ async def ws_recv(websocket, app) -> None:
             except Exception as e:
                 logger.warning(f"客户端 {socket_id} 发送坏请求: {type(e).__name__}: {e}")
                 active = state.connection_tasks.get(socket_id)
+                # 首帧就坏掉：任务尚未登记，记一条准入拒绝而不是终态
+                if active is None and task_id:
+                    emit_rejected(
+                        owner_kind='ws', owner=socket_id, task_id=task_id,
+                        code='bad_request',
+                    )
                 if active:
                     await _cancel_audio_cache(cache)
                     transition_terminal(state, active, 'FAILED', code='bad_request')
@@ -599,6 +611,10 @@ async def ws_recv(websocket, app) -> None:
                     logger.error("WS 准入被拒：共享预算的 DB 侧计数不可用（HTTP 正在停机）：%s", exc)
                     raise
                 if not accepted:
+                    emit_rejected(
+                        owner_kind='ws', owner=socket_id, task_id=msg.task_id,
+                        code='overloaded', source=msg.source,
+                    )
                     await queue_error_and_close(
                         state, websocket, socket_id, msg.task_id, 'overloaded',
                         f"服务端活动任务已达上限 {Config.max_tasks}", True,
@@ -696,7 +712,7 @@ async def ws_recv(websocket, app) -> None:
             sockets_id.remove(socket_id)
         active = state.connection_tasks.get(socket_id)
         if active:
-            transition_terminal(state, active, 'FAILED')
+            transition_terminal(state, active, 'FAILED', code='client_disconnected')
         for key in [key for key in state.tasks if key[0] == 'ws' and key[1] == socket_id]:
             state.tasks.pop(key, None)
             state.pending_segments.pop(key, None)

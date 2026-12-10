@@ -37,6 +37,28 @@ def _normalize_display(text: str) -> str:
     return re.sub(r'\s+', ' ', text.replace('@@', '').strip())
 
 
+def _assign_batch_infer(segments: List[SegmentResult], pending: List[tuple],
+                         batch_infer_s: float) -> None:
+    """把整批纯推理耗时分摊到各非空段，分摊之和严格等于 batch_infer_s。
+
+    按各段 duration_delta 占比分摊；总增量 <= 0（例如重叠恰好吃掉全部时长）
+    时按非空段数均摊。空段不在 pending 中，infer_s 保持 None。
+    """
+    weights = [max(segments[index].duration_delta, 0.0) for index, _, _ in pending]
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        weights = [1.0] * len(pending)
+        total_weight = float(len(pending))
+    consumed = 0.0
+    for position, (index, _, _) in enumerate(pending):
+        if position == len(pending) - 1:
+            share = batch_infer_s - consumed
+        else:
+            share = batch_infer_s * weights[position] / total_weight
+            consumed += share
+        segments[index].infer_s = share
+
+
 def make_failed_segment(task: Task, exc: BaseException) -> SegmentResult:
     """构造单段推理失败的 SegmentResult（error_code='inference_failed'）。
 
@@ -156,17 +178,19 @@ class TaskPipeline:
             owner_kind=task.owner_kind,
         )
 
-        # 空音频或极短音频，跳过推理直接返回
+        # 空音频或极短音频，跳过推理直接返回（纯推理耗时无从计量，保持 None）
         if samples is None:
             segment.skipped_empty = True
             segment.time_complete = time.time()
             segment.is_final = task.is_final
             return segment
 
-        # 2. 执行识别推理
+        # 2. 执行识别推理：infer_s 只计纯推理，不用墙钟 time_complete 差值冒充
         stream = self.recognizer.create_stream()
         stream.accept_waveform(task.samplerate, samples)
+        infer_started = time.monotonic()
         self.recognizer.decode_stream(stream, context=task.context, language=task.language)
+        segment.infer_s = time.monotonic() - infer_started
         segment.time_complete = time.time()
 
         # 3. 读取引擎文本；对齐门控与字段回填与批路径同源
@@ -228,12 +252,17 @@ class TaskPipeline:
             stream.accept_waveform(task.samplerate, samples)
             streams.append(stream)
 
+        # 一批只计一次纯推理耗时，再按各段 duration_delta 占比分摊
+        # （总增量 <= 0 时按非空段数均摊），分摊之和等于整批耗时
+        infer_started = time.monotonic()
         self.recognizer.decode_streams(
             streams,
             contexts=[task.context for _, task, _ in pending],
             languages=[task.language for _, task, _ in pending],
         )
+        batch_infer_s = time.monotonic() - infer_started
         completed_at = time.time()
+        _assign_batch_infer(segments, pending, batch_infer_s)
 
         for (index, task, samples), stream in zip(pending, streams):
             segments[index].time_complete = completed_at
@@ -409,13 +438,8 @@ class TaskPipeline:
 
         result.is_final = True
 
-        # 打印统计
-        process_time = result.time_complete - task.time_submit
-        rtf = process_time / result.duration if result.duration > 0 else 0
-        logger.info(
-            f"任务完成: {task.task_id[:8]}, 时长={result.duration:.2f}s, "
-            f"耗时={process_time:.3f}s, RTF={rtf:.3f}"
-        )
+        # 任务级统计统一由主进程台账（task_end / tasks.jsonl）收口，
+        # 这里的墙钟差值与 RTF 口径已废弃，不再另打一条「任务完成」。
 
         return result
 
