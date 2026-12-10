@@ -31,7 +31,7 @@ export CW_MLX_ALIGNER_BITS=4         # 对齐器 4-bit 量化（峰值显存约 
 - `CW_MLX_BATCH_SIZE`：单次 GPU 批解码段数上限（默认 16，正整数）；设为 1 退回逐段推理。批解码与逐段数学等价。
 - `CW_MLX_BATCH_WAIT_MS`：长文件首批凑批的最大微等毫秒数（默认 50，非负整数）；mic/命令/is_final 段永不等待。
 - `CW_MLX_QUANT_BITS`：ASR 模型权重量化位数（默认 `0` = FP16 不量化；`4` / `8` = 模型加载后用 `mlx_qwen3_asr.convert.quantize_model`（`group_size=64`）原地组量化，再 `mx.eval` + `mx.clear_cache`；其他值加载配置即报错）。与 `CW_MLX_ALIGNER_BITS` 共用同一套取值规则。
-- `CW_ALIGNER_BACKEND`：文件任务字级时间戳的对齐器后端，`gguf`（默认，外挂 GGUF 对齐器，需 llama.cpp 动态库）或 `mlx`（原生 MLX 版，仅 Apple Silicon）。实测同素材下 4-bit 原生 MLX 版比外挂 GGUF 版快约 3.9 倍。
+- `CW_ALIGNER_BACKEND`：文件任务字级时间戳的对齐器后端，`gguf`（默认，外挂 GGUF 对齐器，需 llama.cpp 动态库）、`mlx`（原生 MLX 版，仅 Apple Silicon）、`cuda`（CUDA 原生 PyTorch 版，NVIDIA GPU）或 `interpolate`（零推理开销的段内线性插值，见下文专节）。实测同素材下 4-bit 原生 MLX 版比外挂 GGUF 版快约 3.9 倍。
 - `CW_MLX_ALIGNER_MODEL`：MLX 对齐器模型来源（默认 `Qwen/Qwen3-ForcedAligner-0.6B`，HF repo id 或本地目录）。
 - `CW_MLX_ALIGNER_DTYPE`：MLX 对齐器权重 dtype（`float16`/`bfloat16`，空为库默认）。
 - `CW_MLX_ALIGNER_BITS`：MLX 对齐器量化位数（默认 `4`；`8` 更高精度；`0` 为 FP16 不量化）。
@@ -99,6 +99,22 @@ export CW_CUDA_ALIGNER_DEVICE=cuda:0             # torch device
 - 对齐器与 `vllm serve` 同卡共存（RTX 3060 12GB）：单组件估算为 `vllm serve`（`c=16`）约 6.10 GiB、CUDA 对齐器（`bs=1`）新增约 1.83 GiB；1 小时真实全链路实测静默显存 6.78 GiB、压测峰值 **9.41 GiB / 12 GiB**（零 OOM，余量约 2.6 GiB）。早先「约 7.9 GiB」是单组件相加估算，不是全链路峰值。
 - **段级时间戳裁剪**：Qwen3-ForcedAligner 用 5000 类（0..400s，80ms 步长）分类头预测时间戳，不受输入分段音频时长约束；密集/重复文本下底层会吐出远超分段时长的时间戳。CUDA 与 MLX 对齐器都会先把时间戳硬裁进当前分段音频时长 `[0, 段长]` 再叠加段偏移，确保段级输出严格落在段内，防止越界时间戳在 overlap 归并时把本段文字交错插入后续段正文。
 - `deploy/update.sh`：`CW_ALIGNER_BACKEND` 规范化后为 `cuda` 时跳过 llama 预检（CUDA 对齐器不链 llama.cpp，不再需要 llama 动态库与 `models/Qwen3-ForcedAligner/` 下的 GGUF/ONNX 资产）。
+
+## 段内线性插值对齐后端（`CW_ALIGNER_BACKEND=interpolate`）
+
+只对段落级时间定位有需求的下游（例如把 `tokens`/`timestamps` 聚合成 80~300 字的
+大段落、再按段落切字幕或生成索引），可以完全跳过 ForcedAligner 推理：
+
+```bash
+export CW_ALIGNER_BACKEND=interpolate   # 段内线性插值对齐器：无模型、无 GPU、无 llama.cpp
+```
+
+- **实现**：`core/server/engines/interpolate_aligner.py::InterpolateAligner`。按字符切分正文，把 `[0, 本段音频时长]` 均分给每个字符，再叠加段偏移 `offset_sec`；不加载任何模型，构造与 `cleanup()` 都是轻量/幂等操作。
+- **契约与推理后端完全一致**：`len(tokens) == len(timestamps)` 且 `"".join(tokens) == text_accu`（标点与空格逐字保留），时间戳单调非降且全部落在 `[offset_sec, offset_sec + 本段音频时长]` 内。下游无需区分后端。
+- **精度**：≤30s 段内线性插值，字级时间误差约 ±1~2s。每个切点都按本段实际音频重新计算，误差不跨段累积漂移（切点归零）。需要字级精度的场景仍应用 `gguf`/`mlx`/`cuda`。
+- **代价**：串行对齐不再是瓶颈。以 Mac Studio 30s 切段 + Q8 为例，37 分钟音频端到端 88.6s 中约 22s 花在 ForcedAligner 上，切到 `interpolate` 后这部分归零。
+- **部署**：`deploy/update.sh` 对该值跳过 llama.cpp 预检（不依赖 llama 动态库与 `models/Qwen3-ForcedAligner/` 资产）。注意 `qwen_asr` / `fun_asr_nano` 的 **ASR 本体**仍依赖 llama.cpp，其预检不受本开关影响。
+- **兼容**：默认仍为 `gguf`，不设该变量时行为与之前完全一致。
 
 ## 1 小时端到端实测对比
 
