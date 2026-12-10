@@ -170,6 +170,13 @@ class TaskLifecycle:
     encoding: str = 'v1'
     encoding_set: bool = False
     error_code: str | None = None
+    # 台账口径（全部在主进程内用 time.monotonic 维护，缺失时台账写 null）：
+    # source 是音频来源（mic/file），recv_done_at 是收齐末帧的时刻，
+    # infer_s / infer_segments 是各段 worker 纯推理耗时之和与计数。
+    source: str | None = None
+    recv_done_at: float | None = None
+    infer_s: float | None = None
+    infer_segments: int = 0
 
 
 if TYPE_CHECKING:
@@ -342,7 +349,12 @@ def begin_task(state, key: TaskKey, max_inflight_segments: int = 4) -> None:
         raise ValueError(f'未知任务归属类型: {owner_kind!r}')
     if owner_kind == 'ws':
         previous = state.connection_tasks.get(owner_id)
-        if previous is not None:
+        # 同一连接重开任务会直接丢掉旧记录：旧任务若尚未终态，必须先补
+        # 一条台账，否则「每个 begin_task 恰好一条台账」在覆盖路径上丢失。
+        # 这里不走 transition_terminal：HTTP owner 释放路径有独立的位置表
+        # 约束，覆盖只发生在 WS 连接内，不释放 HTTP owner。
+        if previous is not None and previous != key:
+            _ledger_superseded(state, previous)
             state.tasks.pop(previous, None)
     state.tasks[key] = TaskLifecycle(
         segment_slots=asyncio.Semaphore(max_inflight_segments)
@@ -375,7 +387,12 @@ def set_task_draining(state, key: TaskKey) -> bool:
 
 
 def transition_terminal(state, key: TaskKey, status: str, code: str | None = None) -> bool:
-    """集中完成任务唯一终态转移；已终态或未知任务不重复转移。"""
+    """集中完成任务唯一终态转移；已终态或未知任务不重复转移。
+
+    已受理任务的台账唯一写端：每次真正转移恰好写一条。``FAILED`` 必须
+    携带非空错误码（显式 code 或任务记录上已有的 error_code），否则直接抛
+    ``ValueError`` 且不改变任务状态。
+    """
     if status not in {'DONE', 'FAILED'}:
         raise ValueError(f'非法任务终态: {status}')
     if key[0] not in OWNER_KINDS:
@@ -385,8 +402,13 @@ def transition_terminal(state, key: TaskKey, status: str, code: str | None = Non
     record = state.tasks.get(key)
     if record is None or record.status in {'DONE', 'FAILED'}:
         return False
+    resolved_code = code or record.error_code
+    if status == 'FAILED' and not resolved_code:
+        raise ValueError(
+            f'FAILED 终态必须携带非空 code: task={key[2]} owner={key[1]}'
+        )
     record.status = status
-    record.error_code = code or record.error_code
+    record.error_code = resolved_code
     record.terminal_event.set()
     record.segment_slots = None
     if key[0] == 'ws':
@@ -401,16 +423,113 @@ def transition_terminal(state, key: TaskKey, status: str, code: str | None = Non
     merger = getattr(state, 'reorder_merger', None)
     if merger is not None:
         merger.drop_task(key)
+    ledger_record = _task_ledger_record(state, key, record)
     from . import logger
-    logger.info(
-        f"task_end owner_kind={key[0]} owner={key[1]} task={key[2]} "
-        f"status={'done' if status == 'DONE' else 'failed'} "
-        f"code={record.error_code or '-'} "
-        f"duration_s={record.samples_total / 16000:.3f} "
-        f"elapsed_s={time.monotonic() - record.started_at:.3f} "
-        f"segments={record.segments} encoding={record.encoding}"
-    )
+    logger.info(_task_end_message(ledger_record))
+    from .task_ledger import emit_task
+    emit_task(ledger_record)
     return True
+
+
+def _ledger_superseded(state, key: TaskKey) -> None:
+    """被同连接新任务覆盖的旧任务：就地标终态并补唯一一条台账。
+
+    只处理尚未终态的记录；已终态的记录早先已经写过台账，不重复写。
+    """
+    record = state.tasks.get(key)
+    if record is None or record.status in {'DONE', 'FAILED'}:
+        return
+    record.status = 'FAILED'
+    record.error_code = 'superseded'
+    record.terminal_event.set()
+    record.segment_slots = None
+    state.pending_segments.pop(key, None)
+    merger = getattr(state, 'reorder_merger', None)
+    if merger is not None:
+        merger.drop_task(key)
+    ledger_record = _task_ledger_record(state, key, record)
+    from . import logger
+    logger.info(_task_end_message(ledger_record))
+    from .task_ledger import emit_task
+    emit_task(ledger_record)
+
+
+def note_audio_received(state, key: TaskKey, source: str) -> None:
+    """登记音频已收齐：来源与收齐时刻各只写一次（重复末帧不覆盖）。"""
+    record = state.tasks.get(key)
+    if record is None or record.status in {'DONE', 'FAILED'}:
+        return
+    if record.source is None:
+        record.source = source
+    if record.recv_done_at is None:
+        record.recv_done_at = time.monotonic()
+
+
+def note_segment_infer(state, key: TaskKey, infer_s: float | None) -> None:
+    """累加一段 worker 回传的纯推理耗时；None（空段/未计时）不计入。"""
+    if infer_s is None:
+        return
+    record = state.tasks.get(key)
+    if record is None:
+        return
+    record.infer_s = infer_s if record.infer_s is None else record.infer_s + infer_s
+    record.infer_segments += 1
+
+
+def _seconds(value: float | None) -> float | None:
+    """耗时口径：缺失保持 None（台账写 JSON null），有值时截到毫秒。"""
+    if value is None:
+        return None
+    return round(value, 6)
+
+
+def _task_ledger_record(state, key: TaskKey, record: TaskLifecycle) -> dict:
+    """终态台账与 task_end 日志的同一份事实：缺失的数值量保持 None。"""
+    from config_server import ServerConfig as Config
+
+    now = time.monotonic()
+    recv_s = (
+        None if record.recv_done_at is None
+        else record.recv_done_at - record.started_at
+    )
+    tail_s = None if record.recv_done_at is None else now - record.recv_done_at
+    return {
+        'git_sha': getattr(state, 'git_sha', None),
+        'model': Config.model_type,
+        'owner_kind': key[0],
+        'owner': key[1],
+        'task_id': key[2],
+        'status': 'done' if record.status == 'DONE' else 'failed',
+        'code': record.error_code,
+        'source': record.source,
+        'encoding': record.encoding,
+        'audio_s': round(record.samples_total / 16000, 6),
+        'wall_s': _seconds(now - record.started_at),
+        'recv_s': _seconds(recv_s),
+        'tail_s': _seconds(tail_s),
+        'infer_s': _seconds(record.infer_s),
+        'infer_segments': record.infer_segments,
+        'segments': record.segments,
+    }
+
+
+def _fmt_metric(value) -> str:
+    return '-' if value is None else f'{value:.3f}'
+
+
+def _task_end_message(record: dict) -> str:
+    """task_end 日志与台账同源：缺失量打 '-' 而不是 0，不再单独口径。"""
+    return (
+        f"task_end owner_kind={record['owner_kind']} owner={record['owner']} "
+        f"task={record['task_id']} status={record['status']} "
+        f"code={record['code'] or '-'} "
+        f"duration_s={record['audio_s']:.3f} "
+        f"elapsed_s={_fmt_metric(record['wall_s'])} "
+        f"recv_s={_fmt_metric(record['recv_s'])} "
+        f"tail_s={_fmt_metric(record['tail_s'])} "
+        f"infer_s={_fmt_metric(record['infer_s'])} "
+        f"segments={record['segments']} encoding={record['encoding']}"
+    )
 
 
 def note_ws_progress(state, key: TaskKey, stage: str) -> None:

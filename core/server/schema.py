@@ -117,6 +117,8 @@ class SegmentResult:
         is_final: 仅在输入流末段置 True（父进程据此确定 final_seq）
         skipped_empty: 本段空/过短被跳过推理
         error_code / error_message: 本段推理失败时的错误信息
+        infer_s: 本段纯推理耗时（秒，time.monotonic 口径）；
+            空段与未计时的失败段为 None，绝不用墙钟差值冒充
     """
     task_id: str
     socket_id: str
@@ -136,6 +138,7 @@ class SegmentResult:
     error_code: str = ''
     error_message: str = ''
     owner_kind: str = 'ws'
+    infer_s: Optional[float] = None
 
 @dataclass
 class RecognitionSession:

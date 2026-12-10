@@ -6,6 +6,7 @@ from ..state import (
     acknowledge_segment_result,
     ensure_server_runtime,
     make_task_key,
+    note_segment_infer,
     task_key_from_result,
     transition_terminal,
 )
@@ -97,7 +98,7 @@ async def fail_active_tasks(state, code: str, message: str, *, skip_key=None) ->
             continue
         websocket = state.sockets.get(key[1])
         if websocket is None:
-            transition_terminal(state, key, 'FAILED')
+            transition_terminal(state, key, 'FAILED', code=code)
             continue
         closing.append(schedule_error_close(
             state, websocket, key[1], key[2], code, message, True
@@ -187,6 +188,9 @@ async def ws_send(app):
             if isinstance(item, SegmentResult):
                 # 无主/终态任务的迟到段：先过滤再吞入，不给已封口任务续命
                 key = task_key_from_result(item)
+                # 纯推理耗时在过滤前入账：终态判定不依赖它，但已受理任务的
+                # 各段耗时必须进台账，不能因为随后丢弃而漏计
+                note_segment_infer(state, key, item.infer_s)
                 record = state.tasks.get(key)
                 if record is None:
                     logger.debug(
@@ -251,7 +255,7 @@ async def ws_send(app):
                 outbound = state.out_queues.get(result.socket_id)
                 if websocket is None or outbound is None:
                     logger.debug(f"客户端 {result.socket_id} 已断开，丢弃结果 task={result.task_id}")
-                    transition_terminal(state, key, 'FAILED')
+                    transition_terminal(state, key, 'FAILED', code='result_undeliverable')
                     continue
 
                 if result.error_code:

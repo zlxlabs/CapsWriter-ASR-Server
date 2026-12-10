@@ -46,3 +46,45 @@ Paraformer、SenseVoice、proxy 不需要 llama.cpp 库。`qwen_asr`、`fun_asr_
 解压后，当前平台的 `ggml`、`ggml-base` 和 `llama` 三个核心动态库应直接位于 `b10621/` 子目录。Linux GPU 部署需要针对具体发行版、驱动和后端单独验证；本页不提供通用 CUDA/Vulkan 配方。不同平台和后端的资产不能混放进同一版本目录。
 
 保留旧版本库目录，以便回滚到要求旧版本的代码。首次从旧版代码升级时，先按目标提交的 `LLAMA_BUILD` 准备新目录，再重启服务。
+
+## 任务级复盘台账
+
+服务端把每个已受理任务的终态写成一行 JSON，与 DEBUG 滚动日志分开。默认文件是仓库根目录下的 `logs/tasks.jsonl`，按 UTC 零点轮转，轮转文件名为 `tasks.jsonl.YYYY-MM-DD`。台账不写识别文本，也不写 RTF。
+
+环境变量（改完需重启服务）：
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `CW_TASK_LEDGER_ENABLED` | `1` | `0` / `false` / `off` 关闭台账，不写文件 |
+| `CW_TASK_LEDGER_PATH` | `logs/tasks.jsonl` | 台账文件路径 |
+| `CW_TASK_LEDGER_RETENTION_DAYS` | `30` | 保留轮转文件的天数；非正整数回退 30 并打一条 `task-ledger-init-degraded` 日志 |
+
+路径不可写时台账初始化 fail-open：服务照常启动，日志里有一条可 grep 的 `task-ledger-init-degraded`。运行期写入失败同样不影响识别。
+
+每行是一个 JSON 对象，`v` 固定为 `1`：
+
+- `event=node_start`：进程就绪时一条，带 `model`、`git_sha`、`llama_build`、`aligner`、`aligner_backend`。
+- `event=task` 且 `status=done` 或 `failed`：每个已受理任务恰好一条。`failed` 的 `code` 非空；`done` 的 `code` 为 `null`。同一连接重开任务时，被覆盖的旧任务记 `code=superseded`。
+- `event=task` 且 `status=rejected`：任务尚未受理就被拒绝（如 WS `overloaded`、HTTP `server_busy` / `too_many_jobs`），`code` 非空。
+
+任务行的耗时都是同一进程内 `time.monotonic()` 差值，单位秒；没有发生的量写 `null`，不写 `0`：
+
+| 字段 | 含义 |
+|---|---|
+| `audio_s` | 已解码样本数 / 16000；尚未收到样本时为 `0` |
+| `wall_s` | 从受理到终态的墙钟耗时 |
+| `recv_s` | 从受理到音频收齐；未收齐为 `null` |
+| `tail_s` | 从音频收齐到终态（推理尾延迟）；未收齐为 `null` |
+| `infer_s` | 各段 worker 纯推理耗时之和；未推理为 `null`。不是 `time_complete - time_submit` |
+| `segments` | 已提交段数 |
+| `source` | `mic` 或 `file`；未收齐时可为 `null` |
+| `encoding` | 任务编码，默认 `v1` |
+
+汇总用只读脚本，不要手工改台账文件：
+
+```sh
+python3 scripts/task_ledger_summary.py logs/tasks.jsonl
+python3 scripts/task_ledger_summary.py logs/tasks.jsonl --json
+```
+
+脚本会一并读同目录下的轮转文件，按模型、通道（`ws` / `http`）和状态汇总任务数、音频时长、平均与 P95 `tail_s`、平均 `infer_s`、等效 RTF（`infer_s` 之和 / `audio_s` 之和）以及失败与拒绝原因分布。字段为 `null` 的行不进入该字段的均值与分位。

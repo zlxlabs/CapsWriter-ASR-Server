@@ -43,6 +43,7 @@ from core.server.state import (
     begin_task,
     ensure_server_runtime,
     make_task_key,
+    note_audio_received,
     register_http_job,
     register_segment_submission,
     release_terminal_task,
@@ -624,6 +625,8 @@ class HttpFileRunner:
                 time_start, context, language,
             ):
                 return
+            # 末段入队即音频收齐：此后到终态的耗时是推理尾延迟
+            note_audio_received(state, key, source='file')
             # 末段入队后仍不释放：槽位/owner/源引用由终态（持久化或可靠 FAILED）释放
             await record.terminal_event.wait()
         finally:
