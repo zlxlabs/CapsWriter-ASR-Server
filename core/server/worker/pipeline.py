@@ -327,6 +327,8 @@ class TaskPipeline:
                 new_timestamps=new_timestamps,
                 offset=task.offset,
                 overlap=overlap,
+                # 线性插值后端的时间戳只有 ±1~2s 精度，只能按文本重叠去重
+                approximate_timestamps=(Config.aligner_backend.lower() == 'interpolate'),
             )
 
             # 7. 回显与字幕共用保留的 token，但不能用 token 覆盖未映射的引擎正文。

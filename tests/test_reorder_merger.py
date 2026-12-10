@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from config_server import ServerConfig
+from core.server import reorder_merger as reorder_merger_module
 from core.server.connection.ws_send import ws_send
 from core.server.reorder_merger import ReorderMerger
 from core.server.schema import Result, SegmentResult
@@ -520,3 +521,88 @@ def test_state_lifecycle_drops_merger_entries():
     begin_task(state, KEY)
     transition_terminal(state, KEY, "FAILED")
     assert recorder.dropped == [KEY, KEY]
+
+
+def _interpolated_segment(
+    seq_no: int,
+    text: str,
+    timestamps: list[float],
+    *,
+    offset: float,
+    overlap: float,
+    is_final: bool = False,
+) -> SegmentResult:
+    """真实文件段：interpolate 后端逐字符插值，时间戳带 ±1.5s 误差。"""
+    return SegmentResult(
+        task_id="task-1",
+        socket_id="socket-1",
+        type="file",
+        seq_no=seq_no,
+        offset=offset,
+        overlap=overlap,
+        duration_delta=25.0,
+        time_start=0.0,
+        time_submit=1.0 + seq_no,
+        time_complete=2.0 + seq_no,
+        raw_text=text,
+        tokens=list(text),
+        timestamps=list(timestamps),
+        is_final=is_final,
+        owner_kind="ws",
+    )
+
+
+@pytest.mark.asyncio
+async def test_interpolate_backend_dedupes_two_segment_overlap_without_interleaving(monkeypatch):
+    """interpolate 后端 2s 重叠：两段按文本去重，text/text_accu 一致且无字符交错。"""
+    monkeypatch.setattr(ServerConfig, "aligner_backend", "interpolate")
+    merger = ReorderMerger()
+    try:
+        (first,) = await merger.ingest(_interpolated_segment(
+            0, "一下子就觉得好轻松。",
+            [22.0, 23.6, 25.1, 26.4, 27.9, 29.3, 30.8, 32.0, 33.6, 35.1],
+            offset=0.0, overlap=0.0,
+        ))
+        assert first.text == "一下子就觉得好轻松。"
+
+        (final,) = await merger.ingest(_interpolated_segment(
+            1, "觉得好轻松，这种感觉",
+            [0.4, 1.9, 3.2, 4.8, 6.1, 7.5, 9.0, 10.4, 11.9, 13.2],
+            offset=23.0, overlap=2.0, is_final=True,
+        ))
+    finally:
+        merger.close()
+
+    assert final.is_final is True
+    assert final.text == "一下子就觉得好轻松，这种感觉"
+    assert final.text_accu == final.text
+    # file 任务契约：tokens 拼接与 text_accu 逐字一致，长度与时间戳等长
+    assert "".join(final.tokens) == final.text_accu
+    assert len(final.tokens) == len(final.timestamps)
+    assert all(a <= b for a, b in zip(final.timestamps, final.timestamps[1:]))
+    # 基线 bug 的典型产物：前后段字符逐字交错
+    assert "松觉得" not in final.text
+
+
+@pytest.mark.asyncio
+async def test_aligner_backend_decides_approximate_timestamps(monkeypatch):
+    """只有 interpolate（大小写不敏感）后端才按近似时间戳做文本重叠去重。"""
+    calls: list[bool] = []
+    real = reorder_merger_module.merge_tokens_by_sequence_matcher
+
+    def record(**kwargs):
+        calls.append(kwargs["approximate_timestamps"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(reorder_merger_module, "merge_tokens_by_sequence_matcher", record)
+    for backend in ("gguf", "MLX", "Interpolate"):
+        monkeypatch.setattr(ServerConfig, "aligner_backend", backend)
+        merger = ReorderMerger()
+        try:
+            await merger.ingest(_segment(0, text="甲"))
+            await merger.ingest(_segment(1, text="乙", is_final=True))
+        finally:
+            merger.close()
+
+    # 每个后端两段：首段与次段都传递同一取值
+    assert calls == [False, False, False, False, True, True]

@@ -20,6 +20,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
+from config_server import ServerConfig as Config
 from core.server.formatter import TextFormatter
 from core.server.merger import (
     merge_by_text,
@@ -179,6 +180,8 @@ class ReorderMerger:
             new_timestamps=cur.timestamps,
             offset=cur.offset,
             overlap=cur.overlap,
+            # 线性插值后端的时间戳只有 ±1~2s 精度，只能按文本重叠去重
+            approximate_timestamps=(Config.aligner_backend.lower() == 'interpolate'),
         )
 
         display_text = _normalize_display(cur.raw_text)
