@@ -110,7 +110,10 @@ def needs_word_space(left: str, right: str) -> bool:
     right = right.lstrip()
     return bool(
         left and right
-        and left[-1].isascii() and left[-1].isalnum()
+        and (
+            (left[-1].isascii() and left[-1].isalnum())
+            or left[-1] in ".!?,;:"
+        )
         and right[0].isascii() and right[0].isalnum()
     )
 
@@ -129,8 +132,7 @@ def _append_word_boundary_space(
     left_text = content_key(left_token)
     right_text = content_key(right_token)
     if (
-        left_text == right_text
-        or not needs_word_space(left_text, right_text)
+        not needs_word_space(left_text, right_text)
         or not isinstance(left_token, str)
     ):
         return result
@@ -176,8 +178,7 @@ def _merge_unmatched(
         left_text = content_key(left_token)
         right_text = content_key(right_token)
         if (
-            left_text == right_text
-            or not needs_word_space(left_text, right_text)
+            not needs_word_space(left_text, right_text)
             or not isinstance(left_token, str)
         ):
             return merged
@@ -242,6 +243,15 @@ def merge_overlapping_tokens(
     content_key: Callable[[Token], str] = str,
 ) -> list[tuple[Token, float]]:
     """按片内顺序合并全局时间 token；只有半开重叠窗内的共同块可去重。"""
+    if (
+        previous and current
+        and isinstance(previous[-1][0], str)
+        and content_key(previous[-1][0]) == content_key(current[0][0])
+        and needs_word_space(
+            content_key(previous[-1][0]), content_key(current[0][0])
+        )
+    ):
+        return _append_word_boundary_space(previous, current, content_key) + list(current)
     if overlap_end <= overlap_start or not previous or not current:
         merged = list(previous) + list(current)
         if previous and current:

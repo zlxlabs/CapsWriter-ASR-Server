@@ -598,6 +598,25 @@ async def test_interpolate_backend_dedupes_two_segment_overlap_without_interleav
 
 
 @pytest.mark.asyncio
+async def test_interpolate_unmatched_english_handoff_keeps_token_text_contract(monkeypatch):
+    monkeypatch.setattr(ServerConfig, "aligner_backend", "interpolate")
+    merger = ReorderMerger()
+    try:
+        await merger.ingest(_interpolated_segment(
+            0, "end", [0.0, 0.1, 0.2], offset=0.0, overlap=0.0
+        ))
+        (final,) = await merger.ingest(_interpolated_segment(
+            1, "xyz", [0.0, 0.1, 0.2], offset=1.0, overlap=2.0, is_final=True
+        ))
+
+    finally:
+        merger.close()
+    assert final.text == final.text_accu == "end xyz"
+    assert "".join(final.tokens) == final.text_accu
+    assert len(final.tokens) == len(final.timestamps)
+
+
+@pytest.mark.asyncio
 async def test_aligner_backend_decides_approximate_timestamps(monkeypatch):
     """只有 interpolate（大小写不敏感）后端才按近似时间戳做文本重叠去重。"""
     calls: list[bool] = []

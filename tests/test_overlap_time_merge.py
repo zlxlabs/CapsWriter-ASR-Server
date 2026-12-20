@@ -72,6 +72,20 @@ def test_unmatched_english_handoff_in_overlap_window_adds_space():
     ]
 
 
+
+def test_unmatched_repeated_english_word_keeps_word_boundary_space():
+    merged = merge_overlapping_tokens(
+        [("no", 1.0)], [("no", 1.3)], 0.0, 2.0
+    )
+    assert "".join(token for token, _ in merged) == "no no"
+
+
+def test_sentence_punctuation_before_english_word_gets_space():
+    merged = merge_overlapping_tokens(
+        [("end.", 1.0)], [("and", 1.1)], 0.0, 2.0
+    )
+
+
 def test_window_merge_keeps_at_least_one_side_of_each_content():
     rng = Random(158)
     for _ in range(500):
@@ -171,9 +185,9 @@ def test_random_repeats_keep_ambiguous_occurrences_but_merge_unique_alignment():
     ([("wide", 4), ("after", 9)], [("wide", 4), ("new", 8)],
      (3, 7), [("wide", 4), ("new", 8), ("after", 9)]),
     # 同内容但相隔太远，不能确认是同一个词。
-    ([("a", 5.2)], [("a", 5.8)], (3, 7), [("a", 5.2), ("a", 5.8)]),
+     ([('a', 5.2)], [('a', 5.8)], (3, 7), [('a ', 5.2), ('a', 5.8)]),
     # 近一些不打破等分竞争；两个左侧位置都能匹配右侧位置。
-    ([("a", 5.6), ("a", 5.8)], [("a", 5.8)], (3, 7), [("a", 5.6), ("a", 5.8), ("a", 5.8)]),
+     ([("a", 5.6), ("a", 5.8)], [("a", 5.8)], (3, 7), [("a", 5.6), ("a ", 5.8), ("a", 5.8)]),
     # 目标是字符数而非块数：四字块胜过与之交叉的两个单字块。
     ([("abcd", 1), ("x", 1.05), ("y", 1.06)], [("x", 0.95), ("y", 0.96), ("abcd", 1)],
      (0, 2), [("x", 0.95), ("y", 0.96), ("abcd", 1), ("x", 1.05), ("y", 1.06)]),

@@ -180,6 +180,16 @@ class ReorderMerger:
             # 线性插值后端的时间戳只有 ±1~2s 精度，只能按文本重叠去重
             approximate_timestamps=(Config.aligner_backend.lower() == 'interpolate'),
         )
+        if (
+            Config.aligner_backend.lower() == 'interpolate'
+            and had_tokens
+            and cur.tokens
+            and len(result.tokens) >= len(cur.tokens) + 1
+            and result.tokens[-len(cur.tokens):] == list(cur.tokens)
+            and needs_word_space(result.tokens[-len(cur.tokens) - 1], cur.tokens[0])
+        ):
+            boundary = -len(cur.tokens) - 1
+            result.tokens[boundary] = result.tokens[boundary].rstrip() + " "
 
         display_text = _normalize_display(cur.raw_text)
         timed_display = (
