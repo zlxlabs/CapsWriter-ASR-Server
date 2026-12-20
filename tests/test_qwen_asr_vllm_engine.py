@@ -711,9 +711,16 @@ def test_timeout_raises_vllm_request_failed(vllm_server):
     with open_engine(vllm_server, timeout_sec=0.4) as engine:
         stream = _stream(engine, 0)
         with pytest.raises(RuntimeError, match="vllm-request-failed") as caught:
-            engine.decode_streams([stream])
+            engine.decode_stream(stream)
         assert "段序号=0" in str(caught.value)
         assert stream.result.text == ""
+
+        batched = _stream(engine, 0)
+        engine.decode_streams([batched])
+        assert isinstance(batched.result.error, RuntimeError)
+        assert "vllm-request-failed" in str(batched.result.error)
+        assert "段序号=0" in str(batched.result.error)
+        assert batched.result.text == ""
 
 
 def test_semaphore_caps_inflight_requests(vllm_server):

@@ -1,5 +1,6 @@
 # coding: utf-8
 """对齐器、标点加载与文件时间戳的 fail-fast 契约测试。"""
+import asyncio
 import sys
 import types
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import pytest
 
 from core.server.engines.base import EngineCapabilities
 from core.server.engines.factory import EngineFactory
+from core.server.reorder_merger import ReorderMerger
 from core.server.schema import Task
 from core.server.state import WorkerState
 from core.server.worker.model_loader import ModelLoader
@@ -155,11 +157,10 @@ def _run_pipeline(monkeypatch, task_type, aligner, capabilities=None):
     monkeypatch.setattr(pipeline_module.Config, "format_num", False)
     monkeypatch.setattr(pipeline_module.Config, "format_spell", False)
 
-    def process_audio(task, result):
-        result.duration = 2.0
-        return np.ones(32000, dtype=np.float32)
+    def decode_audio(task):
+        return np.ones(32000, dtype=np.float32), 2.0
 
-    monkeypatch.setattr(pipeline_module, "process_audio_task", process_audio)
+    monkeypatch.setattr(pipeline_module, "decode_segment_samples", decode_audio)
     task = Task(
         task_type, b"audio", 0.0, 0.0, f"{task_type}-task", "socket", True, 0.0, 0.0,
         language="chinese",
@@ -167,7 +168,9 @@ def _run_pipeline(monkeypatch, task_type, aligner, capabilities=None):
     pipeline = pipeline_module.TaskPipeline(
         recognizer=_FakeRecognizer(capabilities), aligner=aligner, state=WorkerState()
     )
-    return pipeline.process(task)
+    segment = pipeline.process_segment(task)
+    merger = ReorderMerger()
+    return asyncio.run(merger.ingest(segment))[-1]
 
 def test_file_pipeline_rejects_empty_alignment(monkeypatch):
     class Aligner:
@@ -179,8 +182,9 @@ def test_file_pipeline_rejects_empty_alignment(monkeypatch):
 
 def test_file_pipeline_never_generates_uniform_timestamps(monkeypatch):
     caps = [EngineCapabilities.ASR, EngineCapabilities.TIMESTAMPS]
-    with pytest.raises(RuntimeError, match="文件任务没有真实时间戳"):
-        _run_pipeline(monkeypatch, "file", None, capabilities=caps)
+    result = _run_pipeline(monkeypatch, "file", None, capabilities=caps)
+    assert result.error_code == "inference_failed"
+    assert "文件任务没有真实时间戳" in result.error_message
 
 def test_microphone_pipeline_keeps_character_time_fallback(monkeypatch):
     result = _run_pipeline(monkeypatch, "mic", None)

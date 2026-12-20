@@ -9,6 +9,7 @@ from core.server.engines.base import EngineCapabilities
 from core.server.schema import Task
 from core.server.segmenter import PcmSegmenter
 from core.server.state import WorkerState
+from core.server.reorder_merger import ReorderMerger
 from core.server.worker.pipeline import TaskPipeline
 
 
@@ -88,14 +89,16 @@ async def test_global_timestamps_and_result_duration_stay_within_pcm_duration():
 
     recognizer = _FakeRecognizer()
     pipeline = TaskPipeline(recognizer, state=WorkerState())
-    pipeline.formatter = SimpleNamespace(format=lambda text: text)
-    for segment in segments:
+    merger = ReorderMerger()
+    merger._formatter.format = lambda text: text
+    for seq_no, segment in enumerate(segments):
         task = Task(
             "file", segment.data, segment.offset, segment.overlap,
             "timestamp-bounds", "socket", segment.is_final, 0.0, 0.0,
-            language="chinese",
+            language="chinese", seq_no=seq_no,
         )
-        result = pipeline.process(task)
+        results = await merger.ingest(pipeline.process_segment(task))
+        result = results[-1]
 
     timestamps = result.timestamps
     assert (
