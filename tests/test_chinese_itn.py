@@ -18,8 +18,13 @@ def _formatter(monkeypatch):
 
 
 def test_explicit_numeric_conversion_keeps_spaced_digits_safe():
-    for text in ("编号是三 一 四", "一 二 三", "零 一"):
-        assert isinstance(chinese_to_num(text), str)
+    expected = {
+        "编号是三 一 四": "编号是3 1 4",
+        "一 二 三": "1 2 3",
+        "零 一": "0 1",
+    }
+    for text, converted in expected.items():
+        assert chinese_to_num(text) == converted
 
 
 def test_default_formatter_preserves_literal_chinese_number_phrases(monkeypatch):

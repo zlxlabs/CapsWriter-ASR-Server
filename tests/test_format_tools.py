@@ -4,10 +4,14 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from core.tools.format_tools import adjust_space
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("text", ["18 19", "3 2", "15 16", "20 30"])
@@ -24,9 +28,17 @@ def test_letter_fragments_still_merge(text, expected):
 
 
 def test_format_num_defaults_to_disabled():
-    from config_server import ServerConfig
-
-    assert ServerConfig.format_num is False
+    env = os.environ.copy()
+    env.pop("CW_FORMAT_NUM", None)
+    result = subprocess.run(
+        [sys.executable, "-c", "from config_server import ServerConfig; print(ServerConfig.format_num)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=REPO_ROOT,
+    )
+    assert result.stdout.strip() == "False"
 
 
 def test_format_num_can_be_enabled_by_environment():
@@ -38,5 +50,6 @@ def test_format_num_can_be_enabled_by_environment():
         capture_output=True,
         text=True,
         env=env,
+        cwd=REPO_ROOT,
     )
     assert result.stdout.strip() == "True"

@@ -30,6 +30,7 @@ def _merge_parts(words: list[str]) -> str:
     处理两种典型碎片：
     - 全是单字符/数字 → 拼接："C O M F Y" → "COMFY"
     - 单字母 + 字母开头的词 → 融合："F P16" → "FP16"
+    - 纯数字并列保持空格，优先避免并列数粘连。
     """
     if len(words) <= 1:
         return words[0] if words else ''
