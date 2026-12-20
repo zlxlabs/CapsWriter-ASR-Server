@@ -227,7 +227,9 @@ async def _submit_pcm_segment(
 
 
 def _check_task_duration(samples: int) -> None:
-    max_seconds = float(os.environ.get('CW_MAX_TASK_SECONDS', '14400'))
+    max_seconds = float(
+        (os.environ.get('CW_MAX_TASK_SECONDS') or '14400').strip() or '14400'
+    )
     max_samples = max_seconds * AudioFormat.SAMPLE_RATE
     if samples > max_samples:
         raise AudioDecodeError(

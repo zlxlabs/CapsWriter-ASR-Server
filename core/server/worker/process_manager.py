@@ -286,7 +286,9 @@ class ProcessManager:
 
             now = time.monotonic()
             await _fail_stalled_ws_uploads(state, now)
-            timeout = float(os.environ.get('CW_SEGMENT_TIMEOUT', '600'))
+            timeout = float(
+                (os.environ.get('CW_SEGMENT_TIMEOUT') or '600').strip() or '600'
+            )
             expired = [
                 (key, _earliest_submission(submitted))
                 for key, submitted in state.pending_segments.items()

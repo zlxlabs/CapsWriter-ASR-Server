@@ -207,7 +207,9 @@ async def _get_health(url: str) -> tuple[int, bytes]:
     follow_redirects=True 对齐 base 的 urllib 默认行为：反代把 /health 重定向到
     实际端点时取最终响应做校验，不把首跳 3xx 误判为 server_too_old。
     """
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(
+        timeout=10.0, follow_redirects=True, trust_env=False
+    ) as client:
         response = await client.get(url)
     return response.status_code, response.content
 
@@ -219,6 +221,12 @@ async def _check_server(url: str, encoding: str, model: str | None = None) -> No
         raise AsrError("timeout", "读取服务端 /health 超时") from exc
     except httpx.HTTPError as exc:
         raise AsrError("connection_lost", f"无法读取服务端 /health: {exc}") from exc
+    if status in {502, 503, 504}:
+        raise AsrError(
+            "connection_lost",
+            f"服务端 /health 暂时不可用，返回 HTTP {status}",
+            retryable=True,
+        )
     if status != 200:
         raise AsrError("server_too_old", f"服务端 /health 返回 HTTP {status}，需要协议 v2")
     try:

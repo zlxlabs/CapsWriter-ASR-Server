@@ -22,13 +22,10 @@ from dataclasses import dataclass, field, replace
 
 from config_server import ServerConfig as Config
 from core.server.formatter import TextFormatter
-from core.server.merger import (
-    merge_by_text,
-    merge_tokens_by_sequence_matcher,
-    tokens_to_text,
-)
+from core.server.merger import merge_by_text, merge_tokens_by_sequence_matcher, tokens_to_text
+from core.server.merger.overlap_merge import needs_word_space
 from core.server.schema import Result, SegmentResult
-from core.server.state import TaskKey, console, make_task_key
+from core.server.state import TaskKey, make_task_key
 from core.tools.token_sync import sync_tokens_from_text
 
 from . import logger
@@ -183,6 +180,16 @@ class ReorderMerger:
             # 线性插值后端的时间戳只有 ±1~2s 精度，只能按文本重叠去重
             approximate_timestamps=(Config.aligner_backend.lower() == 'interpolate'),
         )
+        if (
+            Config.aligner_backend.lower() == 'interpolate'
+            and had_tokens
+            and cur.tokens
+            and len(result.tokens) >= len(cur.tokens) + 1
+            and result.tokens[-len(cur.tokens):] == list(cur.tokens)
+            and needs_word_space(result.tokens[-len(cur.tokens) - 1], cur.tokens[0])
+        ):
+            boundary = -len(cur.tokens) - 1
+            result.tokens[boundary] = result.tokens[boundary].rstrip() + " "
 
         display_text = _normalize_display(cur.raw_text)
         timed_display = (
@@ -198,7 +205,8 @@ class ReorderMerger:
             prev_len = len(result.text)
             text_overlap = cur.overlap if not had_tokens and not cur.tokens else 0.0
             if text_overlap == 0:
-                result.text += display_text
+                separator = " " if needs_word_space(result.text, display_text) else ""
+                result.text += separator + display_text
             else:
                 result.text = merge_by_text(result.text, display_text, text_overlap)
             added_chars = len(result.text) - prev_len
@@ -217,8 +225,8 @@ class ReorderMerger:
         else:
             result.text = self._formatter.format(result.text)
             result.text_accu = self._formatter.format(result.text_accu)
-        console.print(f'  片段拼接：[purple]{raw_text}', soft_wrap=True)
-        console.print(f'  格式化后：[green]{result.text}\n', soft_wrap=True)
+        logger.info(f"片段拼接：{raw_text}")
+        logger.info(f"格式化后：{result.text}")
 
         logger.debug(f"格式调整：{raw_text} --> {result.text}")
 

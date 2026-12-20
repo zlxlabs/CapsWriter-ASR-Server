@@ -57,7 +57,9 @@ from .connection.segmenter import get_cut_finder
 # ffmpeg 解码读取块（有界；不按压缩体积估算内存与时长）
 DECODE_READ_BYTES = 64 * 1024
 # 真实样本数上限：与 WS 的 CW_MAX_TASK_SECONDS 同一口径（默认 4 小时）
-MAX_TASK_SECONDS = float(os.environ.get("CW_MAX_TASK_SECONDS", "14400"))
+MAX_TASK_SECONDS = float(
+    (os.environ.get("CW_MAX_TASK_SECONDS") or "14400").strip() or "14400"
+)
 # runner 收尾（取消所有在跑 Job）的有界期限
 RUNNER_STOP_TIMEOUT = 20.0
 # HTTP 终态持久化的有界期限：本地 SQLite 终态写通常亚毫秒级，5s 已覆盖最坏

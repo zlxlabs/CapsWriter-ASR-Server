@@ -81,7 +81,20 @@ def _segment(
     )
 
 
-# ------------------------------------------------------ 有序重排合并
+@pytest.mark.asyncio
+async def test_unmatched_english_handoff_keeps_text_and_token_contract():
+    merger = ReorderMerger()
+    try:
+        await merger.ingest(_segment(0, text="end", tokens=["end"]))
+        (final,) = await merger.ingest(
+            _segment(1, text="and", tokens=["and"], is_final=True)
+        )
+    finally:
+        merger.close()
+    assert final.text == final.text_accu == "end and"
+    assert final.tokens == ["end ", "and"]
+    assert len(final.tokens) == len(final.timestamps)
+    assert "".join(final.tokens) == final.text_accu
 
 
 @pytest.mark.asyncio
@@ -582,6 +595,25 @@ async def test_interpolate_backend_dedupes_two_segment_overlap_without_interleav
     assert all(a <= b for a, b in zip(final.timestamps, final.timestamps[1:]))
     # 基线 bug 的典型产物：前后段字符逐字交错
     assert "松觉得" not in final.text
+
+
+@pytest.mark.asyncio
+async def test_interpolate_unmatched_english_handoff_keeps_token_text_contract(monkeypatch):
+    monkeypatch.setattr(ServerConfig, "aligner_backend", "interpolate")
+    merger = ReorderMerger()
+    try:
+        await merger.ingest(_interpolated_segment(
+            0, "end", [0.0, 0.1, 0.2], offset=0.0, overlap=0.0
+        ))
+        (final,) = await merger.ingest(_interpolated_segment(
+            1, "xyz", [0.0, 0.1, 0.2], offset=1.0, overlap=2.0, is_final=True
+        ))
+
+    finally:
+        merger.close()
+    assert final.text == final.text_accu == "end xyz"
+    assert "".join(final.tokens) == final.text_accu
+    assert len(final.tokens) == len(final.timestamps)
 
 
 @pytest.mark.asyncio
