@@ -81,7 +81,20 @@ def _segment(
     )
 
 
-# ------------------------------------------------------ 有序重排合并
+@pytest.mark.asyncio
+async def test_unmatched_english_handoff_keeps_text_and_token_contract():
+    merger = ReorderMerger()
+    try:
+        await merger.ingest(_segment(0, text="end", tokens=["end"]))
+        (final,) = await merger.ingest(
+            _segment(1, text="and", tokens=["and"], is_final=True)
+        )
+    finally:
+        merger.close()
+    assert final.text == final.text_accu == "end and"
+    assert final.tokens == ["end ", "and"]
+    assert len(final.tokens) == len(final.timestamps)
+    assert "".join(final.tokens) == final.text_accu
 
 
 @pytest.mark.asyncio

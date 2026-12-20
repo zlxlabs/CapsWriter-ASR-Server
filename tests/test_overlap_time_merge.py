@@ -50,6 +50,28 @@ def test_window_exterior_is_conserved_with_multiplicity_and_order():
             assert sum(token[2] == "s" for token, _ in merged) == 1
 
 
+def test_unmatched_english_handoff_adds_space_to_token_stream():
+    merged = merge_overlapping_tokens(
+        [("end", 0.0)], [("and", 1.0)], 0.0, 0.0
+    )
+    assert [token for token, _ in merged] == ["end ", "and"]
+    assert len(merged) == 2
+    assert "".join(token for token, _ in merged) == "end and"
+
+
+def test_unmatched_english_handoff_in_overlap_window_adds_space():
+    merged = merge_overlapping_tokens(
+        [("end", 1.0)], [("and", 1.1)], 0.0, 2.0
+    )
+    tokens, timestamps = zip(*merged)
+    assert list(tokens) == ["end ", "and"]
+    assert len(tokens) == len(timestamps)
+    assert "".join(tokens) == "end and"
+    assert merge_overlapping_tokens([("结束", 1.0)], [("然后", 1.1)], 0.0, 2.0) == [
+        ("结束", 1.0), ("然后", 1.1)
+    ]
+
+
 def test_window_merge_keeps_at_least_one_side_of_each_content():
     rng = Random(158)
     for _ in range(500):
@@ -60,7 +82,7 @@ def test_window_merge_keeps_at_least_one_side_of_each_content():
         )
         # 每份保留副本至多抵消一个对侧 token，因此计数不能低于任一侧。
         required = Counter(text for text, _ in left) | Counter(text for text, _ in right)
-        actual = Counter(text for text, _ in merge_overlapping_tokens(left, right, 0, 2))
+        actual = Counter(text.rstrip() for text, _ in merge_overlapping_tokens(left, right, 0, 2))
         assert required <= actual
 
 

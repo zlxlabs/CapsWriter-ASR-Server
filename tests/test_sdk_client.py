@@ -898,6 +898,42 @@ asyncio.run(asyncio.wait_for(main(), timeout=45))
 
 
 @pytest.mark.asyncio
+async def test_health_probe_disables_environment_proxy(monkeypatch):
+    observed = {}
+
+    class FakeResponse:
+        status_code = 200
+        content = b'{"protocol_version": 2, "encodings": ["flac"]}'
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            observed.update(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, _url):
+            return FakeResponse()
+
+    monkeypatch.setattr(sdk_client.httpx, "AsyncClient", FakeClient)
+    await sdk_client._check_server("ws://127.0.0.1:1234", "flac")
+    assert observed["trust_env"] is False
+
+
+@pytest.mark.asyncio
+async def test_health_503_is_retryable_not_old_protocol(tmp_path):
+    audio_path = make_audio(tmp_path / "source.wav")
+    async with fake_v2_server(accept_and_finish, health={}, status=503) as (url, _):
+        with pytest.raises(AsrError) as caught:
+            await transcribe_file(audio_path, url)
+    assert caught.value.code != "server_too_old"
+    assert caught.value.retryable is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status,health,expected_code", [
     (426, None, "server_too_old"),
     (200, {"protocol_version": 1, "encodings": ["flac"]}, "server_too_old"),

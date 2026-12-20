@@ -104,6 +104,88 @@ def _handoff(previous: Sequence[tuple[Token, float]], current: Sequence[tuple[To
     return midpoint
 
 
+def needs_word_space(left: str, right: str) -> bool:
+    """判断两个片段的边界是否需要补 ASCII 词间空格。"""
+    left = left.rstrip()
+    right = right.lstrip()
+    return bool(
+        left and right
+        and left[-1].isascii() and left[-1].isalnum()
+        and right[0].isascii() and right[0].isalnum()
+    )
+
+
+def _append_word_boundary_space(
+    previous: Sequence[tuple[Token, float]],
+    current: Sequence[tuple[Token, float]],
+    content_key: Callable[[Token], str],
+) -> list[tuple[Token, float]]:
+    """在无共同块的片段交接处把词间空格写入前片 token。"""
+    result = list(previous)
+    if not result or not current:
+        return result
+    left_token, left_time = result[-1]
+    right_token, _ = current[0]
+    left_text = content_key(left_token)
+    right_text = content_key(right_token)
+    if (
+        left_text == right_text
+        or not needs_word_space(left_text, right_text)
+        or not isinstance(left_token, str)
+    ):
+        return result
+    result[-1] = (left_token.rstrip() + " ", left_time)
+    return result
+
+
+def _merge_unmatched(
+    previous: Sequence[tuple[Token, float]],
+    current: Sequence[tuple[Token, float]],
+    content_key: Callable[[Token], str],
+) -> list[tuple[Token, float]]:
+    merged: list[tuple[Token, float]] = []
+    sides: list[tuple[str, int]] = []
+    i = j = 0
+    while i < len(previous) and j < len(current):
+        if previous[i][1] <= current[j][1]:
+            merged.append(previous[i])
+            sides.append(("left", i))
+            i += 1
+        else:
+            merged.append(current[j])
+            sides.append(("right", j))
+            j += 1
+    while i < len(previous):
+        merged.append(previous[i])
+        sides.append(("left", i))
+        i += 1
+    while j < len(current):
+        merged.append(current[j])
+        sides.append(("right", j))
+        j += 1
+
+    for index, ((left_token, left_time), (right_token, _)) in enumerate(
+        zip(merged, merged[1:])
+    ):
+        if (
+            sides[index] != ("left", len(previous) - 1)
+            or sides[index + 1] != ("right", 0)
+            or left_time >= merged[index + 1][1]
+        ):
+            continue
+        left_text = content_key(left_token)
+        right_text = content_key(right_token)
+        if (
+            left_text == right_text
+            or not needs_word_space(left_text, right_text)
+            or not isinstance(left_token, str)
+        ):
+            return merged
+        merged[index] = (left_token.rstrip() + " ", left_time)
+        return merged
+    return merged
+
+
 def _merge_gap(left: Sequence[tuple[Token, float]], right: Sequence[tuple[Token, float]]) -> Iterator[tuple[Token, float]]:
     """按队首时间归并；即使某侧有时间倒序，也不改变其内部顺序。"""
     i = j = 0
@@ -161,7 +243,11 @@ def merge_overlapping_tokens(
 ) -> list[tuple[Token, float]]:
     """按片内顺序合并全局时间 token；只有半开重叠窗内的共同块可去重。"""
     if overlap_end <= overlap_start or not previous or not current:
-        return [*previous, *current]
+        merged = list(previous) + list(current)
+        if previous and current:
+            spaced = _append_word_boundary_space(previous, current, content_key)
+            merged = spaced + list(current)
+        return merged
 
     def window(side: Sequence[tuple[Token, float]]) -> tuple[int, list[tuple[str, float]]]:
         indices = [i for i, (_, t) in enumerate(side) if overlap_start <= t < overlap_end]
@@ -178,7 +264,9 @@ def merge_overlapping_tokens(
     cut = _handoff(previous, current, overlap_start, overlap_end)
     chunks: list[tuple[Sequence[tuple[Token, float]], ...]] = []
     p = q = 0
+    has_common_block = False
     for i, j, i_end, j_end in _common_blocks(left_keys, right_keys):
+        has_common_block = True
         i, i_end = i + left_offset, i_end + left_offset
         j, j_end = j + right_offset, j_end + right_offset
         gap = list(_merge_gap(previous[p:i], current[q:j]))
@@ -190,6 +278,8 @@ def merge_overlapping_tokens(
         left, right = previous[i:i_end], current[j:j_end]
         chunks.append((right, left) if left_center >= cut and right_center >= cut else (left, right))
         p, q = i_end, j_end
+    if not has_common_block:
+        return _merge_unmatched(previous, current, content_key)
     tail = list(_merge_gap(previous[p:], current[q:]))
     if tail:
         chunks.append((tail,))
