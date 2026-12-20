@@ -74,6 +74,7 @@ class ProxyServer:
         self.git_sha = get_git_sha()
         self._server = None
         self._probe_task = None
+        self._routers = set()
         self.task_history = deque(maxlen=1000)
 
     def serve(self):
@@ -274,6 +275,20 @@ class ProxyServer:
     async def _probe_backends(self) -> None:
         await asyncio.gather(*(self._probe_backend(backend) for backend in self.backends))
 
+    async def _mark_backend_unhealthy(self, backend: BackendState) -> None:
+        was_healthy = backend.healthy
+        backend.record_health_failure()
+        if not was_healthy:
+            return
+        self.logger.warning(
+            "后端健康状态翻转为不健康，释放在途任务: backend=%s url=%s",
+            backend.id,
+            backend.url,
+        )
+        await asyncio.gather(
+            *(router.fail_backend_sessions(backend) for router in tuple(self._routers))
+        )
+
     async def _probe_backend(self, backend: BackendState) -> None:
         try:
             status_code, body = await asyncio.wait_for(
@@ -281,7 +296,7 @@ class ProxyServer:
                 timeout=5.0,
             )
         except http.client.HTTPException as exc:
-            backend.record_health_failure()
+            await self._mark_backend_unhealthy(backend)
             self.logger.warning(
                 "后端探活 HTTP 协议异常: backend=%s url=%s error=%s",
                 backend.id,
@@ -294,7 +309,7 @@ class ProxyServer:
             return
 
         if status_code == 503:
-            backend.record_health_failure()
+            await self._mark_backend_unhealthy(backend)
             self.logger.debug("后端 /health 返回 503: backend=%s url=%s", backend.id, backend.url)
             return
         if status_code != 200:
@@ -327,7 +342,7 @@ class ProxyServer:
         try:
             ws = await asyncio.wait_for(websockets.connect(**kwargs), timeout=5.0)
         except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as exc:
-            backend.record_health_failure()
+            await self._mark_backend_unhealthy(backend)
             self.logger.debug(
                 "后端 HTTP 探测失败且 WebSocket 不可用: backend=%s url=%s http_error=%s ws_error=%s",
                 backend.id,
@@ -347,6 +362,7 @@ class ProxyServer:
             self.backends,
             task_history=self.task_history,
         )
+        self._routers.add(router)
 
         try:
             async for raw_message in client_ws:
@@ -376,6 +392,7 @@ class ProxyServer:
                     await client_ws.close(code=1011, reason="ASR proxy routing failed")
                     break
         finally:
+            self._routers.discard(router)
             await router.close_all()
             self.logger.info("代理客户端已断开: %s", remote)
 

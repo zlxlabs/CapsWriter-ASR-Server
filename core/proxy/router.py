@@ -61,6 +61,7 @@ class TaskSession:
     outbound_queue: asyncio.Queue
     client_to_backend_task: asyncio.Task
     backend_to_client_task: asyncio.Task
+    client_ws: object
     start_time: float = 0.0
 
 
@@ -182,10 +183,10 @@ class TaskRouter:
         status: Optional[str] = None,
         audio_duration: float = 0.0,
         inference_latency: float = 0.0,
-    ) -> None:
+    ) -> bool:
         session = self.task_sessions.get(task_id)
         if session is None:
-            return
+            return False
         if status == "failed":
             self.task_sessions[task_id] = None
         else:
@@ -219,6 +220,17 @@ class TaskRouter:
             task_id,
             session.backend.id,
             session.backend.active_tasks,
+        )
+        return True
+
+    async def fail_backend_sessions(self, backend: BackendState) -> None:
+        """Fail active sessions attached to a backend that lost health."""
+        await asyncio.gather(
+            *(
+                self._report_backend_loss(task_id, session.client_ws)
+                for task_id, session in self.task_sessions.items()
+                if session is not None and session.backend is backend
+            )
         )
 
     async def _open_task_session(
@@ -291,6 +303,7 @@ class TaskRouter:
             backend_to_client_task=asyncio.create_task(
                 self._backend_to_client(task_id, backend_ws, client_ws)
             ),
+            client_ws=client_ws,
             start_time=start_time,
         )
         self.task_sessions[task_id] = session
@@ -392,10 +405,13 @@ class TaskRouter:
 
     async def _report_backend_loss(self, task_id: str, client_ws) -> None:
         logger.warning("backend-closed-before-final: task_id=%s", task_id)
-        await self.close_session(task_id, status="failed")
-        await client_ws.send(ErrorMessage(
-            task_id, "inference_failed", "识别后端在最终结果前断开", retryable=True,
-        ).to_json())
+        closed = await self.close_session(task_id, status="failed")
+        if not closed:
+            return
+        if client_ws is not None:
+            await client_ws.send(ErrorMessage(
+                task_id, "inference_failed", "识别后端在最终结果前断开", retryable=True,
+            ).to_json())
 
     def _record_backend_latency(self, backend: BackendState, raw_message: str) -> None:
         try:

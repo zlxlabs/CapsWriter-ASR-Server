@@ -48,6 +48,51 @@ async def fetch_status(proxy_port: int, query: str = ""):
 
 
 @pytest.mark.asyncio
+async def test_proxy_health_flip_fails_inflight_task_and_releases_backend(monkeypatch):
+    backend_started = asyncio.Event()
+    release_backend = asyncio.Event()
+    health_status = 200
+
+    def fake_read_backend_health(_url):
+        return health_status, b'{"protocol_version": 2, "encodings": ["pcm"]}'
+
+    monkeypatch.setattr(
+        "core.proxy.proxy_server._read_backend_health",
+        fake_read_backend_health,
+    )
+
+    async def backend_handler(ws):
+        await ws.recv()
+        backend_started.set()
+        await release_backend.wait()
+
+    async with websockets.serve(backend_handler, "127.0.0.1", 0, max_size=None) as backend_server:
+        backend_port = backend_server.sockets[0].getsockname()[1]
+        backend = BackendState(id="backend", url=f"ws://127.0.0.1:{backend_port}")
+        proxy = ProxyServer("127.0.0.1", 0, [backend], probe_interval=60)
+        async with proxy.serve() as proxy_server:
+            proxy_port = proxy_server.sockets[0].getsockname()[1]
+            async with websockets.connect(f"ws://127.0.0.1:{proxy_port}") as client:
+                await client.send(make_audio("silent-loss"))
+                await asyncio.wait_for(backend_started.wait(), timeout=3)
+                assert backend.active_tasks == 1
+
+                health_status = 503
+                await proxy._probe_backend(backend)
+
+                assert json.loads(await asyncio.wait_for(client.recv(), timeout=3)) == {
+                    "type": "error",
+                    "task_id": "silent-loss",
+                    "code": "inference_failed",
+                    "message": "识别后端在最终结果前断开",
+                    "retryable": True,
+                }
+                assert backend.active_tasks == 0
+                assert proxy.task_history[-1]["status"] == "failed"
+                release_backend.set()
+
+
+@pytest.mark.asyncio
 async def test_proxy_routes_different_tasks_to_least_loaded_backends():
     backend_hits = {"a": [], "b": []}
     release_backend_a = asyncio.Event()
