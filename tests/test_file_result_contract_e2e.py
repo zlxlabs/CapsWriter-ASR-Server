@@ -50,8 +50,8 @@ async def test_file_short_eof_publishes_final_contract_payload(fake_asr_server):
     assert final["is_final"] is True
     assert "".join(final["tokens"]) == final["text_accu"]
     assert len(final["tokens"]) == len(final["timestamps"])
-    assert final["text_accu"] == "300"
-    assert final["tokens"] == ["300"]
+    assert final["text_accu"] == "三百"
+    assert final["tokens"] == ["三", "百"]
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_PORT                   WebSocket 监听端口：6016(默认)
 #   CW_ADDR                   WebSocket 监听地址：0.0.0.0(默认)
 #   CW_LOG_LEVEL              服务端日志级别：DEBUG(默认)/INFO/WARNING/ERROR/CRITICAL
+#   CW_FORMAT_NUM             中文数字转阿拉伯数字：默认关闭；设为 1/true/yes/on 显式开启旧版正则 ITN
 #   CW_NUM_WORKERS            识别子进程数：1(默认单进程)；>1 启用父进程 mic 优先调度池
 #   CW_MAX_INFLIGHT_SEGMENTS  每任务已提交未出结果段数上限：未设置时随 Worker 数自适应
 #                             max(4, min(num_workers*2, 32))，显式设置则按正整数覆盖
@@ -308,7 +309,7 @@ class ServerConfig:
     # 仅 Apple Silicon）/ 'cuda'（CUDA 原生 PyTorch 对齐器，NVIDIA GPU）
     aligner_backend = _env_aligner_backend('CW_ALIGNER_BACKEND', 'gguf')
 
-    format_num = True       # 输出时是否将中文数字转为阿拉伯数字
+    format_num = _env_bool('CW_FORMAT_NUM', False)  # 输出时是否将中文数字转为阿拉伯数字
     format_spell = True     # 输出时是否调整中英之间的空格
 
     hotwords_path = Path(BASE_DIR) / 'hot-server.txt' # 全局热词配置文件路径
