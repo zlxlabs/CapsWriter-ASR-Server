@@ -6,9 +6,7 @@ decode_streams 把一批 float32 波形打成 WAV，用 aiohttp 并发投递到
 ``{base_url}/v1/chat/completions`` 或 ``{base_url}/v1/audio/transcriptions``，
 再按输入顺序把剥掉 ``<asr_text>`` 标签后的文本写回各 stream。
 
-失败可见性：侧车 /health 不通抛 RuntimeError（消息含 vllm-health-failed）；
-单段 HTTP 非 200、超时、网络错误、非法 JSON 或缺少文本字段同样立刻抛
-RuntimeError（消息含 vllm-request-failed）。不重试、不降级成空串。
+失败可见性：侧车单段 HTTP 非 200、超时、网络错误、非法 JSON 或缺少文本字段记录到对应 stream.result.error；批外资源故障仍整批抛出。不重试、不降级成空串。
 """
 from __future__ import annotations
 
@@ -357,6 +355,8 @@ class QwenASRVLLMEngine(BaseASREngine):
         **kwargs,
     ):
         self.decode_streams([stream], contexts=[context], languages=[language], **kwargs)
+        if stream.result.error is not None:
+            raise stream.result.error
 
     def decode_streams(
         self,
@@ -365,7 +365,7 @@ class QwenASRVLLMEngine(BaseASREngine):
         languages: Optional[List[Optional[str]]] = None,
         **kwargs,
     ):
-        """并发投递非空段并严格按输入顺序回填文本。任何一段失败整批上抛。"""
+        """并发投递非空段并严格按输入顺序回填文本，单段请求错误归属对应流。"""
         for name, values in (("contexts", contexts), ("languages", languages)):
             if values is not None and len(values) != len(streams):
                 raise ValueError(
@@ -377,36 +377,47 @@ class QwenASRVLLMEngine(BaseASREngine):
         max_samples = int(self.config.chunk_size * 16000)
         jobs = []
         for index, stream in enumerate(streams):
+            stream.result.error = None
             audio = stream.audio_data
             if audio is None:
                 continue
-            samples = np.asarray(audio, dtype=np.float32)
-            if samples.size == 0:
+            try:
+                samples = np.asarray(audio, dtype=np.float32)
+                if samples.size == 0:
+                    continue
+                if samples.ndim != 1:
+                    raise ValueError(f"音频必须是一维波形，当前维度: {samples.ndim}")
+                if len(samples) > max_samples:
+                    actual_seconds = len(samples) / 16000
+                    raise ValueError(
+                        f"音频时长 {actual_seconds:.3f}s 超过 chunk_size 上限 "
+                        f"{self.config.chunk_size:.3f}s"
+                    )
+                context = "" if contexts is None or contexts[index] is None else contexts[index]
+                if not isinstance(context, str):
+                    raise ValueError(
+                        f"contexts[{index}] 必须是字符串或 None，当前类型: {type(context).__name__}"
+                    )
+                language = None if languages is None else languages[index]
+                resolved = _resolve_language(language, self.config.endpoint)
+            except ValueError as exc:
+                stream.result.error = exc
                 continue
-            if samples.ndim != 1:
-                raise ValueError(f"音频必须是一维波形，当前维度: {samples.ndim}")
-            if len(samples) > max_samples:
-                actual_seconds = len(samples) / 16000
-                raise ValueError(
-                    f"音频时长 {actual_seconds:.3f}s 超过 chunk_size 上限 "
-                    f"{self.config.chunk_size:.3f}s"
-                )
-            context = "" if contexts is None or contexts[index] is None else contexts[index]
-            if not isinstance(context, str):
-                raise ValueError(
-                    f"contexts[{index}] 必须是字符串或 None，当前类型: {type(context).__name__}"
-                )
-            language = None if languages is None else languages[index]
-            resolved = _resolve_language(language, self.config.endpoint)
             jobs.append((index, samples, stream.sample_rate, context, resolved))
 
         if not jobs:
             return
         # 先确认引擎还开着，再创建协程；关闭后调用不能留下未 await 的协程。
         self._ensure_open()
-        texts = self._run(self._decode_jobs(jobs))
-        for (index, _samples, _sr, _context, _language), raw_text in zip(jobs, texts):
-            streams[index].result.text = strip_qwen3_asr_tags(raw_text)
+        results = self._run(self._decode_jobs(jobs))
+        for (index, _samples, _sr, _context, _language), raw_result in zip(jobs, results):
+            if isinstance(raw_result, BaseException):
+                streams[index].result.error = raw_result
+                continue
+            try:
+                streams[index].result.text = strip_qwen3_asr_tags(raw_result)
+            except ValueError as exc:
+                streams[index].result.error = exc
 
     def update_hotwords(self, hotwords: List[str]):
         # 侧车请求不注入热词；与 qwen_asr_mlx / qwen_asr_gguf 一样保持 no-op。
@@ -458,13 +469,8 @@ class QwenASRVLLMEngine(BaseASREngine):
             async with semaphore:
                 return await self._post(session, index, wav_bytes, context, language)
 
-        # return_exceptions 让同批请求先全部结束，再按输入顺序抛出第一段失败。
-        # 不重试、不把失败段改写成空串。
-        results = await asyncio.gather(*(one(job) for job in jobs), return_exceptions=True)
-        for item in results:
-            if isinstance(item, Exception):
-                raise item
-        return list(results)
+        # return_exceptions 让同批请求全部结束，并把异常按原输入顺序交回调用方归属对应段。
+        return list(await asyncio.gather(*(one(job) for job in jobs), return_exceptions=True))
 
     async def _post(self, session, index: int, wav_bytes: bytes, context: str, language: Optional[str]) -> str:
         if self.config.endpoint == "chat":

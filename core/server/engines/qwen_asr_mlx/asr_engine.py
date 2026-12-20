@@ -269,16 +269,26 @@ class QwenASRMLXEngine(BaseASREngine):
         if not indices:
             return
 
-        # 超上限检查必须在任何 GPU 计算之前完成：批内不得留脏状态
+        # 超上限检查按段进行；非法段记录自身错误并排除出 GPU 批，其余段继续。
         max_samples = int(self.config.chunk_size * 16000)
+        valid_indices = []
         for i in indices:
+            streams[i].result.error = None
             audio = streams[i].audio_data
-            if len(audio) > max_samples:
-                actual_seconds = len(audio) / 16000
-                raise ValueError(
-                    f"音频时长 {actual_seconds:.3f}s 超过 chunk_size 上限 "
-                    f"{self.config.chunk_size:.3f}s"
-                )
+            try:
+                if len(audio) > max_samples:
+                    actual_seconds = len(audio) / 16000
+                    raise ValueError(
+                        f"音频时长 {actual_seconds:.3f}s 超过 chunk_size 上限 "
+                        f"{self.config.chunk_size:.3f}s"
+                    )
+            except ValueError as exc:
+                streams[i].result.error = exc
+                continue
+            valid_indices.append(i)
+        indices = valid_indices
+        if not indices:
+            return
 
         batch_contexts = [contexts[i] if contexts is not None else None for i in indices]
         batch_languages = [languages[i] if languages is not None else None for i in indices]
