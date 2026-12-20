@@ -61,6 +61,7 @@ class TaskSession:
     outbound_queue: asyncio.Queue
     client_to_backend_task: asyncio.Task
     backend_to_client_task: asyncio.Task
+    client_ws: object
     start_time: float = 0.0
 
 
@@ -182,10 +183,10 @@ class TaskRouter:
         status: Optional[str] = None,
         audio_duration: float = 0.0,
         inference_latency: float = 0.0,
-    ) -> None:
+    ) -> bool:
         session = self.task_sessions.get(task_id)
         if session is None:
-            return
+            return False
         if status == "failed":
             self.task_sessions[task_id] = None
         else:
@@ -220,6 +221,28 @@ class TaskRouter:
             session.backend.id,
             session.backend.active_tasks,
         )
+        return True
+
+    async def fail_backend_sessions(self, backend: BackendState) -> None:
+        """Fail active sessions attached to a backend that lost health."""
+        sessions = [
+            (task_id, session.client_ws)
+            for task_id, session in self.task_sessions.items()
+            if session is not None and session.backend is backend
+        ]
+        results = await asyncio.gather(
+            *(self._report_backend_loss(task_id, client_ws) for task_id, client_ws in sessions),
+            return_exceptions=True,
+        )
+        for (task_id, _), result in zip(sessions, results):
+            if isinstance(result, Exception):
+                logger.warning(
+                    "在途任务回收失败: task_id=%s backend=%s error=%s",
+                    task_id,
+                    backend.id,
+                    result,
+                    exc_info=(type(result), result, result.__traceback__),
+                )
 
     async def _open_task_session(
         self,
@@ -291,6 +314,7 @@ class TaskRouter:
             backend_to_client_task=asyncio.create_task(
                 self._backend_to_client(task_id, backend_ws, client_ws)
             ),
+            client_ws=client_ws,
             start_time=start_time,
         )
         self.task_sessions[task_id] = session
@@ -354,12 +378,11 @@ class TaskRouter:
                 if not isinstance(payload, dict) or "task_id" not in payload or payload["task_id"] != task_id:
                     continue
                 if payload.get("type") == "error":
-                    await client_ws.send(raw_message)
                     await self.close_session(task_id, status="failed")
+                    await client_ws.send(raw_message)
                     return
                 session.backend.record_result()
                 self._record_backend_latency(session.backend, raw_message)
-                await client_ws.send(raw_message)
                 if payload.get("type", "result") == "result" and payload.get("is_final"):
                     try:
                         msg = RecognitionMessage.from_dict(payload)
@@ -383,7 +406,9 @@ class TaskRouter:
                         audio_duration=audio_duration,
                         inference_latency=inference_latency,
                     )
+                    await client_ws.send(raw_message)
                     return
+                await client_ws.send(raw_message)
         except Exception:
             logger.warning("后端到客户端转发失败: task_id=%s", task_id, exc_info=True)
             await self.close_session(task_id, status="failed")
@@ -392,10 +417,20 @@ class TaskRouter:
 
     async def _report_backend_loss(self, task_id: str, client_ws) -> None:
         logger.warning("backend-closed-before-final: task_id=%s", task_id)
-        await self.close_session(task_id, status="failed")
-        await client_ws.send(ErrorMessage(
-            task_id, "inference_failed", "识别后端在最终结果前断开", retryable=True,
-        ).to_json())
+        closed = await self.close_session(task_id, status="failed")
+        if not closed:
+            return
+        if client_ws is not None:
+            try:
+                await asyncio.wait_for(client_ws.send(ErrorMessage(
+                    task_id, "inference_failed", "识别后端在最终结果前断开", retryable=True,
+                ).to_json()), timeout=2.0)
+            except Exception:
+                logger.warning(
+                    "后端失联错误通知发送失败: task_id=%s",
+                    task_id,
+                    exc_info=True,
+                )
 
     def _record_backend_latency(self, backend: BackendState, raw_message: str) -> None:
         try:
