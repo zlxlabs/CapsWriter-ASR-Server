@@ -1,10 +1,10 @@
-"""生产不变量：导入任意服务端引擎 inference 包不得加载 soundfile / pydub。
+"""生产不变量：导入服务端引擎不得加载 srt / soundfile / pydub。
 
 四个引擎的 Worker 只经 ffmpeg 子进程解码获得内存 ndarray 音频；离线文件解码
 入口（audio.py / transcribe(audio_file)）已删除。本测试在全新子进程中真实导入
-各引擎 inference 包，并用 sys.meta_path 阻断器把任何 soundfile / pydub 导入
-尝试直接炸红，防止离线解码面回流。不检查 pytest 进程自身的 sys.modules，
-避免被 --with soundfile 的测试环境污染。
+各引擎 inference 包及公开引擎适配器，并用 sys.meta_path 阻断器把任何 srt /
+soundfile / pydub 导入尝试直接炸红，防止离线解码面或字幕导出依赖回流。不检查
+pytest 进程自身的 sys.modules，避免被其他测试环境污染。
 """
 
 import subprocess
@@ -20,6 +20,8 @@ INFERENCE_PACKAGES = (
     "core.server.engines.force_aligner_gguf.inference",
     "core.server.engines.sensevoice_onnx.inference",
     "core.server.engines.fun_asr_gguf.inference",
+    "core.server.engines.qwen_asr_gguf.asr_engine",
+    "core.server.engines.force_aligner_gguf.align_engine",
 )
 
 # 导入链必需但与音频解码无关的重依赖；验证/CI 环境不安装它们，缺失时以最小
@@ -110,9 +112,6 @@ _STUB_SPECS = {{
     "sentencepiece": {{
         "SentencePieceProcessor": None,
     }},
-    "srt": {{
-        "SubtitleLine": None,
-    }},
     "pypinyin": {{
         "pinyin": None,
         "Style": None,
@@ -131,7 +130,7 @@ for name, attrs in _STUB_SPECS.items():
 class _ForbiddenAudioImportBlocker:
     \"\"\"任何对 soundfile / pydub 的导入尝试直接失败，令生产导入链当场炸红。\"\"\"
 
-    _FORBIDDEN = ("soundfile", "pydub")
+    _FORBIDDEN = ("srt", "soundfile", "pydub")
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] in self._FORBIDDEN:
@@ -143,6 +142,7 @@ sys.meta_path.insert(0, _ForbiddenAudioImportBlocker())
 
 importlib.import_module({package!r})
 
+assert "srt" not in sys.modules, "生产引擎加载了 srt"
 assert "soundfile" not in sys.modules, "生产引擎加载了 soundfile"
 assert "pydub" not in sys.modules, "生产引擎加载了 pydub"
 print("import-ok")

@@ -17,12 +17,10 @@ onnxruntime
 rich
 websockets>=15.0.1
 aiohttp==3.14.3; python_version>='3.10'   # HTTP 文件任务 listener（仅显式启用时需要）
-watchdog
 pypinyin
 colorama
 
 # qwen_asr 引擎运行时
-srt
 tqdm
 requests
 pyyaml
