@@ -8,12 +8,23 @@
 """
 from config_server import ServerConfig
 from core.server.formatter.text_formatter import TextFormatter
+from core.tools.chinese_itn import chinese_to_num
 
 
 def _formatter(monkeypatch):
     monkeypatch.setattr(ServerConfig, "format_num", True)
     monkeypatch.setattr(ServerConfig, "format_spell", False)
     return TextFormatter(punc_model=None)
+
+
+def test_spaced_pure_chinese_digits_convert_without_collapsing_spaces():
+    expected = {
+        "编号是三 一 四": "编号是3 1 4",
+        "一 二 三": "1 2 3",
+        "零 一": "0 1",
+    }
+    for text, converted in expected.items():
+        assert chinese_to_num(text) == converted
 
 
 def test_repeated_idiom_stays_literal(monkeypatch):

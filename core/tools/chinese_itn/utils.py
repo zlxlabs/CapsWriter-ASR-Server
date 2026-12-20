@@ -37,5 +37,5 @@ def convert_pure_num(original, strict=False):
     stripped, unit = strip_unit(original)
     if stripped == '一' and not strict:
         return original
-    converted = [num_mapper[c] for c in stripped]
+    converted = [num_mapper[c] if not c.isspace() else c for c in stripped]
     return ''.join(converted) + unit
