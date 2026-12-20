@@ -214,7 +214,6 @@ def _process_segments(monkeypatch, pieces, task_type, second_offset=15):
     recognizer = ProgrammableFakeEngine(supports_timestamps=task_type == "file")
     pipeline = pipeline_module.TaskPipeline(recognizer)
     monkeypatch.setattr(pipeline.formatter, "format", lambda text: text)
-    monkeypatch.setattr(pipeline_module.console, "print", lambda *args, **kwargs: None)
     offsets = (0, second_offset)
     durations = (second_offset + 2, 6)
     for index, ((tokens, times), offset, duration) in enumerate(zip(pieces, offsets, durations, strict=True)):
