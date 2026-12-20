@@ -265,6 +265,11 @@ class TaskPipeline:
 
         for (index, task, samples), stream in zip(pending, streams):
             segments[index].time_complete = completed_at
+            stream_error = getattr(stream.result, "error", None)
+            if stream_error is not None:
+                stream.result.error = stream_error
+                segments[index] = make_failed_segment(task, stream_error)
+                continue
             try:
                 self._fill_segment(segments[index], task, samples, stream)
             except Exception as e:

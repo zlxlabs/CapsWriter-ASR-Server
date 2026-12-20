@@ -580,23 +580,23 @@ def test_decode_streams_respects_per_sample_token_budget(fake_mlx_batch):
     assert streams[1].result.text == "<8>" * 512
 
 
-def test_decode_streams_rejects_over_chunk_size_before_any_gpu_work(fake_mlx_batch):
-    """超 chunk_size 必须在任何 GPU 计算之前拒绝，且批内不留脏状态。
-
-    3 条流 > batch_size=2：走的是超批排序分批路径，校验仍先于排序与分批。
-    """
+def test_decode_streams_isolates_over_chunk_size_segment(fake_mlx_batch):
+    """超 chunk_size 的段记录自身错误并排除出 GPU 批，合法段仍完成解码。"""
     engine = _batch_engine(fake_mlx_batch, batch_size=2, chunk_size=80.0)
     streams = [_stream(engine, 1.0, sid=0), _stream(engine, 100.0, sid=1),
                _stream(engine, 2.0, sid=2)]
-    with pytest.raises(ValueError, match=r"100\.000s.*80\.000s"):
-        engine.decode_streams(streams, contexts=[None, None, None],
-                              languages=[None, None, None])
+    engine.decode_streams(streams, contexts=[None, None, None],
+                          languages=[None, None, None])
 
     records = fake_mlx_batch.records
-    assert records["audio_tower"] == []
-    assert records["embed_tokens"] == []
-    assert records["decoder_calls"] == []
-    assert all(s.result.text == "" for s in streams)
+    assert [call["sids"] for call in records["audio_tower"]] == [[0, 2]]
+    assert streams[0].result.error is None
+    assert streams[0].result.text
+    assert isinstance(streams[1].result.error, ValueError)
+    assert "100.000s" in str(streams[1].result.error)
+    assert streams[1].result.text == ""
+    assert streams[2].result.error is None
+    assert streams[2].result.text
 
 
 def test_decode_streams_shards_by_batch_size(fake_mlx_batch):
@@ -761,10 +761,11 @@ class BatchFakeEngine:
     """带 decode_streams 的假引擎：记录批调用与单条调用。"""
 
     def __init__(self, *, max_batch_size=8, batch_wait_ms=0, fail_batch=False,
-                 single_text="单段文本"):
+                 single_text="单段文本", fail_indexes=None):
         self._max_batch_size = max_batch_size
         self._batch_wait_ms = batch_wait_ms
         self.fail_batch = fail_batch
+        self.fail_indexes = set(fail_indexes or ())
         self.single_text = single_text
         self.batch_calls = []
         self.single_calls = []
@@ -797,7 +798,10 @@ class BatchFakeEngine:
         if self.fail_batch:
             raise RuntimeError("gpu batch boom")
         for i, stream in enumerate(streams):
-            stream.result.text = f"批文本{i}"
+            if i in self.fail_indexes:
+                stream.result.error = RuntimeError(f"segment {i} boom")
+            else:
+                stream.result.text = f"批文本{i}"
 
     def cleanup(self):
         pass
@@ -1085,6 +1089,21 @@ def test_batch_file_segments_share_one_decode_streams_call():
         assert segment.tokens == list(f"批文本{i}")
         assert segment.timestamps == [float(k) for k in range(len(f"批文本{i}"))]
     assert aligner.calls == ["批文本0", "批文本1", "批文本2"]
+
+
+def test_batch_decode_error_on_stream_isolated_to_that_segment():
+    engine = BatchFakeEngine(max_batch_size=8, fail_indexes={1})
+    handler = _handler(engine)
+    handler.pipeline.aligner = _FakeAligner()
+
+    tasks = [_task("A", "file", seq_no=i) for i in range(3)]
+    handler.handle_audio_batch(tasks)
+
+    segments = handler.queue_out.items
+    assert [segment.error_code for segment in segments] == ["", "inference_failed", ""]
+    assert segments[0].raw_text == "批文本0"
+    assert "segment 1 boom" in segments[1].error_message
+    assert segments[2].raw_text == "批文本2"
 
 
 def test_empty_segment_skips_gpu_batch_and_stays_marked():
