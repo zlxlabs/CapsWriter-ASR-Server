@@ -205,15 +205,15 @@ def test_file_pipeline_uses_aligner_timestamps(monkeypatch):
 def _aligner_setup(patch, calls, n_total, decode_code, empty=False):
     from config_server import ForceAlignerGGUFArgs
 
-    # 真实对齐器之外的运行时依赖不在 CI 安装；srt 仅被同包导出器导入。
-    for name in ("onnxruntime", "srt"):
-        patch.setitem(sys.modules, name, types.ModuleType(name))
+    # 真实对齐器之外的运行时依赖不在 CI 安装。
+    patch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
     llama_pkg = types.ModuleType("core.server.engines.llama")
     llama_pkg.llama = types.ModuleType(f"{llama_pkg.__name__}.llama")
     patch.setitem(sys.modules, llama_pkg.__name__, llama_pkg)
     native = llama_pkg.llama
     from core.server.engines.force_aligner_gguf.align_engine import QwenForceAligner
     from core.server.engines.force_aligner_gguf.inference import aligner
+    from core.server.engines.force_aligner_gguf.inference.schema import AlignerConfig
 
     # “测试”逐字各占 1 个词元和 2 个时间戳，音频边界再占 2 个。
     frames = n_total - 8
@@ -249,7 +249,7 @@ def _aligner_setup(patch, calls, n_total, decode_code, empty=False):
     native.LlamaContext = lambda *args, **kw: SimpleNamespace(
         clear_kv_cache=lambda: None, decode=decode, get_logits_ith=get_logits,
     )
-    adapter = QwenForceAligner(aligner.AlignerConfig(model_dir="test", n_ctx=ForceAlignerGGUFArgs.n_ctx))
+    adapter = QwenForceAligner(AlignerConfig(model_dir="test", n_ctx=ForceAlignerGGUFArgs.n_ctx))
     if empty:
         empty_result = adapter.align(audio=np.empty(0), text="")
         calls.append(("empty_alignment", empty_result is not None and empty_result.items == []))
