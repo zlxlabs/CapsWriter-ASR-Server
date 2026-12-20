@@ -9,7 +9,7 @@
 """
 
 from collections import OrderedDict, deque
-from multiprocessing import Queue
+from multiprocessing import Queue, parent_process
 from multiprocessing.managers import ListProxy
 import queue
 import time
@@ -185,6 +185,12 @@ class TaskHandler:
                     task = self.queue_in.get_nowait()
             except queue.Empty:
                 if self.buffer.is_empty:
+                    pp = parent_process()
+                    if pp is not None and not pp.is_alive():
+                        logger.warning(
+                            "TaskHandler 检测到父进程已退出，Worker 停止工作循环"
+                        )
+                        return False
                     self.cleanup_engines()
                     continue
                 else:

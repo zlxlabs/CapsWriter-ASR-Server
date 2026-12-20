@@ -105,6 +105,7 @@ class ProcessManager:
     def __init__(self, app: CapsWriterServer):
         self._process = None
         self._processes: list = []
+        self._worker_queue_in = None
         self._dispatcher = None
         self._manager = None
         self.app = app
@@ -163,6 +164,7 @@ class ProcessManager:
             state.queue_in = self._dispatcher
             drain_batch = 1
 
+        self._worker_queue_in = worker_queue_in
         self._processes = [
             Process(
                 target=start_worker,
@@ -244,6 +246,15 @@ class ProcessManager:
                 return
             time.sleep(0.05)
 
+    def _close_worker_queue(self) -> None:
+        """消费者终止后放弃未排空入站队列的 feeder，并关闭队列。"""
+        queue_in = self._worker_queue_in
+        if queue_in is None:
+            return
+        queue_in.cancel_join_thread()
+        queue_in.close()
+        self._worker_queue_in = None
+
     def _handle_unexpected_exit(self):
         """处理启动期 Worker 意外退出：终止其余子进程、清理派发与共享资源。
 
@@ -263,6 +274,7 @@ class ProcessManager:
         if self._dispatcher is not None:
             self._dispatcher.close()
             self._dispatcher = None
+        self._close_worker_queue()
         if self._manager is not None:
             self._manager.shutdown()
             self._manager = None
@@ -383,6 +395,7 @@ class ProcessManager:
             raise RuntimeError(
                 f"WORKER_STOP_TIMEOUT: 强制终止后仍存活的识别子进程: {still_alive}"
             )
+        self._close_worker_queue()
         if self._manager is not None:
             self._manager.shutdown()
             self._manager = None

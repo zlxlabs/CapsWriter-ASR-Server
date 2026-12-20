@@ -12,7 +12,10 @@ Worker 启动/退出次级隐患修复回归测试。
 """
 import ast
 import ctypes
+import multiprocessing
+import os
 import sys
+import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +27,67 @@ from core.server.engines.base import EngineCapabilities
 from tests import test_llama_binding as binding_fixture
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run_parent_probe_worker(queue_in, parent_alive):
+    from core.server.worker import task_handler as task_handler_module
+    from core.server.worker.task_handler import TaskHandler
+    from core.server.state import WorkerState
+
+    task_handler_module.parent_process = lambda: SimpleNamespace(
+        is_alive=lambda: parent_alive
+    )
+    TaskHandler(queue_in, SimpleNamespace(), [], WorkerState()).loop()
+
+
+def test_idle_worker_stays_alive_while_parent_is_alive_and_exits_when_dead():
+    ctx = multiprocessing.get_context("spawn")
+
+    alive_queue = ctx.Queue()
+    alive_worker = ctx.Process(
+        target=_run_parent_probe_worker, args=(alive_queue, True)
+    )
+    alive_worker.start()
+    time.sleep(0.3)
+    assert alive_worker.is_alive()
+    alive_queue.put(None)
+    alive_worker.join(3)
+    assert alive_worker.exitcode == 0
+    alive_queue.close()
+
+    dead_queue = ctx.Queue()
+    dead_worker = ctx.Process(
+        target=_run_parent_probe_worker, args=(dead_queue, False)
+    )
+    dead_worker.start()
+    dead_worker.join(3)
+    assert dead_worker.exitcode == 0
+    dead_queue.close()
+
+
+def test_process_manager_stop_closes_backlogged_real_input_queue():
+    ctx = multiprocessing.get_context("spawn")
+    queue_in = ctx.Queue()
+    exited_worker = ctx.Process(target=os._exit, args=(0,))
+    exited_worker.start()
+    exited_worker.join(3)
+    assert exited_worker.exitcode == 0
+
+    queue_in.put(b"pcm" * (16 * 1024 * 1024))
+    from core.server.worker.process_manager import ProcessManager
+
+    manager = ProcessManager(SimpleNamespace(
+        state=SimpleNamespace(queue_in=queue_in, punc_model=None)
+    ))
+    manager._processes = [exited_worker]
+    manager._worker_queue_in = queue_in
+    manager.is_alive = True
+
+    started = time.monotonic()
+    manager.stop()
+    assert time.monotonic() - started < 2
+    assert queue_in._joincancelled
+    assert queue_in._closed
 
 
 @pytest.fixture
