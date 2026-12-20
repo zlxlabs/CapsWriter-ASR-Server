@@ -24,6 +24,7 @@ class RecognitionResult:
     language: Optional[str] = None
     duration: float = 0.0
     performance: dict = field(default_factory=dict)
+    error: Optional[BaseException] = None
 
 
 class RecognitionStream(ABC):

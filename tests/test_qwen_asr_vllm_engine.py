@@ -631,12 +631,13 @@ def test_empty_segments_are_skipped_without_losing_order(vllm_server):
     assert "Transcribe in en_US." in json.dumps(seen[3]["body"], ensure_ascii=False)
 
 
-def test_chunk_size_overflow_raises_before_http(vllm_server):
+def test_chunk_size_overflow_is_recorded_per_segment(vllm_server):
     with open_engine(vllm_server, chunk_size=0.05) as engine:
         stream = engine.create_stream()
         stream.accept_waveform(16000, np.zeros(801, dtype=np.float32))
-        with pytest.raises(ValueError, match="chunk_size"):
-            engine.decode_streams([stream])
+        engine.decode_streams([stream])
+        assert isinstance(stream.result.error, ValueError)
+        assert "chunk_size" in str(stream.result.error)
         assert stream.result.text == ""
     assert vllm_server.seen == []
 
@@ -652,9 +653,9 @@ def test_contexts_length_mismatch_raises(vllm_server):
 def test_unknown_language_is_not_silently_dropped(vllm_server):
     with open_engine(vllm_server, endpoint="transcriptions") as engine:
         stream = _stream(engine, 0)
-        with pytest.raises(ValueError, match="Klingon"):
-            engine.decode_streams([stream], languages=["Klingon"])
-        assert stream.result.text == ""
+        engine.decode_streams([stream], languages=["Klingon"])
+        assert isinstance(stream.result.error, ValueError)
+        assert "Klingon" in str(stream.result.error)
         assert vllm_server.seen == []
     with open_engine(vllm_server, endpoint="chat") as engine:
         stream = _stream(engine, 0)
@@ -683,7 +684,7 @@ def test_http_failures_raise_vllm_request_failed(vllm_server, endpoint, fail, ma
     with open_engine(vllm_server, endpoint=endpoint) as engine:
         stream = _stream(engine, 0)
         with pytest.raises(RuntimeError, match="vllm-request-failed") as caught:
-            engine.decode_streams([stream])
+            engine.decode_stream(stream)
         message = str(caught.value)
         assert match in message
         assert "段序号=0" in message
@@ -692,15 +693,17 @@ def test_http_failures_raise_vllm_request_failed(vllm_server, endpoint, fail, ma
         assert stream.result.text == ""
 
 
-def test_indexed_http_500_names_the_failing_segment(vllm_server):
+def test_indexed_http_500_isolated_to_failing_segment(vllm_server):
     vllm_server.fail_indexes = {1}
     vllm_server.texts = {0: "甲", 1: "乙"}
     with open_engine(vllm_server) as engine:
         streams = [_stream(engine, 0), _stream(engine, 1)]
-        with pytest.raises(RuntimeError, match="vllm-request-failed") as caught:
-            engine.decode_streams(streams)
-        assert "段序号=1" in str(caught.value)
-        assert all(item.result.text == "" for item in streams)
+        engine.decode_streams(streams)
+        assert streams[0].result.text == "甲"
+        assert streams[0].result.error is None
+        assert isinstance(streams[1].result.error, RuntimeError)
+        assert "vllm-request-failed" in str(streams[1].result.error)
+        assert "段序号=1" in str(streams[1].result.error)
 
 
 def test_timeout_raises_vllm_request_failed(vllm_server):
