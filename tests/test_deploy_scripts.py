@@ -354,9 +354,11 @@ def test_update_script_uses_uv_when_python_has_no_pip(deployment_clone, tmp_path
         "pip", "install", "--python", str(bin_dir / "deploy-python"),
         "-r", "requirements-server-linux.txt",
     ]
-    assert "-m\\npip\\ninstall" not in (
-        tmp_path / "python-argv.log"
-    ).read_text(encoding="utf-8") if (tmp_path / "python-argv.log").exists() else True
+    python_argv = (tmp_path / "python-argv.log").read_text(encoding="utf-8").splitlines()
+    assert not any(
+        python_argv[index:index + 3] == ["-m", "pip", "install"]
+        for index in range(len(python_argv) - 2)
+    )
 
 
 def test_update_script_dependency_preflight_keeps_old_head_without_pip_or_uv(
@@ -367,7 +369,13 @@ def test_update_script_dependency_preflight_keeps_old_head_without_pip_or_uv(
     bin_dir = prepare_fake_tools(tmp_path)
     env = update_environment(tmp_path, bin_dir, 6016)
     env["DEPLOY_TEST_PIP_EXIT"] = "7"
-    env["PATH"] = f"{bin_dir}{os.pathsep}/usr/bin:/bin"
+    minimal_bin = tmp_path / "minimal-bin"
+    minimal_bin.mkdir()
+    for command in ("git", "tr", "sed", "sleep", "mktemp", "rm", "cp"):
+        command_path = shutil.which(command)
+        assert command_path
+        (minimal_bin / command).symlink_to(command_path)
+    env["PATH"] = os.pathsep.join((str(bin_dir), str(minimal_bin)))
     result = run_update(deployment_clone, env)
     assert result.returncode != 0
     assert "依赖预检失败" in result.stderr

@@ -62,6 +62,7 @@ else
     resolved_ref="$ref"
 fi
 ref_commit="$(git rev-parse --verify "${resolved_ref}^{commit}")"
+target_sha="$ref_commit"
 
 case "$model_type" in
     qwen_asr|qwen_asr_mlx|qwen_asr_vllm|fun_asr_nano)
@@ -136,7 +137,7 @@ else
     exit 1
 fi
 
-git checkout --detach "$resolved_ref"
+git checkout --detach "$target_sha"
 expected_git_sha="$(git rev-parse --short HEAD)"
 
 if [[ "$dependency_installer" == "pip" ]]; then

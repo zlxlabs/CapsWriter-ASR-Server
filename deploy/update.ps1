@@ -37,6 +37,7 @@ if ($Ref -notlike 'origin/*') {
 $refCommit = & git -C $repo rev-parse --verify "$($targetRef)^{commit}"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $refCommit = $refCommit.Trim()
+$targetSha = $refCommit
 
 if ($ModelType -in @('qwen_asr', 'fun_asr_nano')) {
     $buildInfoPath = 'core/server/engines/llama_build_info.py'
@@ -74,7 +75,7 @@ if ($LASTEXITCODE -eq 0) {
     Write-Output 'Python 不提供 pip，改用 uv pip 安装依赖'
 }
 
-& git -C $repo checkout --detach $targetRef
+& git -C $repo checkout --detach $targetSha
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $expectedGitSha = (& git -C $repo rev-parse --short HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

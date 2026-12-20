@@ -31,7 +31,7 @@ from tests.harness.worker import run_fake_worker
 
 
 ISOLATED_TIMEOUT_SECONDS = 15.0
-ISOLATED_WS_ROUNDS_TIMEOUT_SECONDS = 90.0
+ISOLATED_WS_ROUNDS_TIMEOUT_SECONDS = 45.0
 
 
 def _encode_audio(samples: np.ndarray, codec: str, output_format: str) -> bytes:
@@ -255,7 +255,7 @@ def _tracking_decoder_class(real_decoder):
 
         async def _wait_for_backpressure(self):
             reader = self.process.stdout
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if reader._paused and _stream_buffered(reader) > 2 * reader._limit:
                     self.backpressure_observed = True
@@ -304,14 +304,14 @@ async def _run_ws_client(url, payload, encoding, samples_total, *, final_only, d
             ))
 
         sender = asyncio.create_task(send_stream())
-        messages, closed = await collect_terminal(client, task_id=task_id, timeout=15)
+        messages, closed = await collect_terminal(client, task_id=task_id, timeout=5)
         await asyncio.gather(sender, return_exceptions=True)
         elapsed = time.monotonic() - started
         error = next(message for message in messages if message.get("type") == "error")
         if error["code"] != "audio_too_long":
             raise AssertionError(f"expected code=audio_too_long, actual {error}")
-        if elapsed > 15:
-            raise AssertionError(f"expected error in ≤15s, actual {elapsed:.3f}s")
+        if elapsed > 5:
+            raise AssertionError(f"expected error in ≤5s, actual {elapsed:.3f}s")
         if not closed:
             try:
                 await asyncio.wait_for(client.recv(), timeout=2)
