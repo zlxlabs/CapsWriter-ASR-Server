@@ -927,7 +927,7 @@ class ProbeRun:
 
             self._unit = f"cw-http-fatal-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             argv = [
-                "systemd-run", "--user", f"--unit={self._unit}", "--wait",
+                "systemd-run", "--user", f"--unit={self._unit}", "--wait", "--collect",
                 "--service-type=exec",
                 "--property=KillMode=control-group",
                 "--property=TimeoutStopSec=15",

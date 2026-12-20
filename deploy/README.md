@@ -10,13 +10,15 @@
 
 ## 更新已有服务
 
-macOS/Linux 在每个服务 clone 根目录运行。`DEPLOY_PYTHON` 必填，必须指向运行该服务且带 pip 的解释器；可以是可执行路径或 PATH 上的命令名。
+macOS/Linux 在每个服务 clone 根目录运行。`DEPLOY_PYTHON` 必填，必须指向运行该服务的解释器；脚本优先使用该解释器的 pip，若 pip 不可用则使用 PATH 中的 uv。可以是可执行路径或 PATH 上的命令名。
 
 ```sh
 DEPLOY_PYTHON="$PWD/.venv/bin/python" \
 CW_MODEL_TYPE=paraformer DEPLOY_PROCESS_NAME=my-asr DEPLOY_PORT=6016 \
-deploy/update.sh <git-ref>
+deploy/update.sh main
 ```
+
+参数是本地分支名时，脚本会先抓取并优先部署对应的远端跟踪分支（例如 `main` 解析为 `origin/main`）；也可直接显式传 `origin/main`、标签或提交 SHA。脚本在切换工作树前解析一次目标 ref 的提交，并让依赖安装、checkout 和 `/health` 检查共同使用该提交 SHA。因此本地 `main` 落后时不会误部署旧的本地 HEAD。
 
 需要为不同引擎或实例更新时，按实际服务分别设置 `CW_MODEL_TYPE`、`DEPLOY_PROCESS_NAME` 和 `DEPLOY_PORT`。`DEPLOY_PORT` 必须与该实例监听端口一致。
 
@@ -26,9 +28,9 @@ Windows 使用已创建的计划任务，须用 PowerShell 7（`pwsh`）运行�
 pwsh -NoProfile -File .\deploy\update.ps1 -Ref <git-ref> -Python .\.venv\Scripts\python.exe -TaskName My-ASR -Port 6016 -ModelType paraformer
 ```
 
-`-Python` 必填，应指向计划任务实际使用且带 pip 的解释器。计划任务的启动脚本和环境变量由部署者自行维护。
+`-Python` 必填，应指向计划任务实际使用的解释器。脚本优先使用该解释器的 pip，若 pip 不可用则使用 PATH 中的 uv；计划任务的启动脚本和环境变量由部署者自行维护。`-Ref` 可以是本地分支名、`origin/<分支>`、标签或提交 SHA；本地分支名在远端跟踪分支存在时解析为 `origin/<分支>`。
 
-两个脚本会抓取 tags 并 detached checkout 目标 ref；llama 预检通过后，以指定解释器安装目标 requirements，再重启并轮询本机 `/health`，最多等待 300 秒。HTTP 状态非 200、超时或运行进程 `git_sha` 与目标提交不同会以非零退出。失败诊断只显示 `/health` 的 `status`、`git_sha`、`model` 和 `worker_alive`。
+两个脚本会抓取 tags 并解析目标 ref；若传入本地分支名且存在对应远端跟踪分支，则使用 `origin/<分支>`。依赖安装器预检在 detached checkout 之前完成，预检失败不会改变当前 HEAD。预检通过后，脚本切换到解析出的提交、安装目标 requirements，再重启并轮询本机 `/health`，最多等待 300 秒。HTTP 状态非 200、超时或运行进程 `git_sha` 与同一目标提交不同会以非零退出。失败诊断只显示 `/health` 的 `status`、`git_sha`、`model` 和 `worker_alive`。
 
 `/health` 的 `git_sha` 表示当前运行进程启动时加载的代码版本；磁盘上的 Git HEAD 改变后，只有服务重启完成才会更新。
 
