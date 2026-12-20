@@ -60,7 +60,7 @@ def test_qwen_padding_reaches_both_audio_encoders(
     expected_asr, expected_aligner,
 ):
     engine_class, config_class, _ = EngineFactory._load_qwen_asr()
-    from core.server.engines.qwen_asr_gguf.inference import AlignerConfig
+    from core.server.engines.qwen_asr_gguf.inference.schema import AlignerConfig
 
     align_config = None
     if align_pad is not None:

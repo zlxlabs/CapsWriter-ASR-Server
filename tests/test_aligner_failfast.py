@@ -205,7 +205,7 @@ def test_file_pipeline_uses_aligner_timestamps(monkeypatch):
 def _aligner_setup(patch, calls, n_total, decode_code, empty=False):
     from config_server import ForceAlignerGGUFArgs
 
-    # 真实对齐器之外的运行时依赖不在 CI 安装；srt 仅被同包导出器导入。
+    # 真实对齐器之外的运行时依赖不在 CI 安装；仅替换原生绑定和 ONNX 运行时。
     for name in ("onnxruntime", "srt"):
         patch.setitem(sys.modules, name, types.ModuleType(name))
     llama_pkg = types.ModuleType("core.server.engines.llama")

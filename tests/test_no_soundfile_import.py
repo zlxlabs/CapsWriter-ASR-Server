@@ -1,10 +1,9 @@
-"""生产不变量：导入任意服务端引擎 inference 包不得加载 soundfile / pydub。
+"""生产不变量：导入服务端引擎不得加载 soundfile / pydub / srt。
 
 四个引擎的 Worker 只经 ffmpeg 子进程解码获得内存 ndarray 音频；离线文件解码
 入口（audio.py / transcribe(audio_file)）已删除。本测试在全新子进程中真实导入
-各引擎 inference 包，并用 sys.meta_path 阻断器把任何 soundfile / pydub 导入
-尝试直接炸红，防止离线解码面回流。不检查 pytest 进程自身的 sys.modules，
-避免被 --with soundfile 的测试环境污染。
+各引擎 inference 包及两个 GGUF 适配器，并用 sys.meta_path 阻断器把任何禁用库
+导入尝试直接炸红，防止离线解码面和未声明字幕依赖回流。
 """
 
 import subprocess
@@ -21,10 +20,14 @@ INFERENCE_PACKAGES = (
     "core.server.engines.sensevoice_onnx.inference",
     "core.server.engines.fun_asr_gguf.inference",
 )
+ENGINE_MODULES = (
+    "core.server.engines.qwen_asr_gguf.asr_engine",
+    "core.server.engines.force_aligner_gguf.align_engine",
+)
 
 # 导入链必需但与音频解码无关的重依赖；验证/CI 环境不安装它们，缺失时以最小
 # stub 兜住导入期的属性读取（stub 集与 tests/test_llama_binding.py 已验证的一致）。
-# soundfile / pydub 绝不允许进此清单——它们由阻断器拦截。
+# soundfile / pydub / srt 绝不允许进此清单——它们由阻断器拦截。
 _PROBE = """
 import ctypes
 import importlib
@@ -110,9 +113,6 @@ _STUB_SPECS = {{
     "sentencepiece": {{
         "SentencePieceProcessor": None,
     }},
-    "srt": {{
-        "SubtitleLine": None,
-    }},
     "pypinyin": {{
         "pinyin": None,
         "Style": None,
@@ -131,7 +131,7 @@ for name, attrs in _STUB_SPECS.items():
 class _ForbiddenAudioImportBlocker:
     \"\"\"任何对 soundfile / pydub 的导入尝试直接失败，令生产导入链当场炸红。\"\"\"
 
-    _FORBIDDEN = ("soundfile", "pydub")
+    _FORBIDDEN = ("soundfile", "pydub", "srt")
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] in self._FORBIDDEN:
@@ -145,12 +145,13 @@ importlib.import_module({package!r})
 
 assert "soundfile" not in sys.modules, "生产引擎加载了 soundfile"
 assert "pydub" not in sys.modules, "生产引擎加载了 pydub"
+assert "srt" not in sys.modules, "生产引擎加载了未声明依赖 srt"
 print("import-ok")
 """
 
 
-@pytest.mark.parametrize("package", INFERENCE_PACKAGES)
-def test_engine_inference_import_does_not_load_soundfile_or_pydub(package):
+@pytest.mark.parametrize("package", (*INFERENCE_PACKAGES, *ENGINE_MODULES))
+def test_engine_import_does_not_load_forbidden_audio_or_subtitle_dependencies(package):
     result = subprocess.run(
         [sys.executable, "-c", _PROBE.format(root=str(REPO_ROOT), package=package)],
         cwd=REPO_ROOT,
