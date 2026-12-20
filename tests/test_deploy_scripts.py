@@ -182,6 +182,17 @@ sys.stdout.write(str(status))
     return Path(env["DEPLOY_TEST_CURL_CALLS"])
 
 
+def install_fake_uv(tmp_path, bin_dir, env):
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$DEPLOY_TEST_UV_ARGS\"\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    env["DEPLOY_TEST_UV_ARGS"] = str(tmp_path / "uv-argv.log")
+    return uv
+
+
 def run_update(clone, env, ref="main"):
     return subprocess.run(
         ["bash", str(clone / "deploy" / "update.sh"), ref],
@@ -327,6 +338,63 @@ def test_update_script_times_out_when_health_stays_503(deployment_clone, tmp_pat
     assert '"model": "paraformer"' in result.stderr
     assert '"worker_alive": false' in result.stderr
     assert "must-not-be-printed" not in result.stderr
+
+
+def test_update_script_uses_uv_when_python_has_no_pip(deployment_clone, tmp_path):
+    bin_dir = prepare_fake_tools(tmp_path)
+    env = update_environment(tmp_path, bin_dir, 6016)
+    env["DEPLOY_TEST_PIP_EXIT"] = "7"
+    install_fake_uv(tmp_path, bin_dir, env)
+    git_sha = run_git("-C", deployment_clone, "rev-parse", "--short", "origin/main").stdout.strip()
+    with HealthService(200, {"status": "ok", "git_sha": git_sha}) as health:
+        env["DEPLOY_PORT"] = str(health.port)
+        result = run_update(deployment_clone, env)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "uv-argv.log").read_text(encoding="utf-8").splitlines() == [
+        "pip", "install", "--python", str(bin_dir / "deploy-python"),
+        "-r", "requirements-server-linux.txt",
+    ]
+    assert "-m\\npip\\ninstall" not in (
+        tmp_path / "python-argv.log"
+    ).read_text(encoding="utf-8") if (tmp_path / "python-argv.log").exists() else True
+
+
+def test_update_script_dependency_preflight_keeps_old_head_without_pip_or_uv(
+    deployment_clone, tmp_path
+):
+    run_git("-C", deployment_clone, "checkout", "--detach", "old")
+    original_head = run_git("-C", deployment_clone, "rev-parse", "HEAD").stdout.strip()
+    bin_dir = prepare_fake_tools(tmp_path)
+    env = update_environment(tmp_path, bin_dir, 6016)
+    env["DEPLOY_TEST_PIP_EXIT"] = "7"
+    env["PATH"] = f"{bin_dir}{os.pathsep}/usr/bin:/bin"
+    result = run_update(deployment_clone, env)
+    assert result.returncode != 0
+    assert "依赖预检失败" in result.stderr
+    assert run_git("-C", deployment_clone, "rev-parse", "HEAD").stdout.strip() == original_head
+    assert not (tmp_path / "pm2-argv.log").exists()
+
+
+def test_update_script_uses_origin_branch_sha_for_checkout_and_health(
+    deployment_clone, tmp_path
+):
+    run_git("-C", deployment_clone, "checkout", "--detach", "main")
+    old_head = run_git("-C", deployment_clone, "rev-parse", "HEAD").stdout.strip()
+    seed = deployment_clone.parent / "seed"
+    (seed / "tracked.txt").write_text("remote update\\n", encoding="utf-8")
+    run_git("-C", seed, "add", "tracked.txt")
+    run_git("-C", seed, "commit", "-m", "remote deployment update")
+    run_git("-C", seed, "push", "origin", "main")
+    remote_sha = run_git("-C", seed, "rev-parse", "--short", "HEAD").stdout.strip()
+    assert old_head != remote_sha
+
+    bin_dir = prepare_fake_tools(tmp_path)
+    with HealthService(200, {"status": "ok", "git_sha": remote_sha}) as health:
+        env = update_environment(tmp_path, bin_dir, health.port)
+        result = run_update(deployment_clone, env, ref="main")
+    assert result.returncode == 0, result.stderr
+    assert run_git("-C", deployment_clone, "rev-parse", "--short", "HEAD").stdout.strip() == remote_sha
+    assert f"git_sha={remote_sha}" in result.stdout
 
 
 def test_update_script_does_not_restart_after_dependency_install_failure(deployment_clone, tmp_path):

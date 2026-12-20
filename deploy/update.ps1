@@ -29,7 +29,12 @@ if ($HealthTimeout -lt 1 -or $HealthInterval -lt 1) { throw '健康检查超时�
 
 & git -C $repo fetch --tags origin
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$refCommit = & git -C $repo rev-parse --verify "$($Ref)^{commit}"
+$targetRef = $Ref
+if ($Ref -notlike 'origin/*') {
+    & git -C $repo show-ref --verify --quiet "refs/remotes/origin/$Ref"
+    if ($LASTEXITCODE -eq 0) { $targetRef = "origin/$Ref" }
+}
+$refCommit = & git -C $repo rev-parse --verify "$($targetRef)^{commit}"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $refCommit = $refCommit.Trim()
 
@@ -57,12 +62,28 @@ if ($ModelType -in @('qwen_asr', 'fun_asr_nano')) {
     }
 }
 
-& git -C $repo checkout --detach $Ref
+$null = & $Python -m pip --version 2>$null
+if ($LASTEXITCODE -eq 0) {
+    $dependencyInstaller = 'pip'
+} else {
+    $uvCommand = Get-Command -Name uv -ErrorAction SilentlyContinue
+    if ($null -eq $uvCommand) {
+        throw "依赖预检失败：-Python 不提供 pip，且 PATH 中没有 uv；当前 checkout 未改变"
+    }
+    $dependencyInstaller = 'uv'
+    Write-Output 'Python 不提供 pip，改用 uv pip 安装依赖'
+}
+
+& git -C $repo checkout --detach $targetRef
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $expectedGitSha = (& git -C $repo rev-parse --short HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& $Python -m pip install -r (Join-Path $repo 'requirements-server.txt')
+if ($dependencyInstaller -eq 'pip') {
+    & $Python -m pip install -r (Join-Path $repo 'requirements-server.txt')
+} else {
+    & $uvCommand.Source pip install --python $Python -r (Join-Path $repo 'requirements-server.txt')
+}
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $scheduledTask = Get-ScheduledTask -TaskName $TaskName

@@ -6,7 +6,7 @@
 
 - **Mac Studio**：三个进程分别使用独立 clone。PM2 的 `qwen-asr-server`（6017，`qwen_asr_mlx`）和 `capswriter-server`（6016，`paraformer`）由各自 clone 的 `venv/bin/python` 启动。`capswriter-proxy`（6020）由 clone 内未跟踪的 `run_proxy.sh` 启动，使用 `.venv/bin/python`。
 - **Windows**：计划任务 `CapsWriter-Server` 调用 clone 内未跟踪的 `run_server.bat`，服务使用 PATH 上的系统 Python，没有虚拟环境。该批处理启动时会结束所有 Python 进程，可能中断机器上的其它 Python 任务。
-- **Mac mini**：6017 自 2026-09-08 起人为停用，PM2 保存的是空进程表；proxy 会将该后端标记为 unhealthy。它不应被当作待自动恢复的服务。
+- **Mac mini**：6017 运行 `qwen_asr_mlx`，由 PM2 的 `qwen-asr-server` 管理，使用独立 clone 与 `.venv`。它是当前在线节点，不应再按 2026-09 的旧记录视为停用后端。
 
 以上进程名、端口和本机脚本只描述维护者当前环境。独立部署时由部署者选择自己的进程管理方式。
 
