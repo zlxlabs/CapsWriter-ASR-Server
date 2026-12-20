@@ -33,7 +33,7 @@ def _merge_parts(words: list[str]) -> str:
     """
     if len(words) <= 1:
         return words[0] if words else ''
-    if all(len(w) == 1 or w.isdigit() for w in words):
+    if any(w.isalpha() for w in words) and all(len(w) == 1 or w.isdigit() for w in words):
         return ''.join(words)
     if len(words) == 2 and len(words[0]) == 1 and words[0].isalpha() and words[1][0].isalpha():
         return words[0] + words[1]

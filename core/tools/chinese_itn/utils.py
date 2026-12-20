@@ -35,6 +35,7 @@ def strip_unit(original):
 def convert_pure_num(original, strict=False):
     """把中文数字转为对应的阿拉伯数字"""
     stripped, unit = strip_unit(original)
+    stripped = re.sub(r'\s+', '', stripped)
     if stripped == '一' and not strict:
         return original
     converted = [num_mapper[c] for c in stripped]

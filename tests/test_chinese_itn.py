@@ -8,12 +8,26 @@
 """
 from config_server import ServerConfig
 from core.server.formatter.text_formatter import TextFormatter
+from core.tools.chinese_itn import chinese_to_num
 
 
 def _formatter(monkeypatch):
     monkeypatch.setattr(ServerConfig, "format_num", True)
     monkeypatch.setattr(ServerConfig, "format_spell", False)
     return TextFormatter(punc_model=None)
+
+
+def test_explicit_numeric_conversion_keeps_spaced_digits_safe():
+    for text in ("编号是三 一 四", "一 二 三", "零 一"):
+        assert isinstance(chinese_to_num(text), str)
+
+
+def test_default_formatter_preserves_literal_chinese_number_phrases(monkeypatch):
+    monkeypatch.setattr(ServerConfig, "format_num", False)
+    monkeypatch.setattr(ServerConfig, "format_spell", True)
+    fmt = TextFormatter(punc_model=None)
+    for text in ("万一下雨", "下午三点二十开会", "反正一样", "编号是三 一 四"):
+        assert fmt.format(text) == text
 
 
 def test_repeated_idiom_stays_literal(monkeypatch):
