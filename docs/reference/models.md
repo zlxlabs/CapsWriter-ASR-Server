@@ -12,6 +12,17 @@
 | `qwen_asr_mlx` | Apple MLX | ASR、标点 | 只适用于 Apple Silicon；首次运行可从 Hugging Face 下载模型，或用 `CW_MLX_MODEL` 指向本地模型目录；可选 4/8-bit 量化（`CW_MLX_QUANT_BITS`）；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=mlx` 切换原生 MLX 版，免 llama.cpp） |
 | `qwen_asr_vllm` | vLLM OpenAI HTTP 侧车 | ASR、标点 | 把批解码投递到独立 `vllm serve` 进程（OpenAI 兼容 HTTP），本服务进程不加载 PyTorch/vLLM；Linux/NVIDIA GPU 推荐；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=cuda` 切换 CUDA 原生 PyTorch 版） |
 
+## 中文数字改写
+
+服务端的 `format_num` 默认关闭，不再对识别正文执行旧版中文数字正则 ITN，避免对现役 Qwen3-ASR 等模型已经输出的正文进行静默改写。需要兼容旧版模型时，可显式设置环境变量后启动服务：
+
+```bash
+export CW_FORMAT_NUM=1       # 也支持 true、yes、on
+```
+
+未设置 `CW_FORMAT_NUM` 时保持默认关闭；`format_spell` 的默认值不受此开关影响。
+
+
 ## 当前冻结模型
 
 `fun_asr_nano` 与纯 ONNX `sensevoice` 当前处于冻结状态：小团队没有在线部署消费者，因此不为它们继续投入部署维护。新部署优先选择 `qwen_asr_mlx`、`qwen_asr` 或 `sensevoice_sherpa`；只有出现明确在线部署需求并附运行证据时，才重新评估冻结状态。
