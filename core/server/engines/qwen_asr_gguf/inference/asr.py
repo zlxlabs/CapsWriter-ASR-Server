@@ -1,7 +1,6 @@
 # coding=utf-8
 import os
 import time
-import re
 import codecs
 import dataclasses
 import numpy as np
@@ -14,6 +13,7 @@ from .schema import MsgType, StreamingMessage, DecodeResult, ASREngineConfig, Tr
 from .utils import normalize_language_name, validate_language
 from .encoder import QwenAudioEncoder
 from . import llama
+from . import logger
 
 @dataclasses.dataclass
 class ASRS_Segment:
@@ -29,7 +29,8 @@ class QwenASREngine:
     def __init__(self, config: ASREngineConfig):
         self.config = config
         self.verbose = config.verbose
-        if self.verbose: print(f"--- [QwenASR] 初始化引擎 (Provider: {config.onnx_provider}) ---")
+        if self.verbose:
+            logger.info("QwenASR 初始化引擎（Provider: %s）", config.onnx_provider)
         
         # 路径解析
         llm_gguf = os.path.join(config.model_dir, config.llm_fn)
@@ -76,7 +77,8 @@ class QwenASREngine:
         if mmap_obj is not None:
             mmap_obj.close()
         self.embedding_table = None
-        if self.verbose: print("--- [QwenASR] 引擎已关闭 ---")
+        if self.verbose:
+            logger.info("QwenASR 引擎已关闭")
 
     def _build_prompt_embd(self, audio_embd: np.ndarray, prefix_text: str, context: Optional[str], language: Optional[str]):
         """构造用于 LLM 输入的 Embedding 序列 (区块化打包模式)"""
@@ -142,8 +144,10 @@ class QwenASREngine:
         seed = int(np.random.randint(0, 2**31 - 1))
         sampler = llama.LlamaSampler(temperature=temperature, seed=seed)
         last_sampled_token = sampler.sample(self.ctx.ptr)
+        reached_eos = False
         for _ in range(512): # Max new tokens per chunk
             if last_sampled_token in [self.model.eos_token, self.ID_IM_END]:
+                reached_eos = True
                 break
             
             decode_status = self.ctx.decode_token(last_sampled_token)
@@ -156,7 +160,8 @@ class QwenASREngine:
                 stable_tokens.append(ready_token)
                 piece = text_decoder.decode(self.model.token_to_bytes(ready_token))
                 if piece:
-                    if streaming: print(re.sub(r'([，。？！：,\.])', r'\1\n', piece), end='', flush=True)
+                    if streaming:
+                        logger.info("QwenASR 流式输出：%s", piece)
                     stable_text_acc += piece
             
             # 熔断检查：检测重复循环
@@ -167,6 +172,11 @@ class QwenASREngine:
             
             last_sampled_token = sampler.sample(self.ctx.ptr)
             n_gen_tokens += 1
+
+        if not reached_eos and not result.is_aborted and n_gen_tokens >= 512:
+            # 没有 EOS 的顶满输出是截断正文，必须走失败态，不能交付为完整转录。
+            result.is_aborted = True
+            result._failure_reason = "生成达到 512 token 上限，未遇到 EOS"
             
         gen_time = time.time() - t_gen_start
         del sampler  # 释放采样器资源
@@ -178,11 +188,13 @@ class QwenASREngine:
                 stable_tokens.append(t)
                 piece = text_decoder.decode(self.model.token_to_bytes(t))
                 if piece:
-                    if streaming: print(re.sub(r'([，。？！：,\.])', r'\1\n', piece), end="", flush=True)
+                    if streaming:
+                        logger.info("QwenASR 流式输出：%s", piece)
                     stable_text_acc += piece
             final_p = text_decoder.decode(b"", final=True)
             if final_p: 
-                if streaming: print(final_p, end='', flush=True)
+                if streaming:
+                    logger.info("QwenASR 流式输出：%s", final_p)
                 stable_text_acc += final_p
         
         # 填充结果（内核输出标准化）
@@ -205,14 +217,19 @@ class QwenASREngine:
         streaming: bool = True, 
     ) -> DecodeResult:
         """带熔断加温重试的高层推理封装"""
+        last_failure_reason = None
         for i in range(4):
             if i > 0:
-                print(f"\n\n[!] 触发重试 (Temp -> {temperature:.1f})\n")
+                logger.warning("QwenASR 触发重试（温度 -> %.1f）", temperature)
             res = self._decode(full_embd, prefix_text, rollback_num, is_last_chunk, temperature, streaming=streaming)
             if not res.is_aborted:
                 return res
+            failure_reason = getattr(res, "_failure_reason", None)
+            if failure_reason:
+                last_failure_reason = failure_reason
             temperature += 0.3
-        raise RuntimeError("Qwen3 GGUF 熔断：4 轮解码均失败")
+        suffix = f"（{last_failure_reason}）" if last_failure_reason else ""
+        raise RuntimeError(f"Qwen3 GGUF 熔断：4 轮解码均失败{suffix}")
 
     def _print_stats(self, stats: dict, audio_duration: float, t_total: float):
         """打印转录过程的性能统计指标"""
@@ -220,15 +237,13 @@ class QwenASREngine:
         pre_speed = stats["prefill_tokens"] / stats["prefill_time"] if stats["prefill_time"] > 0 else 0
         gen_speed = stats["decode_tokens"] / stats["decode_time"] if stats["decode_time"] > 0 else 0
         
-        print(f"\n\n📊 性能统计:")
-        print(f"  🔹 RTF (实时率) : {rtf:.3f} (越小越快)")
-        print(f"  🔹 音频时长    : {audio_duration:.2f} 秒")
-        print(f"  🔹 总处理耗时  : {t_total:.2f} 秒")
-        if stats.get("align_time"):
-            print(f"  🔹 对齐耗时    : {stats['align_time']:.3f} 秒")
-        print(f"  🔹 编码耗时    : {stats['encode_time']:.3f} 秒")
-        print(f"  🔹 LLM 预填充  : {stats['prefill_time']:.3f} 秒 ({stats['prefill_tokens']} tokens, {pre_speed:.1f} tokens/s)")
-        print(f"  🔹 LLM 生成    : {stats['decode_time']:.3f} 秒 ({stats['decode_tokens']} tokens, {gen_speed:.1f} tokens/s)")
+        logger.info(
+            "QwenASR 性能统计：RTF=%.3f 音频时长=%.2f秒 总耗时=%.2f秒 "
+            "编码=%.3f秒 预填充=%.3f秒(%d tokens) 生成=%.3f秒(%d tokens)",
+            rtf, audio_duration, t_total, stats["encode_time"],
+            stats["prefill_time"], stats["prefill_tokens"],
+            stats["decode_time"], stats["decode_tokens"],
+        )
 
     def asr(
         self, 

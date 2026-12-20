@@ -298,6 +298,15 @@ class QwenASRVLLMEngine(BaseASREngine):
         cfg.frequency_penalty = _validate_frequency_penalty(
             "frequency_penalty", cfg.frequency_penalty,
         )
+        if self.config.endpoint == "transcriptions":
+            logger.warning(
+                "qwen_asr_vllm transcriptions 端点不消费 CW_VLLM_FREQUENCY_PENALTY，"
+                "该参数已忽略"
+            )
+            logger.warning(
+                "qwen_asr_vllm transcriptions 端点不消费 CW_VLLM_MAX_TOKENS，"
+                "该参数已忽略"
+            )
 
     def _probe_health(self) -> None:
         """启动期 GET {base_url}/health。连不上或非 200 立刻失败，避免 /health 误报 ok。"""
@@ -510,8 +519,16 @@ class QwenASRVLLMEngine(BaseASREngine):
 
     def _chat_content(self, payload, index: int, url: str) -> str:
         try:
-            content = payload["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
+            choice = payload["choices"][0]
+            finish_reason = choice.get("finish_reason")
+            if finish_reason == "length":
+                raise self._request_error(
+                    index, url, "chat 生成达到 max_tokens 上限，响应被截断"
+                )
+            content = choice["message"]["content"]
+        except RuntimeError:
+            raise
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
             raise self._request_error(
                 index, url, f"响应缺少 choices[0].message.content: {exc}"
             ) from exc

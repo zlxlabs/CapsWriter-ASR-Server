@@ -97,6 +97,7 @@ class FakeVLLM:
         self.fail = None
         self.fail_indexes = set()
         self.texts = {}
+        self.finish_reason = None
         self.slow = {}
         self.pace = False
         self.seen = []
@@ -204,7 +205,10 @@ class FakeVLLM:
         text = self.texts.get(index, f"段{index}")
         tagged = f"language Chinese<asr_text>{text}"
         if kind == "chat":
-            return web.json_response({"choices": [{"message": {"content": tagged}}]})
+            response = {"choices": [{"message": {"content": tagged}}]}
+            if self.finish_reason is not None:
+                response["choices"][0]["finish_reason"] = self.finish_reason
+            return web.json_response(response)
         return web.json_response({"text": tagged})
 
     async def _chat(self, request):
@@ -573,6 +577,15 @@ def test_chat_decode_preserves_order_and_strips_tags(vllm_server):
     assert "Transcribe in zh-CN." in json.dumps(body1, ensure_ascii=False)
     body2 = seen[2]["body"]
     assert "Transcribe in" not in json.dumps(body2, ensure_ascii=False)
+
+
+def test_chat_length_finish_reason_is_a_visible_failure(vllm_server):
+    vllm_server.finish_reason = "length"
+    with open_engine(vllm_server) as engine:
+        stream = _stream(engine, 0)
+        with pytest.raises(RuntimeError, match="响应被截断"):
+            engine.decode_stream(stream)
+    assert stream.result.text == ""
 
 
 def test_transcriptions_decode_preserves_order_and_maps_language(vllm_server):

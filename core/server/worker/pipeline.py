@@ -15,7 +15,7 @@
 import re
 import time
 from typing import List
-from core.server.state import WorkerState, console
+from core.server.state import WorkerState
 from core.server.schema import SegmentResult, Task, Result
 from core.server.formatter import TextFormatter
 from config_server import ServerConfig as Config
@@ -115,7 +115,6 @@ class TaskPipeline:
         # 读取引擎文本；有时间戳时在 token 交接后生成回显。
         asr_raw_text = stream.result.text
         logger.info(f'模型输出：{asr_raw_text}')
-        console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
 
         # 路径 B: 对齐增强 (仅针对文件任务)
         # 门控：仅在“文件任务”且“引擎不支持时间戳”时，才调用外部 Aligner
@@ -316,7 +315,6 @@ class TaskPipeline:
             # 4. 读取引擎文本；有时间戳时在 token 交接后生成回显。
             asr_raw_text = stream.result.text
             logger.info(f'模型输出：{asr_raw_text}')
-            console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
 
             # 5. 路径 B: 对齐增强 (仅针对文件任务)
             # 门控：仅在“文件任务”且“引擎不支持时间戳”时，才调用外部 Aligner
@@ -398,9 +396,6 @@ class TaskPipeline:
         else:
             result.text = self.formatter.format(result.text)
             result.text_accu = self.formatter.format(result.text_accu)
-        console.print(f'  片段拼接：[purple]{raw_text}', soft_wrap=True)
-        console.print(f'  格式化后：[green]{result.text}\n', soft_wrap=True)
-
         logger.debug(f"格式调整：{raw_text} --> {result.text}")
 
         # 将格式化引入的标点同步回 token 序列

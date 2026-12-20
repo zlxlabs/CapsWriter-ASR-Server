@@ -38,7 +38,22 @@ def test_file_logger_uses_dated_rotating_handler(tmp_path):
         Logger._loggers.pop(logger_name, None)
 
 
-def test_default_log_dir_is_repo_root(tmp_path):
+def test_existing_logger_switches_worker_to_pid_specific_file(tmp_path):
+    logger_name = "test-worker-log-split"
+    logger = Logger.setup(logger_name, log_dir=str(tmp_path), level="INFO")
+    try:
+        worker_log = f"server_worker_123_latest"
+        Logger.setup(logger_name, log_dir=str(tmp_path), level="INFO", log_filename="server_worker_123")
+        handler = next(h for h in logger.handlers if isinstance(h, RotatingFileHandler))
+        assert Path(handler.baseFilename).name == f"{worker_log}.log"
+        assert Path(handler.baseFilename).name != "server_latest.log"
+    finally:
+        for handler in list(logger.handlers):
+            handler.close()
+            logger.removeHandler(handler)
+        Logger._loggers.pop(logger_name, None)
+
+
     """log_dir=None 时默认目录为仓库根 logs/。"""
     logger_name = "test-default-dir"
     logger = Logger.setup(logger_name, log_dir=None, level="INFO")
