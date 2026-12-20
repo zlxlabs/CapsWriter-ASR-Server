@@ -278,16 +278,28 @@ class ProxyServer:
     async def _mark_backend_unhealthy(self, backend: BackendState) -> None:
         was_healthy = backend.healthy
         backend.record_health_failure()
-        if not was_healthy:
+        if not was_healthy and backend.active_tasks == 0:
             return
         self.logger.warning(
-            "后端健康状态翻转为不健康，释放在途任务: backend=%s url=%s",
+            "后端健康状态翻转为不健康，释放在途任务: backend=%s url=%s active_tasks=%s",
             backend.id,
             backend.url,
+            backend.active_tasks,
         )
-        await asyncio.gather(
-            *(router.fail_backend_sessions(backend) for router in tuple(self._routers))
+        routers = tuple(self._routers)
+        results = await asyncio.gather(
+            *(router.fail_backend_sessions(backend) for router in routers),
+            return_exceptions=True,
         )
+        for router, result in zip(routers, results):
+            if isinstance(result, Exception):
+                self.logger.warning(
+                    "回收后端在途任务失败: backend=%s router=%s error=%s",
+                    backend.id,
+                    id(router),
+                    result,
+                    exc_info=(type(result), result, result.__traceback__),
+                )
 
     async def _probe_backend(self, backend: BackendState) -> None:
         try:
