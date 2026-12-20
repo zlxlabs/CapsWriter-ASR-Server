@@ -371,7 +371,7 @@ def test_update_script_dependency_preflight_keeps_old_head_without_pip_or_uv(
     env["DEPLOY_TEST_PIP_EXIT"] = "7"
     minimal_bin = tmp_path / "minimal-bin"
     minimal_bin.mkdir()
-    for command in ("git", "tr", "sed", "sleep", "mktemp", "rm", "cp"):
+    for command in ("bash", "git", "tr", "sed", "sleep", "mktemp", "rm", "cp"):
         command_path = shutil.which(command)
         assert command_path
         (minimal_bin / command).symlink_to(command_path)
