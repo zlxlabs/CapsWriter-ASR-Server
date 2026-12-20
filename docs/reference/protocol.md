@@ -209,7 +209,7 @@ HTTP 文件任务是与 WebSocket 并列的独立入口，只有在同时显式�
 | `POST /v1/uploads` | 小 JSON（≤16 KiB）：`size_bytes>0`、`sha256`（64 hex）、`options`；`Idempotency-Key` + Bearer。首次 201；相同 key+token+同身份参数返回 200 同一 `upload_id` | 400 参数、409 同 key 不同内容、411 未声明长度、413 体积、415 编码/媒体类型、429 会话数、507 容量 |
 | `GET /v1/uploads/{id}` | 200：`upload_id`/`state`/`size_bytes`/`sha256`/`confirmed_offset`/`expires_at`（UTC ISO）/`job_id?` | 404 未知或错 token、410 过期、503 存储不可读 |
 | `PATCH /v1/uploads/{id}` | 原字节、确定 `Content-Length`、`Upload-Offset`；仅在字节 fsync 与 offset 事务成功后 204 + 新 `Upload-Offset` | 409 旧/超前 offset 或非 UPLOADING 并带可信 `confirmed_offset`、413 超块或超长、415 编码/媒体类型、507 磁盘余量不足 |
-| `POST /v1/uploads/{id}/commit` | offset=size 且实际长度与 hash 相同后同一事务建立唯一 Job，首次 202；重复 200 同一 `job_id` | 409 未写完、410 过期、422 完整性错、429/507 准入满、503 `inference_unavailable`（见下） |
+| `POST /v1/uploads/{id}/commit` | offset=size 且实际长度与 hash 相同后同一事务建立唯一 Job，首次 202；重复 200 同一 `job_id` | 411 未声明长度、409 未写完、410 过期、422 完整性错、429/507 准入满、503 `inference_unavailable`（见下） |
 | `GET /v1/jobs/{id}` | 200：`job_id`/`state`（`QUEUED`/`RUNNING`/`DONE`/`FAILED`）/`error_code`/`result_available`/`source_available`/`time_start`/`time_submit`/`time_complete` | 404 未知/无权、503 查询不可用 |
 | `GET /v1/jobs/{id}/result` | DONE 时 200 完整识别结果 | 409 `result_not_ready` / `job_failed` |
 
@@ -261,8 +261,9 @@ head -c 1048576 meeting.m4a | curl -X PATCH "$BASE/v1/uploads/$UPLOAD_ID" \
   -H "Upload-Offset: 0" --data-binary @-
 # 204 → 响应头 Upload-Offset 返回新确认位置；循环直到确认位置等于 size_bytes
 
-# 3) commit：核对完整性与长度后建立任务
-curl -X POST "$BASE/v1/uploads/$UPLOAD_ID/commit" -H "Authorization: Bearer $TOKEN"
+# 3) commit：核对完整性与长度后建立任务；无体请求也显式发送空体，避免 HTTP 411
+curl -X POST "$BASE/v1/uploads/$UPLOAD_ID/commit" \
+  -H "Authorization: Bearer $TOKEN" -d ''
 # 202 → {"job_id":"…","state":"QUEUED",…}
 
 # 4) 轮询任务状态，直到 DONE 或 FAILED

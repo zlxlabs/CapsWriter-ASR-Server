@@ -1,4 +1,6 @@
 # CapsWriter ASR Server 开发指南
+
+verify-remote-main: ci.yml
 risk-tier: internal
 
 ## 项目定位

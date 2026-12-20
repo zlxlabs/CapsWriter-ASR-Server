@@ -54,7 +54,15 @@ esac
 
 cd "$repo_dir"
 git fetch --tags origin
-ref_commit="$(git rev-parse --verify "${ref}^{commit}")"
+if [[ "$ref" == origin/* ]]; then
+    resolved_ref="$ref"
+elif git show-ref --verify --quiet "refs/remotes/origin/$ref"; then
+    resolved_ref="origin/$ref"
+else
+    resolved_ref="$ref"
+fi
+ref_commit="$(git rev-parse --verify "${resolved_ref}^{commit}")"
+target_sha="$ref_commit"
 
 case "$model_type" in
     qwen_asr|qwen_asr_mlx|qwen_asr_vllm|fun_asr_nano)
@@ -119,10 +127,24 @@ case "$model_type" in
         ;;
 esac
 
-git checkout --detach "$ref"
+if "$deploy_python" -m pip --version >/dev/null 2>&1; then
+    dependency_installer="pip"
+elif command -v uv >/dev/null 2>&1; then
+    dependency_installer="uv"
+    printf 'DEPLOY_PYTHON 不提供 pip，改用 uv pip 安装依赖\n'
+else
+    printf '依赖预检失败：DEPLOY_PYTHON 不提供 pip，且 PATH 中没有 uv；当前 checkout 未改变\n' >&2
+    exit 1
+fi
+
+git checkout --detach "$target_sha"
 expected_git_sha="$(git rev-parse --short HEAD)"
 
-"$deploy_python" -m pip install -r "$requirements_file"
+if [[ "$dependency_installer" == "pip" ]]; then
+    "$deploy_python" -m pip install -r "$requirements_file"
+else
+    uv pip install --python "$deploy_python" -r "$requirements_file"
+fi
 
 pm2 restart "$process_name"
 
