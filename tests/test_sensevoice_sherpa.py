@@ -13,6 +13,7 @@ token 带前导空格（对应文本空格）、1 秒静音被模型幻觉识别
 _load_config_isolated() 把 config_server 源码 exec 到独立临时 module（绝不
 写入 sys.modules）；对既有模块/类只经 monkeypatch.setattr 临时打桩。
 """
+import asyncio
 import importlib.util
 import sys
 import types
@@ -25,6 +26,7 @@ import pytest
 import config_server
 from core.constants import AudioFormat
 from core.server import engines
+from core.server.reorder_merger import ReorderMerger
 
 # 文件导入时刻记录的原始类身份：任何用例都不得替换 config_server 模块属性
 ORIGINAL_SERVER_CONFIG = config_server.ServerConfig
@@ -657,16 +659,17 @@ def test_pipeline_two_segment_file_contract(monkeypatch):
     monkeypatch.setattr(ServerConfig, 'format_spell', False)
 
     pipeline = TaskPipeline(engine, state=WorkerState())
-    pipeline.formatter = _IdentityFormatter()
+    merger = ReorderMerger()
+    merger._formatter = _IdentityFormatter()
 
-    pipeline.process(Task(
+    asyncio.run(merger.ingest(pipeline.process_segment(Task(
         'file', _audio(5.0), 0.0, 0.0, 'sherpa-e2e', 'socket', False, 0.0, 0.0,
-        language='chinese',
-    ))
-    result = pipeline.process(Task(
+        language='chinese', seq_no=0,
+    ))))
+    result = asyncio.run(merger.ingest(pipeline.process_segment(Task(
         'file', _audio(5.0), 5.0, 0.0, 'sherpa-e2e', 'socket', True, 0.0, 0.0,
-        language='chinese',
-    ))
+        language='chinese', seq_no=1,
+    ))))[-1]
 
     assert result.is_final is True
     assert result.text_accu == zh['text']
@@ -685,11 +688,13 @@ def test_pipeline_empty_file_skips_inference(monkeypatch):
     monkeypatch.setattr(ServerConfig, 'format_num', False)
     monkeypatch.setattr(ServerConfig, 'format_spell', False)
     pipeline = TaskPipeline(engine, state=WorkerState())
-    pipeline.formatter = _IdentityFormatter()
+    merger = ReorderMerger()
+    merger._formatter = _IdentityFormatter()
 
-    result = pipeline.process(Task(
+    result = asyncio.run(merger.ingest(pipeline.process_segment(Task(
         'file', b'', 0.0, 0.0, 'sherpa-empty', 'socket', True, 0.0, 0.0,
-    ))
+        seq_no=0,
+    ))))[-1]
 
     assert result.is_final is True
     assert result.text_accu == ''

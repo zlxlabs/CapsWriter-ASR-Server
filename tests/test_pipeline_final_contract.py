@@ -10,6 +10,8 @@ import pytest
 from config_server import ServerConfig
 from core.constants import AudioFormat
 from core.server.engines.base import EngineCapabilities
+from core.server import reorder_merger as reorder_merger_module
+from core.server.reorder_merger import ReorderMerger
 from core.server.schema import Task
 from core.server.segmenter import PcmSegmenter
 from core.server.state import WorkerState
@@ -28,6 +30,7 @@ def _task(
     samples=1600,
     is_final=True,
     owner_kind="ws",
+    seq_no=0,
 ):
     return Task(
         task_type,
@@ -41,6 +44,7 @@ def _task(
         0.0,
         language="chinese",
         owner_kind=owner_kind,
+        seq_no=seq_no,
     )
 
 
@@ -107,7 +111,19 @@ def _pipeline(recognizer, *, state=None, aligner=None, formatter=None):
         pipeline.formatter = formatter
     else:
         pipeline.formatter = _IdentityFormatter()
+    pipeline._test_merger = ReorderMerger()
+    pipeline._test_merger._formatter = pipeline.formatter
     return pipeline
+
+
+async def _ingest(pipeline, task):
+    segment = pipeline.process_segment(task)
+    results = await pipeline._test_merger.ingest(segment)
+    return results[-1] if results else None
+
+
+def _run(pipeline, task):
+    return asyncio.run(_ingest(pipeline, task))
 
 
 def test_short_final_file_uses_existing_session_finalizer_without_inference():
@@ -124,8 +140,8 @@ def test_short_final_file_uses_existing_session_finalizer_without_inference():
         formatter=AddPunctuation(),
     )
 
-    pipeline.process(_task("short", samples=1600, is_final=False))
-    result = pipeline.process(_task("short", samples=1599, is_final=True))
+    _run(pipeline, _task("short", samples=1600, is_final=False))
+    result = _run(pipeline, _task("short", samples=1599, is_final=True, seq_no=1))
 
     assert recognizer.calls == 1
     assert result.is_final is True
@@ -140,8 +156,8 @@ def test_empty_eof_finalizes_existing_session_and_keeps_empty_file_legal():
     state = WorkerState()
     pipeline = _pipeline(recognizer, state=state)
 
-    pipeline.process(_task("eof", samples=1600, is_final=False))
-    result = pipeline.process(_task("eof", samples=0, is_final=True))
+    _run(pipeline, _task("eof", samples=1600, is_final=False))
+    result = _run(pipeline, _task("eof", samples=0, is_final=True, seq_no=1))
 
     assert recognizer.calls == 1
     assert result.is_final is True
@@ -151,7 +167,7 @@ def test_empty_eof_finalizes_existing_session_and_keeps_empty_file_legal():
 
 def test_exact_1600_sample_final_is_recognized():
     recognizer = _Recognizer("足够", ["足", "够"], [0.1, 0.2])
-    result = _pipeline(recognizer).process(_task("threshold", samples=1600))
+    result = _run(_pipeline(recognizer), _task("threshold", samples=1600))
 
     assert recognizer.calls == 1
     assert result.is_final is True
@@ -176,16 +192,19 @@ def test_zero_overlap_file_keeps_both_segment_results(second_phrase):
 
     recognizer = _Recognizer("继续", list("继续"), [0.0, 4.95])
     pipeline = TaskPipeline(recognizer)
+    pipeline._test_merger = ReorderMerger()
+    pipeline._test_merger._formatter.format = lambda text: text
     for segment, phrase, last_timestamp in zip(
         segments, ("继续", second_phrase), (4.95, 0.04), strict=True,
     ):
         recognizer.text = phrase
         recognizer.tokens = list(phrase)
         recognizer.timestamps = [0.0, last_timestamp]
-        result = pipeline.process(Task(
+        result = _run(pipeline, Task(
             type="file", data=segment.data, offset=segment.offset,
             overlap=segment.overlap, task_id="zero-overlap", socket_id="socket",
             is_final=segment.is_final, time_start=0.0, time_submit=0.0,
+            seq_no=segments.index(segment),
         ))
 
     expected_text = "继续" + second_phrase
@@ -216,12 +235,14 @@ def test_positive_overlap_file_deduplicates_text_and_tokens():
     shared_timestamps = [5.125, 5.25]
     recognizer = _Recognizer("继续", list("继续"), shared_timestamps)
     pipeline = TaskPipeline(recognizer)
+    pipeline._test_merger = ReorderMerger()
     for segment in segments:
         recognizer.timestamps = [t - segment.offset for t in shared_timestamps]
-        result = pipeline.process(Task(
+        result = _run(pipeline, Task(
             type="file", data=segment.data, offset=segment.offset,
             overlap=segment.overlap, task_id="positive-overlap", socket_id="socket",
             is_final=segment.is_final, time_start=0.0, time_submit=0.0,
+            seq_no=segments.index(segment),
         ))
         assert result.is_final is segment.is_final
 
@@ -234,7 +255,7 @@ def test_positive_overlap_file_deduplicates_text_and_tokens():
 
 def test_initial_empty_file_result_is_a_valid_final_result():
     recognizer = _Recognizer("", [], [])
-    result = _pipeline(recognizer).process(_task("empty", samples=0))
+    result = _run(_pipeline(recognizer), _task("empty", samples=0))
 
     assert recognizer.calls == 0
     assert result.is_final is True
@@ -245,7 +266,7 @@ def test_initial_empty_file_result_is_a_valid_final_result():
 
 def test_file_native_timestamps_keep_text_independent_from_text_accu():
     recognizer = _Recognizer("普通回显", ["字幕"], [0.37])
-    result = _pipeline(recognizer).process(_task("native"))
+    result = _run(_pipeline(recognizer), _task("native"))
 
     assert result.text == "普通回显"
     assert result.text_accu == "字幕"
@@ -265,7 +286,7 @@ def test_file_aligner_timestamps_join_into_final_text():
                 ]
             )
 
-    result = _pipeline(recognizer, aligner=Aligner()).process(_task("aligner"))
+    result = _run(_pipeline(recognizer, aligner=Aligner()), _task("aligner"))
 
     assert result.text == "对齐结果"
     assert result.text_accu == "对齐"
@@ -275,9 +296,9 @@ def test_file_aligner_timestamps_join_into_final_text():
 
 def test_mic_without_real_tokens_keeps_uniform_character_fallback():
     recognizer = _Recognizer("测试", [], [])
-    result = _pipeline(recognizer).process(
-        _task("mic", task_type="mic", samples=1600)
-    )
+    result = _run(_pipeline(recognizer), _task(
+        "mic", task_type="mic", samples=1600
+    ))
 
     assert result.tokens == ["测", "试"]
     assert result.timestamps == [0.0, pytest.approx(0.05)]
@@ -286,9 +307,9 @@ def test_mic_without_real_tokens_keeps_uniform_character_fallback():
 
 def test_mic_no_token_fallback_excludes_ordinary_spaces():
     recognizer = _Recognizer("hello world", [], [])
-    result = _pipeline(recognizer).process(
-        _task("mic-space", task_type="mic", samples=1600)
-    )
+    result = _run(_pipeline(recognizer), _task(
+        "mic-space", task_type="mic", samples=1600
+    ))
 
     assert result.is_final is True
     assert result.text_accu == "hello world"
@@ -302,15 +323,15 @@ def test_mic_short_tail_and_nonfinal_keep_existing_boundaries():
     state = WorkerState()
     pipeline = _pipeline(recognizer, state=state)
 
-    nonfinal = pipeline.process(
-        _task("mic-bound", task_type="mic", samples=1600, is_final=False)
-    )
+    nonfinal = _run(pipeline, _task(
+        "mic-bound", task_type="mic", samples=1600, is_final=False
+    ))
     assert nonfinal.is_final is False
     assert recognizer.calls == 1
 
-    short_final = pipeline.process(
-        _task("mic-bound", task_type="mic", samples=1599, is_final=True)
-    )
+    short_final = _run(pipeline, _task(
+        "mic-bound", task_type="mic", samples=1599, is_final=True, seq_no=1
+    ))
     assert recognizer.calls == 1
     assert short_final.is_final is True
     assert short_final.text_accu == "hello world"
@@ -321,14 +342,14 @@ def test_mic_short_tail_and_nonfinal_keep_existing_boundaries():
 def test_mic_native_tokens_are_not_rejected_by_file_join_check(monkeypatch):
     recognizer = _Recognizer("hello world", ["hello", "world"], [0.0, 0.05])
     monkeypatch.setattr(
-        pipeline_module,
+        reorder_merger_module,
         "sync_tokens_from_text",
         lambda tokens, timestamps, text: (["hello"], [0.0]),
     )
 
-    result = _pipeline(recognizer).process(
-        _task("mic-native-join", task_type="mic")
-    )
+    result = _run(_pipeline(recognizer), _task(
+        "mic-native-join", task_type="mic"
+    ))
 
     assert result.is_final is True
     assert result.tokens == ["hello"]
@@ -340,26 +361,27 @@ def test_pipeline_rejects_native_mismatched_raw_arrays_before_merge():
     recognizer = _Recognizer("错误", ["错", "误"], [0.1])
 
     with pytest.raises(RuntimeError, match="tokens.*timestamps"):
-        _pipeline(recognizer).process(_task("raw-mismatch"))
+        _run(_pipeline(recognizer), _task("raw-mismatch"))
 
 
 def test_pipeline_rejects_final_sync_that_does_not_match_text_accu(monkeypatch):
     recognizer = _Recognizer("正文", ["正", "文"], [0.1, 0.2])
     monkeypatch.setattr(
-        pipeline_module,
+        reorder_merger_module,
         "sync_tokens_from_text",
         lambda tokens, timestamps, text: (["错"], [0.1]),
     )
 
-    with pytest.raises(RuntimeError, match="text_accu"):
-        _pipeline(recognizer).process(_task("final-mismatch"))
+    result = _run(_pipeline(recognizer), _task("final-mismatch"))
+    assert result.error_code == "inference_failed"
+    assert "text_accu" in result.error_message
 
 
 def test_http_owner_uses_the_same_final_contract():
     recognizer = _Recognizer("正文", ["正", "文"], [0.1, 0.2])
-    result = _pipeline(recognizer).process(
-        _task("http-owner", owner_kind="http")
-    )
+    result = _run(_pipeline(recognizer), _task(
+        "http-owner", owner_kind="http"
+    ))
 
     assert result.owner_kind == "http"
     assert "".join(result.tokens) == result.text_accu
@@ -372,8 +394,8 @@ def test_final_formats_text_once_when_equal_to_text_accu():
     formatter = _CountingFormatter()
     pipeline = _pipeline(recognizer, state=state, formatter=formatter)
 
-    pipeline.process(_task("once", samples=1600, is_final=False))
-    result = pipeline.process(_task("once", samples=1599, is_final=True))
+    _run(pipeline, _task("once", samples=1600, is_final=False))
+    result = _run(pipeline, _task("once", samples=1599, is_final=True, seq_no=1))
 
     assert recognizer.calls == 1
     assert formatter.calls == ["一二"]
@@ -385,7 +407,7 @@ def test_final_formats_text_and_accu_separately_when_different():
     # 二者不同时仍各跑一次，保持完全一致的独立语义（防护既有行为不回退）
     recognizer = _Recognizer("普通回显", ["字幕"], [0.37])
     formatter = _CountingFormatter()
-    result = _pipeline(recognizer, formatter=formatter).process(_task("twice"))
+    result = _run(_pipeline(recognizer, formatter=formatter), _task("twice"))
 
     assert formatter.calls == ["普通回显", "字幕"]
     assert result.text == "普通回显。"

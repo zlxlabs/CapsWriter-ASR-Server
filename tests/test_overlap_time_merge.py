@@ -10,6 +10,7 @@ import pytest
 from core.server.connection.ws_send import ws_send
 from core.server.merger import logger as merge_logger
 from core.server.merger.overlap_merge import merge_overlapping_tokens
+from core.server.reorder_merger import ReorderMerger
 from core.server.schema import Task
 from core.server.state import ServerState, TaskLifecycle, task_key_from_result
 from core.server.worker import pipeline as pipeline_module
@@ -213,17 +214,19 @@ def test_time_handoff_keeps_whole_tokens(left, right, window, expected):
 def _process_segments(monkeypatch, pieces, task_type, second_offset=15):
     recognizer = ProgrammableFakeEngine(supports_timestamps=task_type == "file")
     pipeline = pipeline_module.TaskPipeline(recognizer)
-    monkeypatch.setattr(pipeline.formatter, "format", lambda text: text)
+    merger = ReorderMerger()
+    merger._formatter.format = lambda text: text
     offsets = (0, second_offset)
     durations = (second_offset + 2, 6)
     for index, ((tokens, times), offset, duration) in enumerate(zip(pieces, offsets, durations, strict=True)):
         recognizer.result_text = "".join(tokens)
         recognizer.result_tokens = list(tokens) if times else []
         recognizer.result_timestamps = times
-        result = pipeline.process(Task(
+        task = Task(
             task_type, bytes(round(duration * 16_000) * 4), offset, 2, "overlap", "socket",
-            index == 1, 0, 0,
-        ))
+            index == 1, 0, 0, seq_no=index,
+        )
+        result = asyncio.run(merger.ingest(pipeline.process_segment(task)))[-1]
     assert result.is_final
     return result
 
@@ -250,8 +253,7 @@ def test_file_final_preserves_the_only_space_before_next_word(monkeypatch):
     assert result.timestamps == [15.1, 15.5, 17.1]
 
 
-@pytest.mark.asyncio
-async def test_file_final_websocket_payload_exports_positive_srt_cues(monkeypatch, tmp_path):
+def test_file_final_websocket_payload_exports_positive_srt_cues(monkeypatch, tmp_path):
     pieces = [(["甲", "。", "后句"], [16.02, 16.04, 16.06]), (["甲", "。", "续"], [1.19, 1.22, 2.2])]
     result = _process_segments(monkeypatch, pieces, "file")
     state = ServerState(queue_out=Queue())
@@ -260,7 +262,7 @@ async def test_file_final_websocket_payload_exports_positive_srt_cues(monkeypatc
     outbound = state.out_queues["socket"] = asyncio.Queue()
     state.queue_out.put_nowait(result)
     state.queue_out.put_nowait(None)
-    await asyncio.wait_for(ws_send(SimpleNamespace(state=state)), timeout=2)
+    asyncio.run(ws_send(SimpleNamespace(state=state)))
     payload = json.loads(outbound.get_nowait())
     assert payload["type"] == "result" and payload["task_id"] == "overlap"
     assert payload["is_final"] is True
