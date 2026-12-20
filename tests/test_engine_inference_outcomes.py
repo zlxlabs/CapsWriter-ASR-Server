@@ -38,6 +38,7 @@ class _NativeContext:
         attempt = self.attempts.popleft()
         self.tokens = iter({
             "exhaust": [TEXT] * 40 + [EOS],
+            "limit": [1, *range(4, 516)],
             "token": [TEXT] * 7 + [FAIL_TOKEN, EOS],
             "prefill": [TEXT, EOS],
             "normal": [TEXT, EOS],
@@ -85,7 +86,7 @@ def _make_engine(patch, name, native, audio_seen):
         return embd, 0.0
 
     def token_bytes(token):
-        assert token == TEXT
+        assert token > 0
         return TRANSCRIPT.encode()
 
     patch.setattr(llama, "LlamaBatch", _NativeBatch)
@@ -228,8 +229,9 @@ def _merge_final(segment):
         ("qwen", "prefill", 1, "Qwen3 GGUF 预填充失败：返回码 2"),
         ("qwen", "token", 1, "Qwen3 GGUF 逐词元解码失败：返回码 -3"),
         ("qwen", "exhaust", 4, "Qwen3 GGUF 熔断：4 轮解码均失败"),
+        ("qwen", "limit", 4, "Qwen3 GGUF 熔断：4 轮解码均失败（生成达到 512 token 上限"),
     ],
-    ids=["fun-exhaust", "fun-token", "qwen-prefill", "qwen-token", "qwen-exhaust"],
+    ids=["fun-exhaust", "fun-token", "qwen-prefill", "qwen-token", "qwen-exhaust", "qwen-limit"],
 )
 def test_known_failure_is_not_published_as_final(name, attempt, count, message, monkeypatch):
     monkeypatch.setattr(ServerConfig, "format_num", False)

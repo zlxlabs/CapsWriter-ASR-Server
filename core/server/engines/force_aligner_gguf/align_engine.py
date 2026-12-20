@@ -3,9 +3,10 @@ import numpy as np
 from typing import List, Optional
 
 from .inference.aligner import QwenForcedAligner as InternalAligner
-from .inference.schema import AlignerConfig, ForcedAlignResult
+from .inference.schema import AlignerConfig
 from ..base import BaseAlignEngine
 from ..language import get_language, ENGINE_ALIGNER
+from ..aligner_reconcile import clamp_aligned_items, ForcedAlignResult
 
 
 class QwenForceAligner(BaseAlignEngine):
@@ -37,12 +38,24 @@ class QwenForceAligner(BaseAlignEngine):
         # 语言映射：统一代码 → Aligner 英文明称，默认中文
         mapped = get_language(ENGINE_ALIGNER, language) if language else None
 
-        return self.engine.align(
+        # 底层先按相对时间完成标点还原；共享裁剪必须在叠加偏移前执行。
+        aligned = self.engine.align(
             audio=audio,
             text=text,
             language=mapped or "Chinese",
-            offset_sec=offset_sec
+            offset_sec=0.0
         )
+        duration = len(audio) / 16000.0
+        items = clamp_aligned_items(aligned.items, max_duration=duration)
+        shifted = [
+            type(item)(
+                text=item.text,
+                start_time=item.start_time + offset_sec,
+                end_time=item.end_time + offset_sec,
+            )
+            for item in items
+        ]
+        return ForcedAlignResult(items=shifted, performance=aligned.performance)
 
     def cleanup(self):
         """释放资源"""

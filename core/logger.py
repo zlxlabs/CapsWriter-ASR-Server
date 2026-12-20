@@ -126,10 +126,34 @@ class Logger:
         file_log_level = getattr(logging, level.upper(), logging.INFO)
         console_log_level = logging.WARNING  # 控制台强制只打印 WARNING 及以上
 
-        # 如果已经初始化过，更新级别并返回
+        # 如果已经初始化过，更新级别并在显式指定文件名时切换文件处理器。
         if name in cls._loggers:
             logger = cls._loggers[name]
             logger.setLevel(min(file_log_level, console_log_level))
+            if log_filename is not None:
+                desired = os.path.abspath(os.path.join(
+                    log_dir or os.path.join(str(Path(__file__).resolve().parents[1]), 'logs'),
+                    f'{log_filename}_latest.log',
+                ))
+                current = next(
+                    (handler for handler in logger.handlers
+                     if isinstance(handler, RotatingFileHandler)),
+                    None,
+                )
+                if current is None or os.path.abspath(current.baseFilename) != desired:
+                    if current is not None:
+                        logger.removeHandler(current)
+                        current.close()
+                    Path(os.path.dirname(desired)).mkdir(parents=True, exist_ok=True)
+                    replacement = RotatingFileHandler(
+                        desired, maxBytes=max_bytes, backupCount=5, encoding='utf-8'
+                    )
+                    replacement.setLevel(file_log_level)
+                    replacement.setFormatter(logging.Formatter(
+                        fmt='%(asctime)s.%(msecs)03d %(levelname)-5s [%(filename)20s:%(lineno)-3d] %(message)s',
+                        datefmt='%Y-%m-%d %H:%M:%S',
+                    ))
+                    logger.addHandler(replacement)
             for handler in logger.handlers:
                 if isinstance(handler, RotatingFileHandler):
                     handler.setLevel(file_log_level)
