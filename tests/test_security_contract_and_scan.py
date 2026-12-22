@@ -28,7 +28,7 @@ class ContractTests(unittest.TestCase):
 
     def test_scan_command(self):
         text = (ROOT / 'scripts/secret_scan.sh').read_text()
-        for value in ('detect-secrets==1.5.0', '--no-verify', "'ls-files'", "'-s'", "'cat-file'", "':.secrets.baseline'", "'--exclude-standard'", "'--'"):
+        for value in ('detect-secrets==1.5.0', '--no-verify', "'ls-files'", "'-s'", "'cat-file'", "':.secrets.baseline'", "'--exclude-standard'", "'--'", "stage != b'0'"):
             self.assertIn(value, text)
         self.assertNotIn('checkout-index', text)
 
@@ -107,6 +107,28 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(scan(), 0)
             (repo / 'tracked.txt').write_text(secret + 'AWS_ACCESS_KEY_ID = ' + 'AKIA' + 'I44QH8DHBEXAMPLE' + '\n')
             self.assertNotEqual(scan(), 0)
+
+            run('git', 'reset', '--hard', '-q', 'HEAD')
+            run('git', 'switch', '-qc', 'ours')
+            (repo / 'tracked.txt').write_text(secret)
+            run('git', 'add', 'tracked.txt')
+            run('git', 'commit', '-qm', 'ours contains fixture secret')
+            run('git', 'switch', '-qc', 'theirs', 'HEAD~1')
+            (repo / 'tracked.txt').write_text('theirs safe content\n')
+            run('git', 'add', 'tracked.txt')
+            run('git', 'commit', '-qm', 'theirs safe content')
+            merge = run('git', 'merge', '--no-edit', 'ours', check=False)
+            self.assertNotEqual(merge.returncode, 0)
+            unmerged = run('git', 'ls-files', '-u', '--', 'tracked.txt').stdout
+            for stage in (b'1', b'2', b'3'):
+                self.assertIn(b' ' + stage + b'\ttracked.txt', unmerged)
+            (repo / 'tracked.txt').write_text('safe\n')
+            conflict = run('bash', 'scripts/secret_scan.sh', check=False)
+            self.assertNotEqual(conflict.returncode, 0)
+            output = (conflict.stdout + conflict.stderr).decode(errors='replace')
+            self.assertRegex(conflict.stderr.decode(errors='replace'), r'tracked\.txt.*stage [123]')
+            self.assertNotIn(secret.strip(), output)
+            self.assertNotIn('AKIA' + 'IOSFODNN7EXAMPLE', output)
 
 
 if __name__ == '__main__':

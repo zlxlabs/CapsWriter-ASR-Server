@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 
 root = pathlib.Path.cwd()
@@ -31,6 +32,17 @@ def check(directory, files, baseline):
                 print(f"新疑似密钥: {path}:{entry['line_number']} ({entry['type']})", flush=True)
                 raise SystemExit(1)
 
+index_entries = []
+for entry in git('ls-files', '-s', '-z').split(b'\0'):
+    if not entry:
+        continue
+    metadata, raw_path = entry.split(b'\t', 1)
+    mode, oid, stage = metadata.split()
+    if stage != b'0':
+        print(f"索引冲突: {os.fsdecode(raw_path)} (stage {os.fsdecode(stage)})", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    index_entries.append((mode, oid, raw_path))
+
 tracked = paths(git('ls-files', '-c', '-z'))
 untracked = paths(git('ls-files', '-o', '--exclude-standard', '-z'), exclude)
 workspace = sorted({p for p in tracked + untracked if (root / p).is_file()})
@@ -38,11 +50,7 @@ check(root, workspace, (root / '.secrets.baseline').read_bytes())
 baseline = git('cat-file', 'blob', ':.secrets.baseline')
 with tempfile.TemporaryDirectory() as tmp:
     files = []
-    for entry in git('ls-files', '-s', '-z').split(b'\0'):
-        if not entry:
-            continue
-        metadata, raw_path = entry.split(b'\t', 1)
-        mode, oid, _stage = metadata.split()
+    for mode, oid, raw_path in index_entries:
         if mode not in (b'100644', b'100755', b'120000'):
             continue
         path = os.fsdecode(raw_path)
