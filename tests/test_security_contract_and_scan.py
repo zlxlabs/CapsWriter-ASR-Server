@@ -1,0 +1,85 @@
+import fnmatch
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ContractTests(unittest.TestCase):
+    def test_threat_model(self):
+        data = (ROOT / 'THREAT-MODEL.md').read_bytes()
+        text = data.decode('utf-8')
+        self.assertLessEqual(len(data), 2048)
+        for word in ('WebSocket', 'HTTP', 'proxy', 'SDK', '信任', '密钥'):
+            self.assertIn(word, text)
+
+    def test_review_partition(self):
+        patterns = (ROOT / '.gate/security-review-paths').read_text().splitlines()
+        for path in ('core/server/app.py', 'sdk/capswriter_asr/client.py', 'deploy/update.sh',
+                     'scripts/secret_scan.sh', 'config_server.py', 'requirements-server.txt',
+                     '.gitignore', 'THREAT-MODEL.md', '.gate/security-review-paths'):
+            self.assertTrue(any(fnmatch.fnmatchcase(path, p) for p in patterns), path)
+        for path in ('docs/README.md', 'tests/test_health.py', 'examples/websocket_transcribe.py', 'models/FireRed.ipynb'):
+            self.assertFalse(any(fnmatch.fnmatchcase(path, p) for p in patterns), path)
+
+    def test_scan_command(self):
+        text = (ROOT / 'scripts/secret_scan.sh').read_text()
+        for value in ('detect-secrets==1.5.0', '--no-verify', "'--cached'", "':.secrets.baseline'", "'--exclude-standard'"):
+            self.assertIn(value, text)
+
+
+@unittest.skipUnless(os.environ.get('RUN_SECRET_SCAN_TEST') == '1', '需要显式启用真实扫描')
+class ScanTests(unittest.TestCase):
+    def test_real_repository_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            def run(*args, check=True):
+                return subprocess.run(args, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
+            run('git', 'init', '-q')
+            run('git', 'config', 'user.email', 'test@example.invalid')
+            run('git', 'config', 'user.name', 'Test')
+            (repo / 'scripts').mkdir()
+            shutil.copy(ROOT / 'scripts/secret_scan.sh', repo / 'scripts/secret_scan.sh')
+            run('uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify')
+            baseline = run('uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify').stdout
+            (repo / '.secrets.baseline').write_bytes(baseline)
+            (repo / '.gitignore').write_text('ignored.txt\n')
+            (repo / 'tracked.txt').write_text('safe\n')
+            run('git', 'add', '.')
+            run('git', 'commit', '-qm', 'base')
+            def scan():
+                return run('bash', 'scripts/secret_scan.sh', check=False).returncode
+            secret = 'AWS_ACCESS_KEY_ID = ' + 'AKIA' + 'IOSFODNN7EXAMPLE' + '\n'
+            self.assertEqual(scan(), 0)
+            (repo / 'ignored.txt').write_text(secret)
+            self.assertEqual(scan(), 0)
+            (repo / 'tracked.txt').write_text(secret)
+            self.assertNotEqual(scan(), 0)
+            (repo / 'tracked.txt').write_text('safe\n')
+            (repo / 'new.txt').write_text(secret)
+            self.assertNotEqual(scan(), 0)
+            (repo / 'new.txt').unlink()
+            (repo / 'sub' / 'models').mkdir(parents=True)
+            (repo / 'sub' / 'models' / 'x.txt').write_text(secret)
+            self.assertNotEqual(scan(), 0)
+            (repo / 'sub' / 'models' / 'x.txt').unlink()
+            (repo / 'tracked.txt').write_text(secret)
+            run('git', 'add', 'tracked.txt')
+            (repo / 'tracked.txt').write_text('safe\n')
+            self.assertNotEqual(scan(), 0)
+            (repo / 'tracked.txt').write_text(secret)
+            updated = run('uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify', 'tracked.txt').stdout
+            (repo / '.secrets.baseline').write_bytes(updated)
+            self.assertNotEqual(scan(), 0)
+            run('git', 'add', '.secrets.baseline')
+            self.assertEqual(scan(), 0)
+            (repo / 'tracked.txt').write_text(secret + 'AWS_ACCESS_KEY_ID = ' + 'AKIA' + 'I44QH8DHBEXAMPLE' + '\n')
+            self.assertNotEqual(scan(), 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

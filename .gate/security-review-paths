@@ -1,0 +1,15 @@
+core/*
+sdk/*
+deploy/*
+scripts/*
+config_*.py
+start_*.py
+requirements*.txt
+.gitignore
+.github/*
+.gate/*
+THREAT-MODEL.md
+.secrets.baseline
+Makefile
+hot-server.txt
+.gitattributes
