@@ -55,6 +55,13 @@ class ScanTests(unittest.TestCase):
                 return run('bash', 'scripts/secret_scan.sh', check=False).returncode
             secret = 'AWS_ACCESS_KEY_ID = ' + 'AKIA' + 'IOSFODNN7EXAMPLE' + '\n'
             self.assertEqual(scan(), 0)
+            (repo / 'models').mkdir()
+            (repo / 'models' / 'leak.txt').write_text('safe\n')
+            run('git', 'add', 'models/leak.txt')
+            run('git', 'commit', '-qm', 'tracked model')
+            (repo / 'models' / 'leak.txt').write_text(secret)
+            self.assertNotEqual(scan(), 0)
+            (repo / 'models' / 'leak.txt').write_text('safe\n')
             (repo / 'ignored.txt').write_text(secret)
             self.assertEqual(scan(), 0)
             (repo / 'tracked.txt').write_text(secret)
