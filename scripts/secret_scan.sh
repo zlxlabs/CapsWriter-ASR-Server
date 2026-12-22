@@ -35,11 +35,22 @@ tracked = paths(git('ls-files', '-c', '-z'))
 untracked = paths(git('ls-files', '-o', '--exclude-standard', '-z'), exclude)
 workspace = sorted({p for p in tracked + untracked if (root / p).is_file()})
 check(root, workspace, (root / '.secrets.baseline').read_bytes())
-staged = paths(git('diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z'))
-if staged:
-    baseline = git('show', ':.secrets.baseline')
-    with tempfile.TemporaryDirectory() as tmp:
-        git('checkout-index', '-a', '-f', '--prefix=' + tmp + '/')
-        files = [p for p in tracked if (pathlib.Path(tmp) / p).is_file()]
-        check(tmp, files, baseline)
+baseline = git('cat-file', 'blob', ':.secrets.baseline')
+with tempfile.TemporaryDirectory() as tmp:
+    files = []
+    for entry in git('ls-files', '-s', '-z').split(b'\0'):
+        if not entry:
+            continue
+        metadata, raw_path = entry.split(b'\t', 1)
+        mode, oid, _stage = metadata.split()
+        if mode not in (b'100644', b'100755', b'120000'):
+            continue
+        path = os.fsdecode(raw_path)
+        if re.search(r'^\.secrets\.baseline$', path):
+            continue
+        destination = pathlib.Path(tmp) / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(git('cat-file', 'blob', os.fsdecode(oid)))
+        files.append(path)
+    check(tmp, files, baseline)
 PY

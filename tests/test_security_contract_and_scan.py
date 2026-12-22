@@ -28,8 +28,9 @@ class ContractTests(unittest.TestCase):
 
     def test_scan_command(self):
         text = (ROOT / 'scripts/secret_scan.sh').read_text()
-        for value in ('detect-secrets==1.5.0', '--no-verify', "'--cached'", "':.secrets.baseline'", "'--exclude-standard'"):
+        for value in ('detect-secrets==1.5.0', '--no-verify', "'ls-files'", "'-s'", "'cat-file'", "':.secrets.baseline'", "'--exclude-standard'", "'--'"):
             self.assertIn(value, text)
+        self.assertNotIn('checkout-index', text)
 
 
 @unittest.skipUnless(os.environ.get('RUN_SECRET_SCAN_TEST') == '1', '需要显式启用真实扫描')
@@ -74,6 +75,26 @@ class ScanTests(unittest.TestCase):
             (repo / 'sub' / 'models' / 'x.txt').write_text(secret)
             self.assertNotEqual(scan(), 0)
             (repo / 'sub' / 'models' / 'x.txt').unlink()
+            skipped = repo / 'skip-worktree.txt'
+            skipped.write_text(secret)
+            run('git', 'add', 'skip-worktree.txt')
+            run('git', 'commit', '-qm', 'skip-worktree fixture')
+            run('git', 'update-index', '--skip-worktree', 'skip-worktree.txt')
+            skipped.write_text('safe\n')
+            self.assertEqual(run('git', 'diff', '--cached', '--quiet', check=False).returncode, 0)
+            self.assertNotEqual(scan(), 0)
+            run('git', 'update-index', '--no-skip-worktree', 'skip-worktree.txt')
+            run('git', 'rm', '-q', '-f', 'skip-worktree.txt')
+            run('git', 'commit', '-qm', 'remove skip-worktree fixture')
+            self.assertEqual(scan(), 0)
+            link = repo / 'secret-link'
+            link.symlink_to(secret.strip())
+            run('git', 'add', 'secret-link')
+            link.unlink()
+            link.write_text('safe\n')
+            self.assertNotEqual(scan(), 0)
+            run('git', 'rm', '-q', '-f', 'secret-link')
+            self.assertEqual(scan(), 0)
             (repo / 'tracked.txt').write_text(secret)
             run('git', 'add', 'tracked.txt')
             (repo / 'tracked.txt').write_text('safe\n')
