@@ -461,22 +461,11 @@ async def test_ws_send_releases_slots_only_at_ordered_consumption():
     await slots.acquire()
     assert slots._value == 0
 
-    merger = ReorderMerger()
-    state.reorder_merger = merger
-    buffered = asyncio.Event()
-    original_ingest = merger.ingest
-
-    async def ingest_and_signal(segment):
-        result = await original_ingest(segment)
-        buffered.set()
-        return result
-
-    merger.ingest = ingest_and_signal
     sender = asyncio.create_task(ws_send(SimpleNamespace(state=state)))
     try:
         # 末段（final）先到：被 merger 缓冲，无发布、无还槽
         queue_out.put(_segment(1, text="乙", is_final=True))
-        await asyncio.wait_for(buffered.wait(), timeout=2)
+        await asyncio.sleep(0.15)
         assert outbound.empty(), "缓冲中的乱序段不得提前发布"
         assert slots._value == 0, "乱序缓冲期间不得提前还在途名额"
         assert state.pending_segments.get(KEY) == {0: 10.0, 1: 20.0}

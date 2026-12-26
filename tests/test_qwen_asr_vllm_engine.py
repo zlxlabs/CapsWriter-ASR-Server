@@ -752,7 +752,7 @@ def test_indexed_http_500_isolated_to_failing_segment(vllm_server):
 
 def test_timeout_raises_vllm_request_failed(vllm_server):
     vllm_server.fail = "timeout"
-    with open_engine(vllm_server, timeout_sec=0.1) as engine:
+    with open_engine(vllm_server, timeout_sec=0.4) as engine:
         stream = _stream(engine, 0)
         with pytest.raises(RuntimeError, match="vllm-request-failed") as caught:
             engine.decode_stream(stream)

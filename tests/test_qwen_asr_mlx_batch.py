@@ -48,7 +48,6 @@ from core.server.engines.qwen_asr_mlx.asr_engine import (
 from core.server.schema import SegmentResult, Task
 from core.server.state import WorkerState
 from core.server.worker.pipeline import TaskPipeline
-from core.server.worker import task_handler as task_handler_module
 from core.server.worker.task_handler import TaskBuffer, TaskHandler
 
 AUDIO_TOKEN_ID = 151676
@@ -877,50 +876,6 @@ class TimedQueue:
         return self.get(timeout=0)
 
 
-class _VirtualClock:
-    """受控单调时钟：仅供纯队列替身用例推进时间，不触碰实钟护栏用例。"""
-
-    def __init__(self):
-        self.now = 0.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-
-class VirtualTimedQueue:
-    """按受控时钟时刻吐任务的队列替身，不调用 time.sleep。"""
-
-    def __init__(self, schedule, clock: _VirtualClock):
-        self._schedule = list(schedule)
-        self._clock = clock
-        self._start = clock.monotonic()
-
-    def get(self, timeout=None):
-        deadline = None if timeout is None else self._clock.monotonic() + timeout
-        while True:
-            if not self._schedule:
-                if deadline is not None:
-                    self._clock.now = max(self._clock.now, deadline)
-                raise queue.Empty()
-            at, item = self._schedule[0]
-            target = self._start + at
-            if deadline is not None and target > deadline:
-                self._clock.now = max(self._clock.now, deadline)
-                raise queue.Empty()
-            self._clock.now = max(self._clock.now, target)
-            self._schedule.pop(0)
-            return item
-
-    def get_nowait(self):
-        return self.get(timeout=0)
-
-
-def _virtual_queue(monkeypatch, schedule):
-    clock = _VirtualClock()
-    monkeypatch.setattr(task_handler_module, "time", SimpleNamespace(monotonic=clock.monotonic))
-    return clock, VirtualTimedQueue(schedule, clock)
-
-
 def _handler(engine=None, queue_in=None, *, drain_batch=None):
     handler = TaskHandler(
         ListQueue([]) if queue_in is None else queue_in,
@@ -1026,51 +981,46 @@ def test_coalesce_does_not_wait_when_priority_or_final_present():
     assert time.monotonic() - started < 0.05
 
 
-def test_coalesce_breaks_immediately_when_mic_arrives(monkeypatch):
+def test_coalesce_breaks_immediately_when_mic_arrives():
     """凑批窗口内一旦 mic 到达就立刻返回，耗时远小于 wait_ms。"""
-    clock, queue_in = _virtual_queue(monkeypatch, [(0.05, _task("m0", "mic"))])
     handler = _handler(
         BatchFakeEngine(max_batch_size=8, batch_wait_ms=500),
-        queue_in=queue_in,
+        queue_in=TimedQueue([(0.05, _task("m0", "mic"))]),
     )
     handler.buffer.enqueue(_task("A", "file"))
-    started = clock.monotonic()
+    started = time.monotonic()
     assert handler._coalesce_for_batch(8, 500) is True
-    elapsed = clock.monotonic() - started
+    elapsed = time.monotonic() - started
     assert elapsed < 0.3, f"mic 到达后未及时中断凑批：{elapsed:.3f}s"
     assert handler.buffer.has_priority_task() is True
 
 
-def test_coalesce_breaks_immediately_when_final_segment_arrives(monkeypatch):
-    clock, queue_in = _virtual_queue(
-        monkeypatch, [(0.05, _task("B", "file", is_final=True))],
-    )
+def test_coalesce_breaks_immediately_when_final_segment_arrives():
     handler = _handler(
         BatchFakeEngine(max_batch_size=8, batch_wait_ms=500),
-        queue_in=queue_in,
+        queue_in=TimedQueue([(0.05, _task("B", "file", is_final=True))]),
     )
     handler.buffer.enqueue(_task("A", "file"))
-    started = clock.monotonic()
+    started = time.monotonic()
     assert handler._coalesce_for_batch(8, 500) is True
-    elapsed = clock.monotonic() - started
+    elapsed = time.monotonic() - started
     assert elapsed < 0.3, f"is_final 到达后未及时中断凑批：{elapsed:.3f}s"
     assert handler.buffer.has_final_task() is True
 
 
-def test_coalesce_fills_up_to_target_batch(monkeypatch):
-    clock, queue_in = _virtual_queue(monkeypatch, [
-        (0.02, _task("A", "file", seq_no=1)),
-        (0.04, _task("A", "file", seq_no=2)),
-        (0.50, _task("A", "file", seq_no=3)),
-    ])
+def test_coalesce_fills_up_to_target_batch():
     handler = _handler(
         BatchFakeEngine(max_batch_size=3, batch_wait_ms=500),
-        queue_in=queue_in,
+        queue_in=TimedQueue([
+            (0.02, _task("A", "file", seq_no=1)),
+            (0.04, _task("A", "file", seq_no=2)),
+            (0.50, _task("A", "file", seq_no=3)),
+        ]),
     )
     handler.buffer.enqueue(_task("A", "file", seq_no=0))
-    started = clock.monotonic()
+    started = time.monotonic()
     assert handler._coalesce_for_batch(3, 500) is True
-    elapsed = clock.monotonic() - started
+    elapsed = time.monotonic() - started
     assert handler.buffer.pending_count() == 3
     assert elapsed < 0.3, f"凑满后未及时返回：{elapsed:.3f}s"
 
@@ -1087,25 +1037,23 @@ def test_coalesce_gives_up_after_bounded_window():
     assert 0.08 <= elapsed < 0.5, f"凑批窗口未按 wait_ms 有界返回：{elapsed:.3f}s"
 
 
-def test_coalesce_returns_false_on_exit_sentinel(monkeypatch):
-    _clock, queue_in = _virtual_queue(monkeypatch, [(0.02, None)])
+def test_coalesce_returns_false_on_exit_sentinel():
     handler = _handler(
         BatchFakeEngine(max_batch_size=8, batch_wait_ms=500),
-        queue_in=queue_in,
+        queue_in=TimedQueue([(0.02, None)]),
     )
     handler.buffer.enqueue(_task("A", "file"))
     assert handler._coalesce_for_batch(8, 500) is False
 
 
-def test_coalesce_skips_inactive_owner_and_failed_tasks(monkeypatch):
-    _clock, queue_in = _virtual_queue(monkeypatch, [
-        (0.01, _task("gone", "file", socket_id="socket-gone")),
-        (0.02, _task("dead", "file")),
-        (0.03, _task("alive", "file", seq_no=1)),
-    ])
+def test_coalesce_skips_inactive_owner_and_failed_tasks():
     handler = _handler(
         BatchFakeEngine(max_batch_size=8, batch_wait_ms=200),
-        queue_in=queue_in,
+        queue_in=TimedQueue([
+            (0.01, _task("gone", "file", socket_id="socket-gone")),
+            (0.02, _task("dead", "file")),
+            (0.03, _task("alive", "file", seq_no=1)),
+        ]),
     )
     handler.failed_tasks.add(("ws", "socket-a", "dead"))
     handler.buffer.enqueue(_task("alive", "file", seq_no=0))
@@ -1277,6 +1225,11 @@ def test_loop_batches_file_segments_end_to_end():
     q_in.put(None)
     thread.join(timeout=5)
     assert not thread.is_alive()
+    while True:
+        try:
+            results.append(q_out.get_nowait())
+        except queue.Empty:
+            break
 
     assert len(engine.batch_calls) == 1
     assert engine.batch_calls[0]["count"] == 3
@@ -1303,6 +1256,11 @@ def test_loop_keeps_single_segment_path_for_engine_without_decode_streams():
     q_in.put(None)
     thread.join(timeout=5)
     assert not thread.is_alive()
+    while True:
+        try:
+            results.append(q_out.get_nowait())
+        except queue.Empty:
+            break
 
     assert engine.call_count == 2
     assert len(results) == 2
