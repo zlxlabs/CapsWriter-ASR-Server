@@ -252,22 +252,55 @@ async def test_real_ws_and_http_share_one_worker_without_key_pollution(tmp_path)
                         waited = True
                         await asyncio.wait_for(stop_drop.wait(), timeout=30)
 
+            drop_socket_id = None
+            drop_handler = None
+            drop_sender = None
             drop_task = asyncio.create_task(drop_streamer())
             try:
                 await wait_until(
                     lambda: len(ws_task_records(harness, "ws-drop")) >= 1,
                     "识别子进程收到被丢弃 WS 任务的段",
                 )
+                drop_keys = [
+                    key for key in harness.state.tasks
+                    if key[0] == "ws" and key[2] == "ws-drop"
+                ]
+                assert len(drop_keys) == 1, drop_keys
+                drop_socket_id = drop_keys[0][1]
+                drop_handler = harness.state.handler_tasks.get(drop_socket_id)
+                drop_sender = harness.state.sender_tasks.get(drop_socket_id)
             finally:
                 stop_drop.set()
                 drop_task.cancel()
                 await asyncio.gather(drop_task, return_exceptions=True)
                 await dropped.close()
+                await asyncio.wait_for(dropped.wait_closed(), timeout=5)
+            # 显式确认 ws-drop 服务端接收/发送协程完整退出并清理全部连接表
+            if drop_handler is not None:
+                await wait_until(
+                    drop_handler.done, "ws-drop 服务端接收协程退出", timeout=5.0
+                )
+                assert not drop_handler.cancelled() and drop_handler.exception() is None, (
+                    drop_handler.exception()
+                )
+            if drop_sender is not None:
+                await wait_until(
+                    drop_sender.done, "ws-drop 服务端发送协程退出", timeout=5.0
+                )
             # TaskKey = (owner_kind, owner_id, task_id)：断连清理后 ws-drop 这个
             # task_id 在三张表里都必须消失（key[2] 才是 task_id，owner_id 是 socket_id）
             await wait_until(
-                lambda: all(key[2] != "ws-drop" for key in harness.state.tasks),
-                "断开的 WS 任务从 state.tasks 移除",
+                lambda: (
+                    all(key[2] != "ws-drop" for key in harness.state.tasks)
+                    and drop_socket_id not in harness.state.sockets
+                    and drop_socket_id not in harness.state.sockets_id
+                    and drop_socket_id not in harness.state.connection_tasks
+                    and drop_socket_id not in harness.state.handler_tasks
+                    and drop_socket_id not in harness.state.sender_tasks
+                    and drop_socket_id not in harness.state.out_queues
+                ),
+                "断开的 WS 任务及连接表清理完成",
+                timeout=5.0,
             )
             assert [key for key in harness.state.tasks if key[2] == "ws-drop"] == []
             assert all(
@@ -277,12 +310,16 @@ async def test_real_ws_and_http_share_one_worker_without_key_pollution(tmp_path)
                 key[2] != "ws-drop" for key in harness.state.pending_segments
             ), harness.state.pending_segments
             settled = len(ws_task_records(harness, "ws-drop"))
-            # 断 WS 之后 HTTP 入口照常
+            observe_until = asyncio.get_running_loop().time() + 1.5
+            # 断 WS 之后 HTTP 入口照常；并行确保至少保留完整 1.5s 负向观察窗
             recovery_c = tmp_path / "resume_c.json"
             handle_c = await submit(harness, source, recovery_c, seg_duration=5.0, seg_overlap=1.0)
             assert (await wait_terminal(harness, recovery_c)).state == "DONE"
             transcript_c = await get_file_result_http(harness.base_url, resume_path=recovery_c)
             assert transcript_c.raw["task_id"] == handle_c.job_id
+            remaining = observe_until - asyncio.get_running_loop().time()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
             assert len(ws_task_records(harness, "ws-drop")) == settled, (
                 "断开的 WS 任务仍在被投递给识别子进程"
             )

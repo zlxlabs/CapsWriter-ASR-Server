@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import json
 import multiprocessing
@@ -1318,11 +1319,16 @@ async def running_server_with_ws(tmp_path: Path, inference: bool = True):
 
 
 def _ws_first_frame(task_id: str) -> str:
-    """真实 WS 首帧：空音频、非 final，任务被受理后停在等待更多音频的状态。"""
+    """真实 WS 首帧：1 个合法 f32le 零样本、非 final。
+
+    发 1 个样本（4 字节 << seg_duration=15s）不会触发切段，但能让服务端完成
+    分段校验、base64/时长校验并写入音频缓冲后推进 ``samples_total > 0``，
+    作为首帧处理完成的外部可观测判据。
+    """
     return json.dumps({
         "task_id": task_id,
         "source": "mic",
-        "data": "",
+        "data": base64.b64encode(b"\x00\x00\x00\x00").decode("ascii"),
         "is_final": False,
         "time_start": 0.0,
         "seg_duration": 15.0,
@@ -1337,8 +1343,9 @@ async def _ws_try_start(
     *,
     expect_reject: bool = False,
     timeout: float = 10.0,
+    post_accept_settle: float = 0.15,
 ):
-    """发真实 WS 首帧；受理等状态已设编码且非终态，拒绝等真实错误帧。"""
+    """发真实 WS 首帧；受理需首帧校验并入缓冲且短窗无错误帧，拒绝直等错误帧。"""
     connection = await websockets.connect(ws_url, max_size=None, ping_interval=None)
     await connection.send(_ws_first_frame(task_id))
     if expect_reject:
@@ -1346,17 +1353,24 @@ async def _ws_try_start(
         return connection, json.loads(raw)
     assert state is not None, "预期受理的 WS 启动辅助必须传入 state"
 
-    def _accepted() -> bool:
-        return any(
-            key[0] == "ws"
-            and key[2] == task_id
-            and record.encoding_set
-            and record.status not in {"DONE", "FAILED"}
-            for key, record in state.tasks.items()
-        )
+    def _validated_record():
+        for key, record in state.tasks.items():
+            if (
+                key[0] == "ws"
+                and key[2] == task_id
+                and record.encoding_set
+                and record.samples_total > 0
+                and record.status not in {"DONE", "FAILED"}
+            ):
+                return record
+        return None
 
     accepted_task = asyncio.create_task(
-        _wait_until(_accepted, f"WS 任务 {task_id} 进入已设编码非终态", timeout=timeout)
+        _wait_until(
+            lambda: _validated_record() is not None,
+            f"WS 任务 {task_id} 完成首帧校验并写入缓冲",
+            timeout=timeout,
+        )
     )
     recv_task = asyncio.create_task(connection.recv())
     try:
@@ -1366,7 +1380,17 @@ async def _ws_try_start(
         if recv_task in done:
             return connection, json.loads(recv_task.result())
         accepted_task.result()
-        return connection, None
+        # 短窗观察：确认首帧后半段处理未发出错误帧，且任务仍处非终态
+        try:
+            raw = await asyncio.wait_for(
+                asyncio.shield(recv_task), timeout=post_accept_settle
+            )
+        except asyncio.TimeoutError:
+            assert _validated_record() is not None, (
+                f"WS 任务 {task_id} 在受理观察窗内退出非终态"
+            )
+            return connection, None
+        return connection, json.loads(raw)
     finally:
         for task in (accepted_task, recv_task):
             if not task.done():
