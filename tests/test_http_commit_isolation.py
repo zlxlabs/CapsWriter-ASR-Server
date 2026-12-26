@@ -23,10 +23,6 @@ needs_aiohttp = pytest.mark.skipif(
     reason="未安装 aiohttp==3.14.3，HTTP listener 默认关闭",
 )
 
-HASH_BLOCK_ADMISSION_SECONDS = 2.0
-HASH_BLOCK_FAIL_JOB_SECONDS = 5.5
-
-
 class _StubApp:
     def __init__(self, loop):
         self.loop = loop
@@ -51,22 +47,23 @@ async def _running_server(data_dir: Path, inference: bool = True):
         await server.stop()
 
 
-def _install_slow_verify(monkeypatch, duration: float):
+def _install_slow_verify(monkeypatch):
     """让真实 ``_verify_source`` 在算哈希前同步阻塞，便于观察锁 / I/O worker 是否被占住。"""
     started = threading.Event()
+    release = threading.Event()
     finished = threading.Event()
     real = HttpStore._verify_source
 
     def slow(self, row):
         started.set()
-        time.sleep(duration)
         try:
+            assert release.wait(15), "哈希屏障等待放行超时"
             return real(self, row)
         finally:
             finished.set()
 
     monkeypatch.setattr(HttpStore, "_verify_source", slow)
-    return started, finished
+    return started, release, finished
 
 
 async def _http_create(client, base, payload: bytes, token: str, key: str):
@@ -117,24 +114,29 @@ async def _prepare_upload(client, base, payload: bytes, token: str, key: str) ->
 @needs_aiohttp
 @pytest.mark.asyncio
 async def test_ws_admission_completes_while_commit_hash_still_running(tmp_path, monkeypatch):
-    """commit 哈希持续 ≥2 秒期间，共享准入锁上的 count_active_tasks 必须在 1 秒内完成。"""
+    """commit 哈希阻塞期间，共享准入锁上的 count_active_tasks 必须在 1 秒内完成。"""
     payload = b"isolation-admission-payload"
     async with _running_server(tmp_path / "httpdata") as (server, base):
         async with httpx.AsyncClient(timeout=30) as client:
             upload_id = await _prepare_upload(client, base, payload, "tok-a", "key-a")
-            started, finished = _install_slow_verify(monkeypatch, HASH_BLOCK_ADMISSION_SECONDS)
+            started, release, finished = _install_slow_verify(monkeypatch)
             commit_task = asyncio.create_task(_http_commit(client, base, upload_id, "tok-a"))
-            assert await asyncio.to_thread(started.wait, 5.0), "commit 没有进入源文件哈希"
-            t0 = time.monotonic()
-            async with server._app.state.admission_lock:
-                total = await count_active_tasks(server._app.state)
-            elapsed = time.monotonic() - t0
-            assert not finished.is_set(), "哈希已结束，无法证明准入没有等待整文件 SHA-256"
-            assert elapsed < 1.0, (
-                f"WS 准入在哈希进行中耗时 {elapsed:.3f}s，超过 1 秒"
-            )
-            assert total >= 0
-            committed = await commit_task
+            try:
+                assert await asyncio.to_thread(started.wait, 5.0), "commit 没有进入源文件哈希"
+                async def count():
+                    async with server._app.state.admission_lock:
+                        return await count_active_tasks(server._app.state)
+                t0 = time.monotonic()
+                total = await asyncio.wait_for(count(), 1.0)
+                elapsed = time.monotonic() - t0
+                assert not finished.is_set(), "哈希已结束，无法证明准入没有等待整文件 SHA-256"
+                assert elapsed < 1.0, (
+                    f"WS 准入在哈希进行中耗时 {elapsed:.3f}s，超过 1 秒"
+                )
+                assert total >= 0
+            finally:
+                release.set()
+            committed = await asyncio.wait_for(commit_task, 10)
             assert committed.status_code == 202, committed.text
 
 
@@ -151,22 +153,25 @@ async def test_fail_job_write_completes_during_commit_hash(tmp_path, monkeypatch
             assert first_commit.status_code == 202, first_commit.text
             job_id = first_commit.json()["job_id"]
             second_id = await _prepare_upload(client, base, second, "tok-2", "key-2")
-            started, finished = _install_slow_verify(monkeypatch, HASH_BLOCK_FAIL_JOB_SECONDS)
+            started, release, finished = _install_slow_verify(monkeypatch)
             commit_task = asyncio.create_task(_http_commit(client, base, second_id, "tok-2"))
-            assert await asyncio.to_thread(started.wait, 5.0), "commit 没有进入源文件哈希"
-            t0 = time.monotonic()
-            fail_task = asyncio.create_task(server.fail_job(job_id, "probe"))
-            completed, _pending = await asyncio.wait({fail_task}, timeout=5.0)
-            elapsed = time.monotonic() - t0
-            assert fail_task in completed, (
-                f"fail_job 在哈希进行中超过 5 秒仍未完成（elapsed={elapsed:.3f}s）"
-            )
-            assert fail_task.exception() is None, (
-                f"fail_job 在哈希进行中异常退出：{fail_task.exception()!r}"
-            )
-            assert elapsed < 5.0
-            assert not finished.is_set(), "哈希已结束，无法证明 fail_job 没有排在整文件 SHA-256 后面"
-            second_commit = await commit_task
+            try:
+                assert await asyncio.to_thread(started.wait, 5.0), "commit 没有进入源文件哈希"
+                t0 = time.monotonic()
+                fail_task = asyncio.create_task(server.fail_job(job_id, "probe"))
+                completed, _pending = await asyncio.wait({fail_task}, timeout=5.0)
+                elapsed = time.monotonic() - t0
+                assert fail_task in completed, (
+                    f"fail_job 在哈希进行中超过 5 秒仍未完成（elapsed={elapsed:.3f}s）"
+                )
+                assert fail_task.exception() is None, (
+                    f"fail_job 在哈希进行中异常退出：{fail_task.exception()!r}"
+                )
+                assert elapsed < 5.0
+                assert not finished.is_set(), "哈希已结束，无法证明 fail_job 没有排在整文件 SHA-256 后面"
+            finally:
+                release.set()
+            second_commit = await asyncio.wait_for(commit_task, 10)
             assert second_commit.status_code == 202, second_commit.text
 
 

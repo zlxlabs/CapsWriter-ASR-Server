@@ -240,28 +240,6 @@ async def test_resume_queries_offset_and_only_sends_remaining_source_bytes(tmp_p
     async with TcpCapture(lambda _request: response(500, {"code": "unexpected"})) as unused:
         seed_recovery(resume_path, recovery_payload(source, unused.url, offset=4))
 
-        async def handler(request: TcpRequest):
-            if request.target == "/v1/uploads/upload-1":
-                assert request.method == "GET"
-                return response(
-                    200,
-                    {
-                        "upload_id": "upload-1",
-                        "state": "UPLOADING",
-                        "size_bytes": 10,
-                        "sha256": sha256(source.read_bytes()).hexdigest(),
-                        "confirmed_offset": 4,
-                        "expires_at": "2026-10-08T00:00:00Z",
-                    },
-                )
-            if request.target == "/v1/uploads/upload-1" and request.method == "PATCH":
-                raise AssertionError("unreachable")
-            if request.target == "/v1/uploads/upload-1/commit":
-                assert request.method == "POST"
-                return response(202, {"job_id": "job-1", "state": "QUEUED"})
-            raise AssertionError((request.method, request.target))
-
-        # The handler above needs to distinguish the same path by method.
         async def actual_handler(request: TcpRequest):
             if request.method == "GET":
                 return response(
