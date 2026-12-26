@@ -98,8 +98,8 @@ class FakeVLLM:
         self.fail_indexes = set()
         self.texts = {}
         self.finish_reason = None
-        self.slow = {}
-        self.pace = False
+        self.hold_until = {}
+        self.pace_barrier = 0
         self.seen = []
         self.health_auths = []
         self.completion_order = []
@@ -110,6 +110,13 @@ class FakeVLLM:
         self._thread = None
         self._runner = None
         self._stop_event = None
+        self._completion_cond = None
+        self._completed_indexes = set()
+        self._pace_gate = None
+        self._pace_waiting = 0
+        self._lock = threading.Lock()
+        self._timeout_entered = threading.Event()
+        self._timeout_releases = []
         self._ready = threading.Event()
         self._start_error = None
 
@@ -134,11 +141,25 @@ class FakeVLLM:
         if self._start_error is not None:
             raise self._start_error
 
+    def release_timeout_handlers(self, *, wait_entered: bool = False) -> int:
+        if wait_entered and not self._timeout_entered.wait(timeout=2.0):
+            raise AssertionError("假 vLLM 超时 handler 未被触发")
+        with self._lock:
+            pending = self._timeout_releases
+            self._timeout_releases = []
+            self._timeout_entered.clear()
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            for event in pending:
+                loop.call_soon_threadsafe(event.set)
+        return len(pending)
+
     def stop(self):
         loop = self._loop
         thread = self._thread
         if loop is None or thread is None or not thread.is_alive():
             return
+        self.release_timeout_handlers(wait_entered=False)
         if self._stop_event is not None:
             loop.call_soon_threadsafe(self._stop_event.set)
         thread.join(timeout=5)
@@ -148,6 +169,8 @@ class FakeVLLM:
     async def _serve(self):
         try:
             self._stop_event = asyncio.Event()
+            self._completion_cond = asyncio.Condition()
+            self._pace_gate = asyncio.Event()
             app = web.Application()
             app.router.add_get("/health", self._health)
             app.router.add_post("/v1/chat/completions", self._chat)
@@ -173,7 +196,11 @@ class FakeVLLM:
 
     async def _fail_response(self, kind: str):
         if self.fail == "timeout":
-            await asyncio.sleep(1.2)
+            release = asyncio.Event()
+            with self._lock:
+                self._timeout_releases.append(release)
+                self._timeout_entered.set()
+            await asyncio.wait_for(release.wait(), timeout=5.0)
             return None
         if self.fail == "500":
             return web.Response(status=500, text="boom")
@@ -195,13 +222,30 @@ class FakeVLLM:
             return web.Response(status=500, text=f"segment {index} failed")
         self.inflight += 1
         self.max_inflight = max(self.max_inflight, self.inflight)
-        delay = self.slow.get(index, 0.0)
-        if self.pace:
-            delay = max(delay, 0.05)
-        if delay:
-            await asyncio.sleep(delay)
+        waited = self.hold_until.get(index)
+        if waited:
+            async with self._completion_cond:
+                await asyncio.wait_for(
+                    self._completion_cond.wait_for(
+                        lambda: waited.issubset(self._completed_indexes)
+                    ),
+                    timeout=2.0,
+                )
+        if self.pace_barrier:
+            gate = self._pace_gate
+            self._pace_waiting += 1
+            if self._pace_waiting >= self.pace_barrier:
+                self._pace_waiting = 0
+                self._pace_gate = asyncio.Event()
+                gate.set()
+                await asyncio.sleep(0)
+            else:
+                await asyncio.wait_for(gate.wait(), timeout=2.0)
         self.inflight -= 1
         self.completion_order.append(index)
+        async with self._completion_cond:
+            self._completed_indexes.add(index)
+            self._completion_cond.notify_all()
         text = self.texts.get(index, f"段{index}")
         tagged = f"language Chinese<asr_text>{text}"
         if kind == "chat":
@@ -555,7 +599,7 @@ def _config_closed(base_url: str) -> VLLMEngineConfig:
 
 def test_chat_decode_preserves_order_and_strips_tags(vllm_server):
     vllm_server.texts = {0: "甲", 1: "乙", 2: "丙"}
-    vllm_server.slow = {0: 0.2}
+    vllm_server.hold_until = {0: {1, 2}}
     with open_engine(vllm_server) as engine:
         streams = [_stream(engine, 0), _stream(engine, 1), _stream(engine, 2)]
         engine.decode_streams(
@@ -590,12 +634,12 @@ def test_chat_length_finish_reason_is_a_visible_failure(vllm_server):
 
 def test_transcriptions_decode_preserves_order_and_maps_language(vllm_server):
     vllm_server.texts = {0: "甲", 1: "乙"}
-    vllm_server.slow = {0: 0.2}
     with open_engine(vllm_server, endpoint=" Transcriptions ") as engine:
         assert engine.config.endpoint == "transcriptions"
         streams = [_stream(engine, 0), _stream(engine, 1)]
         engine.decode_stream(streams[0], context="ctx", language="english")
         # 第二段走批接口，和第一段分开，避免和单段委托搅在同一次断言里。
+        vllm_server.hold_until = {0: {1}}
         engine.decode_streams(streams, contexts=["ctx", "   "], languages=["english", "auto"])
         assert [item.result.text for item in streams] == ["甲", "乙"]
     batch = [item for item in vllm_server.seen if item["endpoint"] == "transcriptions"]
@@ -708,23 +752,28 @@ def test_indexed_http_500_isolated_to_failing_segment(vllm_server):
 
 def test_timeout_raises_vllm_request_failed(vllm_server):
     vllm_server.fail = "timeout"
-    with open_engine(vllm_server, timeout_sec=0.4) as engine:
+    with open_engine(vllm_server, timeout_sec=0.1) as engine:
         stream = _stream(engine, 0)
         with pytest.raises(RuntimeError, match="vllm-request-failed") as caught:
             engine.decode_stream(stream)
+        # 双侧确认：请求确已进入挂起 handler 且客户端已完成真实 aiohttp 超时后再释放。
+        assert vllm_server.release_timeout_handlers(wait_entered=True) == 1
         assert "段序号=0" in str(caught.value)
+        assert "Timeout" in str(caught.value)
         assert stream.result.text == ""
 
         batched = _stream(engine, 0)
         engine.decode_streams([batched])
+        assert vllm_server.release_timeout_handlers(wait_entered=True) == 1
         assert isinstance(batched.result.error, RuntimeError)
         assert "vllm-request-failed" in str(batched.result.error)
         assert "段序号=0" in str(batched.result.error)
+        assert "Timeout" in str(batched.result.error)
         assert batched.result.text == ""
 
 
 def test_semaphore_caps_inflight_requests(vllm_server):
-    vllm_server.pace = True
+    vllm_server.pace_barrier = 2
     with open_engine(vllm_server, batch_size=2) as engine:
         streams = [_stream(engine, index) for index in range(4)]
         engine.decode_streams(streams)
