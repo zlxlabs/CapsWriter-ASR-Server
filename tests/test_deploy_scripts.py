@@ -25,11 +25,12 @@ def run_git(*args, cwd=None):
     )
 
 
-@pytest.fixture
-def deployment_clone(tmp_path):
-    origin = tmp_path / "origin.git"
-    seed = tmp_path / "seed"
-    clone = tmp_path / "clone"
+@pytest.fixture(scope="module")
+def _deployment_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("deploy-template")
+    origin = root / "origin.git"
+    seed = root / "seed"
+    clone = root / "clone"
     seed.mkdir()
     run_git("init", "--bare", "--initial-branch=main", origin)
     run_git("init", "--initial-branch=main", cwd=seed)
@@ -54,6 +55,19 @@ def deployment_clone(tmp_path):
     run_git("-C", seed, "remote", "add", "origin", origin)
     run_git("-C", seed, "push", "-u", "origin", "main", "--tags")
     run_git("clone", origin, clone)
+    return root
+
+
+@pytest.fixture
+def deployment_clone(_deployment_template, tmp_path):
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    clone = tmp_path / "clone"
+    for name in ("origin.git", "seed", "clone"):
+        shutil.copytree(_deployment_template / name, tmp_path / name, symlinks=True)
+    # 重写私有副本中 seed 与 clone 的 remote.origin.url，防止可变远端推进污染共享模板
+    run_git("-C", seed, "config", "remote.origin.url", origin)
+    run_git("-C", clone, "config", "remote.origin.url", origin)
     return clone
 
 
@@ -78,7 +92,11 @@ class HealthService:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), HealthHandler)
         self.server.health_status = status
         self.server.health_payload = payload or {}
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
 
     @property
     def port(self):
@@ -109,6 +127,9 @@ def prepare_fake_tools(tmp_path):
     deploy_python.write_text(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$DEPLOY_TEST_PYTHON_ARGS\"\n"
         "printf '%s\\n' \"${CW_MODEL_TYPE-unset}\" > \"$DEPLOY_TEST_MODEL_TYPE\"\n"
+        "if [ \"${1-}\" = \"-m\" ] && [ \"${2-}\" = \"pip\" ] && [ \"${3-}\" = \"--version\" ]; then\n"
+        "    exit \"${DEPLOY_TEST_PIP_VERSION_EXIT:-0}\"\n"
+        "fi\n"
         "exit \"${DEPLOY_TEST_PIP_EXIT:-0}\"\n",
         encoding="utf-8",
     )
@@ -158,14 +179,12 @@ import json
 import os
 import pathlib
 import sys
-import time
 
 args = sys.argv[1:]
 calls_path = pathlib.Path(os.environ["DEPLOY_TEST_CURL_CALLS"])
 calls = calls_path.read_text(encoding="utf-8").splitlines() if calls_path.exists() else []
 with calls_path.open("a", encoding="utf-8") as calls_file:
     calls_file.write(json.dumps(args) + "\\n")
-time.sleep(1)
 responses = json.loads(os.environ["DEPLOY_TEST_CURL_RESPONSES"])
 status, payload = responses[min(len(calls), len(responses) - 1)]
 if status is None:
@@ -180,6 +199,17 @@ sys.stdout.write(str(status))
     env["DEPLOY_TEST_CURL_CALLS"] = str(tmp_path / "curl-args.jsonl")
     env["DEPLOY_TEST_CURL_RESPONSES"] = "[]"
     return Path(env["DEPLOY_TEST_CURL_CALLS"])
+
+
+def make_minimal_bin(tmp_path):
+    """构造不含宿主 uv 的最小 PATH 目录，避免预检/安装失败路径误落宿主工具。"""
+    minimal_bin = tmp_path / "minimal-bin"
+    minimal_bin.mkdir()
+    for command in ("bash", "git", "dirname", "tr", "sed", "sleep", "mktemp", "rm", "cp"):
+        command_path = shutil.which(command)
+        assert command_path
+        (minimal_bin / command).symlink_to(command_path)
+    return minimal_bin
 
 
 def install_fake_uv(tmp_path, bin_dir, env):
@@ -261,7 +291,7 @@ def test_update_script_polls_health_until_sha_matches_or_times_out(deployment_cl
     matching = {**stale, "git_sha": git_sha}
     cases = (
         ([[200, stale], [200, stale], [200, matching]], "success", 60),
-        ([[200, stale]], "mismatch", 5), ([[None, {}]], "timeout", 5),
+        ([[200, stale]], "mismatch", 3), ([[None, {}]], "timeout", 3),
     )
     for responses, outcome, health_timeout in cases:
         env["DEPLOY_HEALTH_TIMEOUT"] = str(health_timeout)
@@ -343,7 +373,7 @@ def test_update_script_times_out_when_health_stays_503(deployment_clone, tmp_pat
 def test_update_script_uses_uv_when_python_has_no_pip(deployment_clone, tmp_path):
     bin_dir = prepare_fake_tools(tmp_path)
     env = update_environment(tmp_path, bin_dir, 6016)
-    env["DEPLOY_TEST_PIP_EXIT"] = "7"
+    env["DEPLOY_TEST_PIP_VERSION_EXIT"] = "7"
     install_fake_uv(tmp_path, bin_dir, env)
     git_sha = run_git("-C", deployment_clone, "rev-parse", "--short", "origin/main").stdout.strip()
     with HealthService(200, {"status": "ok", "git_sha": git_sha}) as health:
@@ -368,13 +398,8 @@ def test_update_script_dependency_preflight_keeps_old_head_without_pip_or_uv(
     original_head = run_git("-C", deployment_clone, "rev-parse", "HEAD").stdout.strip()
     bin_dir = prepare_fake_tools(tmp_path)
     env = update_environment(tmp_path, bin_dir, 6016)
-    env["DEPLOY_TEST_PIP_EXIT"] = "7"
-    minimal_bin = tmp_path / "minimal-bin"
-    minimal_bin.mkdir()
-    for command in ("bash", "git", "dirname", "tr", "sed", "sleep", "mktemp", "rm", "cp"):
-        command_path = shutil.which(command)
-        assert command_path
-        (minimal_bin / command).symlink_to(command_path)
+    env["DEPLOY_TEST_PIP_VERSION_EXIT"] = "7"
+    minimal_bin = make_minimal_bin(tmp_path)
     env["PATH"] = os.pathsep.join((str(bin_dir), str(minimal_bin)))
     result = run_update(deployment_clone, env)
     assert result.returncode != 0
@@ -406,12 +431,22 @@ def test_update_script_uses_origin_branch_sha_for_checkout_and_health(
 
 
 def test_update_script_does_not_restart_after_dependency_install_failure(deployment_clone, tmp_path):
+    run_git("-C", deployment_clone, "checkout", "--detach", "old")
+    old_head = run_git("-C", deployment_clone, "rev-parse", "HEAD").stdout.strip()
+    target_head = run_git("-C", deployment_clone, "rev-parse", "origin/main").stdout.strip()
+    assert old_head != target_head
     bin_dir = prepare_fake_tools(tmp_path)
-    with HealthService(200, {"status": "ok", "git_sha": "unused"}) as health:
-        env = update_environment(tmp_path, bin_dir, health.port)
-        env["DEPLOY_TEST_PIP_EXIT"] = "7"
-        result = run_update(deployment_clone, env)
+    minimal_bin = make_minimal_bin(tmp_path)
+    env = update_environment(tmp_path, bin_dir, 6016)
+    env["PATH"] = os.pathsep.join((str(bin_dir), str(minimal_bin)))
+    env["DEPLOY_TEST_PIP_EXIT"] = "7"
+    result = run_update(deployment_clone, env)
     assert result.returncode != 0
+    assert "依赖预检失败" not in result.stderr
+    assert run_git("-C", deployment_clone, "rev-parse", "HEAD").stdout.strip() == target_head
+    assert (tmp_path / "python-argv.log").read_text(encoding="utf-8").splitlines() == [
+        "-m", "pip", "install", "-r", "requirements-server-linux.txt",
+    ]
     assert not (tmp_path / "pm2-argv.log").exists()
 
 

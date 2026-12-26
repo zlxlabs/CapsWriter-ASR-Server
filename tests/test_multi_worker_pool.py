@@ -769,12 +769,11 @@ class PoolHandle:
         try:
             if self.process is not None and self.process.is_alive():
                 pgid = self.process.pid
-                self.process.kill()
-                await asyncio.to_thread(self.process.join, 10)
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
-                    pass
+                    self.process.kill()
+                await asyncio.to_thread(self.process.join, 10)
             for pid in self.worker_pids:
                 if _pid_alive(pid):
                     try:
