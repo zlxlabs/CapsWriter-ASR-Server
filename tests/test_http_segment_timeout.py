@@ -105,6 +105,7 @@ async def test_http_segment_timeout_does_not_fail_active_ws_or_exit_service(tmp_
         assert await asyncio.to_thread(entered.wait, 20), (
             f"假引擎未开始 HTTP 推理：{list(harness.calls)!r}"
         )
+        entered_at = asyncio.get_running_loop().time()
         http_worker_tasks = [
             item for item in harness.received
             if item.get("event") == "task" and item.get("task_id") == handle.job_id
@@ -122,8 +123,15 @@ async def test_http_segment_timeout_does_not_fail_active_ws_or_exit_service(tmp_
             before = await _wait_for_health(harness.ws_url, 2)
             assert before["worker_alive"] is True
 
-            failed = await _wait_http_failed(harness, handle.job_id)
+            # 严格小于原 5s 故障持续时间：防止超时值过大时被屏障掩盖而不红。
+            timeout_budget = 4.5
+            remaining = max(0.0, timeout_budget - (asyncio.get_running_loop().time() - entered_at))
+            failed = await _wait_http_failed(harness, handle.job_id, timeout=remaining)
+            timeout_elapsed = asyncio.get_running_loop().time() - entered_at
             assert failed == {"state": "FAILED", "error_code": "inference_timeout"}
+            assert timeout_elapsed < timeout_budget, (
+                f"HTTP 段超时耗时 {timeout_elapsed:.2f}s，超出 {timeout_budget}s 上界"
+            )
 
             # 基线实现会在上述 FAILED 落库后把 WS 置为 internal 并退出主进程；
             # 修复后 HTTP 终态不影响该 WS 接收连接和活动名额。
