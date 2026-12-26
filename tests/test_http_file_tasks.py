@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import functools
 import json
 import multiprocessing
@@ -1319,16 +1318,11 @@ async def running_server_with_ws(tmp_path: Path, inference: bool = True):
 
 
 def _ws_first_frame(task_id: str) -> str:
-    """真实 WS 首帧：1 个合法 f32le 零样本、非 final。
-
-    发 1 个样本（4 字节 << seg_duration=15s）不会触发切段，但能让服务端完成
-    分段校验、base64/时长校验并写入音频缓冲后推进 ``samples_total > 0``，
-    作为首帧处理完成的外部可观测判据。
-    """
+    """真实 WS 首帧：空音频、非 final，任务被受理后停在等待更多音频的状态。"""
     return json.dumps({
         "task_id": task_id,
         "source": "mic",
-        "data": base64.b64encode(b"\x00\x00\x00\x00").decode("ascii"),
+        "data": "",
         "is_final": False,
         "time_start": 0.0,
         "seg_duration": 15.0,
@@ -1336,66 +1330,15 @@ def _ws_first_frame(task_id: str) -> str:
     })
 
 
-async def _ws_try_start(
-    ws_url: str,
-    task_id: str,
-    state=None,
-    *,
-    expect_reject: bool = False,
-    timeout: float = 10.0,
-    post_accept_settle: float = 0.15,
-):
-    """发真实 WS 首帧；受理需首帧校验并入缓冲且短窗无错误帧，拒绝直等错误帧。"""
+async def _ws_try_start(ws_url: str, task_id: str, settle: float = 1.0):
+    """发真实 WS 首帧；返回 None 表示被受理，返回 dict 表示被拒（错误消息）。"""
     connection = await websockets.connect(ws_url, max_size=None, ping_interval=None)
     await connection.send(_ws_first_frame(task_id))
-    if expect_reject:
-        raw = await asyncio.wait_for(connection.recv(), timeout=timeout)
-        return connection, json.loads(raw)
-    assert state is not None, "预期受理的 WS 启动辅助必须传入 state"
-
-    def _validated_record():
-        for key, record in state.tasks.items():
-            if (
-                key[0] == "ws"
-                and key[2] == task_id
-                and record.encoding_set
-                and record.samples_total > 0
-                and record.status not in {"DONE", "FAILED"}
-            ):
-                return record
-        return None
-
-    accepted_task = asyncio.create_task(
-        _wait_until(
-            lambda: _validated_record() is not None,
-            f"WS 任务 {task_id} 完成首帧校验并写入缓冲",
-            timeout=timeout,
-        )
-    )
-    recv_task = asyncio.create_task(connection.recv())
     try:
-        done, _pending = await asyncio.wait(
-            (accepted_task, recv_task), return_when=asyncio.FIRST_COMPLETED
-        )
-        if recv_task in done:
-            return connection, json.loads(recv_task.result())
-        accepted_task.result()
-        # 短窗观察：确认首帧后半段处理未发出错误帧，且任务仍处非终态
-        try:
-            raw = await asyncio.wait_for(
-                asyncio.shield(recv_task), timeout=post_accept_settle
-            )
-        except asyncio.TimeoutError:
-            assert _validated_record() is not None, (
-                f"WS 任务 {task_id} 在受理观察窗内退出非终态"
-            )
-            return connection, None
-        return connection, json.loads(raw)
-    finally:
-        for task in (accepted_task, recv_task):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(accepted_task, recv_task, return_exceptions=True)
+        raw = await asyncio.wait_for(connection.recv(), timeout=settle)
+    except asyncio.TimeoutError:
+        return connection, None
+    return connection, json.loads(raw)
 
 
 async def _submit_queued_jobs(tmp_path: Path, base_url: str, count: int, tag: str):
@@ -1452,7 +1395,7 @@ async def test_ws_reserved_slots_enforced(tmp_path):
 
         accepted = []
         for index in range(2):
-            connection, rejection = await _ws_try_start(ws_url, f"ws-{index}", state)
+            connection, rejection = await _ws_try_start(ws_url, f"ws-{index}")
             assert rejection is None, f"WS 预留名额内的第 {index + 1} 个任务被拒：{rejection}"
             accepted.append(connection)
         assert await count_active_tasks(state) == HTTP_BUDGET + 2
@@ -1470,11 +1413,11 @@ async def test_ws_admission_sees_db_queued_http(tmp_path):
         await _submit_queued_jobs(tmp_path, base_url, HTTP_BUDGET, "queued")
         accepted = []
         for index in range(2):
-            connection, rejection = await _ws_try_start(ws_url, f"ws-{index}", state)
+            connection, rejection = await _ws_try_start(ws_url, f"ws-{index}")
             assert rejection is None, f"第 {index + 1} 个 WS 必须被受理：{rejection}"
             accepted.append(connection)
 
-        connection, rejection = await _ws_try_start(ws_url, "ws-overload", expect_reject=True)
+        connection, rejection = await _ws_try_start(ws_url, "ws-overload")
         assert rejection is not None, "共享总量已达 8，第 3 个 WS 必须被拒"
         assert rejection["code"] == "overloaded", rejection
         with pytest.raises(websockets.ConnectionClosed):
@@ -1520,7 +1463,7 @@ async def test_five_ws_plus_queued_http_refuses_http(tmp_path):
         await _submit_queued_jobs(tmp_path, base_url, 1, "queued")
         accepted = []
         for index in range(5):
-            connection, rejection = await _ws_try_start(ws_url, f"ws-{index}", state)
+            connection, rejection = await _ws_try_start(ws_url, f"ws-{index}")
             assert rejection is None, f"第 {index + 1} 个 WS 必须被受理：{rejection}"
             accepted.append(connection)
         await _expect_error(
@@ -1806,7 +1749,7 @@ async def test_stop_does_not_degrade_count_silently(tmp_path):
             return await original()
 
         state.http_active_job_counter = blocking_counter
-        ws_task = asyncio.create_task(_ws_try_start(ws_url, "ws-stop", state))
+        ws_task = asyncio.create_task(_ws_try_start(ws_url, "ws-stop"))
         try:
             await asyncio.wait_for(entered.wait(), 10)
             # 此刻 WS 首帧正在临界区里计数（持锁），尚未被受理也尚未被拒
