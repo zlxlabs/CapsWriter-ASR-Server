@@ -465,35 +465,47 @@ async def test_real_container_upload_then_other_connection_takes_done_result(
 @pytest.mark.asyncio
 async def test_running_job_result_is_not_ready_and_exposes_nothing(tmp_path):
     """识别进行中：GET job 是持久化的 RUNNING，GET result 是 409 result_not_ready。"""
-    stalled = dict(FAKE_ENGINE, delay_on_call=1, delay_seconds=3.0)
+    entered = multiprocessing.Event()
+    release = multiprocessing.Event()
+    stalled = dict(
+        FAKE_ENGINE,
+        barrier_on_call=1,
+        barrier_entered=entered,
+        barrier_release=release,
+    )
     source = make_container(tmp_path, "speech.mp3", seconds=20.0)
     recovery = tmp_path / "resume.json"
     async with running_runner_server(tmp_path, options=stalled) as harness:
-        handle = await submit(harness, source, recovery, seg_duration=5.0, seg_overlap=1.0)
-        # 识别进行中从另一连接观察：RUNNING 必须来自 SQLite（唯一真源），
-        # 而不是 route 里的内存态或推断
-        status = await wait_state(harness, recovery, "RUNNING")
-        assert status.result_available is False
-        row = harness.read_db(
-            "SELECT state, started_at FROM jobs WHERE job_id=?", (handle.job_id,)
-        )[0]
-        assert row["state"] == "RUNNING"
-        assert row["started_at"] is not None, "RUNNING 必须带 started_at"
-        response = await raw_get(harness, recovery, "/result")
-        assert response.status_code == 409
-        body = response.json()
-        assert body["code"] == "result_not_ready"
-        assert "tokens" not in body and "text_accu" not in body
-        with pytest.raises(AsrError) as info:
-            await get_file_result_http(harness.base_url, resume_path=recovery)
-        assert info.value.code == "result_not_ready"
-        assert harness.read_db("SELECT COUNT(*) AS n FROM results")[0]["n"] == 0
-        # 终态后 RUNNING 不回退：真实收尾后才允许离开运行态
-        assert (await wait_terminal(harness, recovery)).state == "DONE"
-        final = harness.read_db(
-            "SELECT state, error_code FROM jobs WHERE job_id=?", (handle.job_id,)
-        )[0]
-        assert final["state"] == "DONE" and final["error_code"] is None
+        try:
+            handle = await submit(harness, source, recovery, seg_duration=5.0, seg_overlap=1.0)
+            # 识别进行中从另一连接观察：RUNNING 必须来自 SQLite（唯一真源），
+            # 而不是 route 里的内存态或推断
+            status = await wait_state(harness, recovery, "RUNNING")
+            assert await asyncio.to_thread(entered.wait, 15), "假引擎未进入第 1 次调用"
+            assert status.result_available is False
+            row = harness.read_db(
+                "SELECT state, started_at FROM jobs WHERE job_id=?", (handle.job_id,)
+            )[0]
+            assert row["state"] == "RUNNING"
+            assert row["started_at"] is not None, "RUNNING 必须带 started_at"
+            response = await raw_get(harness, recovery, "/result")
+            assert response.status_code == 409
+            body = response.json()
+            assert body["code"] == "result_not_ready"
+            assert "tokens" not in body and "text_accu" not in body
+            with pytest.raises(AsrError) as info:
+                await get_file_result_http(harness.base_url, resume_path=recovery)
+            assert info.value.code == "result_not_ready"
+            assert harness.read_db("SELECT COUNT(*) AS n FROM results")[0]["n"] == 0
+            # 终态后 RUNNING 不回退：真实收尾后才允许离开运行态
+            release.set()
+            assert (await wait_terminal(harness, recovery)).state == "DONE"
+            final = harness.read_db(
+                "SELECT state, error_code FROM jobs WHERE job_id=?", (handle.job_id,)
+            )[0]
+            assert final["state"] == "DONE" and final["error_code"] is None
+        finally:
+            release.set()
 
 
 @pytest.mark.asyncio
@@ -584,49 +596,59 @@ async def test_record_result_rejects_tokens_text_accu_mismatch(tmp_path):
     from core.server.http_store import HttpStoreError
     from core.server.schema import Result
 
-    stalled = dict(FAKE_ENGINE, delay_on_call=1, delay_seconds=3.0)
+    entered = multiprocessing.Event()
+    release = multiprocessing.Event()
+    stalled = dict(
+        FAKE_ENGINE,
+        barrier_on_call=1,
+        barrier_entered=entered,
+        barrier_release=release,
+    )
     source = make_container(tmp_path, "speech.mp3")
     async with running_runner_server(tmp_path, options=stalled) as harness:
-        ok_recovery = tmp_path / "resume_ok.json"
-        bad_recovery = tmp_path / "resume_bad.json"
-        ok_handle = await submit(
-            harness, source, ok_recovery, seg_duration=5.0, seg_overlap=1.0
-        )
-        bad_handle = await submit(
-            harness, source, bad_recovery, seg_duration=5.0, seg_overlap=1.0
-        )
-
-        def payload_for(job_id: str, text_accu: str) -> dict:
-            # 用真实 producer 函数构造 payload，只改 text_accu 这一个字段
-            return http_result_payload(Result(
-                task_id=job_id, socket_id="", type="file", owner_kind="http",
-                duration=20.0, time_start=1.0, time_submit=2.0, time_complete=3.0,
-                text="正文", text_accu=text_accu,
-                tokens=["正", "文"], timestamps=[0.1, 0.2], is_final=True,
-            ))
-
-        await harness.http_server.record_result(
-            ok_handle.job_id, payload_for(ok_handle.job_id, "正文")
-        )
-        accepted = harness.read_db(
-            "SELECT state FROM jobs WHERE job_id=?", (ok_handle.job_id,)
-        )[0]
-        assert accepted["state"] == "DONE", "拼接一致的 payload 必须能被接受，否则反例无效"
-
-        with pytest.raises(HttpStoreError) as info:
-            await harness.http_server.record_result(
-                bad_handle.job_id, payload_for(bad_handle.job_id, "正文不一致")
+        try:
+            ok_recovery = tmp_path / "resume_ok.json"
+            bad_recovery = tmp_path / "resume_bad.json"
+            ok_handle = await submit(
+                harness, source, ok_recovery, seg_duration=5.0, seg_overlap=1.0
             )
-        assert info.value.code == "invalid_result"
-        assert info.value.status == 422
-        rejected = harness.read_db(
-            "SELECT state, error_code FROM jobs WHERE job_id=?", (bad_handle.job_id,)
-        )[0]
-        assert rejected["state"] in {"QUEUED", "RUNNING"}
-        assert rejected["error_code"] is None
-        assert harness.read_db(
-            "SELECT COUNT(*) AS n FROM results WHERE job_id=?", (bad_handle.job_id,)
-        )[0]["n"] == 0
+            bad_handle = await submit(
+                harness, source, bad_recovery, seg_duration=5.0, seg_overlap=1.0
+            )
+
+            def payload_for(job_id: str, text_accu: str) -> dict:
+                # 用真实 producer 函数构造 payload，只改 text_accu 这一个字段
+                return http_result_payload(Result(
+                    task_id=job_id, socket_id="", type="file", owner_kind="http",
+                    duration=20.0, time_start=1.0, time_submit=2.0, time_complete=3.0,
+                    text="正文", text_accu=text_accu,
+                    tokens=["正", "文"], timestamps=[0.1, 0.2], is_final=True,
+                ))
+
+            await harness.http_server.record_result(
+                ok_handle.job_id, payload_for(ok_handle.job_id, "正文")
+            )
+            accepted = harness.read_db(
+                "SELECT state FROM jobs WHERE job_id=?", (ok_handle.job_id,)
+            )[0]
+            assert accepted["state"] == "DONE", "拼接一致的 payload 必须能被接受，否则反例无效"
+
+            with pytest.raises(HttpStoreError) as info:
+                await harness.http_server.record_result(
+                    bad_handle.job_id, payload_for(bad_handle.job_id, "正文不一致")
+                )
+            assert info.value.code == "invalid_result"
+            assert info.value.status == 422
+            rejected = harness.read_db(
+                "SELECT state, error_code FROM jobs WHERE job_id=?", (bad_handle.job_id,)
+            )[0]
+            assert rejected["state"] in {"QUEUED", "RUNNING"}
+            assert rejected["error_code"] is None
+            assert harness.read_db(
+                "SELECT COUNT(*) AS n FROM results WHERE job_id=?", (bad_handle.job_id,)
+            )[0]["n"] == 0
+        finally:
+            release.set()
 
 
 @pytest.mark.asyncio
@@ -913,7 +935,14 @@ async def test_http_owner_released_before_persist(tmp_path, monkeypatch, trigger
 async def _probe_release_order_fail_active_tasks(tmp_path, monkeypatch):
     """fail_active_tasks 路径：进程内直调，卡住 FAILED 持久写验证 owner/闸门。"""
     ffmpeg_log = install_recording_ffmpeg(tmp_path, monkeypatch)
-    stalled = dict(FAKE_ENGINE, delay_on_call=1, delay_seconds=5.0)
+    entered_engine = multiprocessing.Event()
+    release_engine = multiprocessing.Event()
+    stalled = dict(
+        FAKE_ENGINE,
+        barrier_on_call=1,
+        barrier_entered=entered_engine,
+        barrier_release=release_engine,
+    )
     source_a = make_container(tmp_path, "probe_a.mp3")
     source_b = make_container(tmp_path, "probe_b.mp3")
 
@@ -931,53 +960,54 @@ async def _probe_release_order_fail_active_tasks(tmp_path, monkeypatch):
         monkeypatch.setattr(harness.http_server, "fail_job", blocked_fail_job)
         recovery_a = tmp_path / "probe_a.json"
         recovery_b = tmp_path / "probe_b.json"
-        handle_a = await submit(
-            harness, source_a, recovery_a, seg_duration=5.0, seg_overlap=1.0
-        )
-        handle_b = await submit(
-            harness, source_b, recovery_b, seg_duration=5.0, seg_overlap=1.0
-        )
-        job_a, job_b = handle_a.job_id, handle_b.job_id
-        assert (await wait_state(harness, recovery_a, "RUNNING")).state == "RUNNING"
-        await _wait_engine_calls(harness, 1)
-
-        trigger_task = asyncio.create_task(
-            fail_active_tasks(harness.state, "internal", "R4 探针：释放前必须先落库")
-        )
-
-        async def sample() -> dict:
-            row = harness.read_db(
-                "SELECT state, error_code FROM jobs WHERE job_id=?", (job_a,)
-            )[0]
-            record = harness.state.tasks.get(make_task_key("http", job_a))
-            b_status = await get_file_job_http(
-                harness.base_url, resume_path=recovery_b
-            )
-            return {
-                "a_db": (row["state"], row["error_code"]),
-                "a_owner": job_a in list(harness.state.active_http_jobs),
-                "a_record_terminal": (
-                    record is None or record.status in {"DONE", "FAILED"}
-                ),
-                "b_state": b_status.state,
-                "decode_starts": len(read_ffmpeg_starts(ffmpeg_log)),
-            }
-
-        def invariant(s: dict) -> bool:
-            return (
-                s["a_db"] == ("RUNNING", None)
-                and s["a_owner"]
-                and not s["a_record_terminal"]
-                and s["b_state"] == "QUEUED"
-                and s["decode_starts"] == 1
-            )
-
-        # 卡住窗口：不变式必须全程成立；任何提前释放的形态立即收集证据变红
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 15
-        good_since = None
-        violation = None
         try:
+            handle_a = await submit(
+                harness, source_a, recovery_a, seg_duration=5.0, seg_overlap=1.0
+            )
+            handle_b = await submit(
+                harness, source_b, recovery_b, seg_duration=5.0, seg_overlap=1.0
+            )
+            job_a, job_b = handle_a.job_id, handle_b.job_id
+            assert (await wait_state(harness, recovery_a, "RUNNING")).state == "RUNNING"
+            assert await asyncio.to_thread(entered_engine.wait, 30), "假引擎未进入第 1 次调用"
+            await _wait_engine_calls(harness, 1)
+
+            trigger_task = asyncio.create_task(
+                fail_active_tasks(harness.state, "internal", "R4 探针：释放前必须先落库")
+            )
+
+            async def sample() -> dict:
+                row = harness.read_db(
+                    "SELECT state, error_code FROM jobs WHERE job_id=?", (job_a,)
+                )[0]
+                record = harness.state.tasks.get(make_task_key("http", job_a))
+                b_status = await get_file_job_http(
+                    harness.base_url, resume_path=recovery_b
+                )
+                return {
+                    "a_db": (row["state"], row["error_code"]),
+                    "a_owner": job_a in list(harness.state.active_http_jobs),
+                    "a_record_terminal": (
+                        record is None or record.status in {"DONE", "FAILED"}
+                    ),
+                    "b_state": b_status.state,
+                    "decode_starts": len(read_ffmpeg_starts(ffmpeg_log)),
+                }
+
+            def invariant(s: dict) -> bool:
+                return (
+                    s["a_db"] == ("RUNNING", None)
+                    and s["a_owner"]
+                    and not s["a_record_terminal"]
+                    and s["b_state"] == "QUEUED"
+                    and s["decode_starts"] == 1
+                )
+
+            # 卡住窗口：不变式必须全程成立；任何提前释放的形态立即收集证据变红
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 15
+            good_since = None
+            violation = None
             while loop.time() < deadline:
                 current = await sample()
                 if not invariant(current):
@@ -1011,6 +1041,7 @@ async def _probe_release_order_fail_active_tasks(tmp_path, monkeypatch):
             assert (row["state"], row["error_code"]) == ("FAILED", "internal"), (
                 dict(row)
             )
+            release_engine.set()
             assert (await wait_terminal(harness, recovery_b, timeout=60)).state == "DONE"
             # 每个 Job 恰好解码一次，且任一时刻只有一个解码进程
             assert len(read_ffmpeg_starts(ffmpeg_log)) == 2, (
@@ -1025,6 +1056,7 @@ async def _probe_release_order_fail_active_tasks(tmp_path, monkeypatch):
             assert harness.http_server.fatal is None
         finally:
             release_persist.set()
+            release_engine.set()
 
 
 async def _wait_path(path: Path, timeout: float = 20.0):
@@ -1212,7 +1244,14 @@ async def test_finalize_giveup_keeps_owner_when_persist_times_out(tmp_path, monk
     from core.server import http_file_runner as runner_module
     from core.server import logger as server_logger
 
-    stalled = dict(FAKE_ENGINE, delay_on_call=1, delay_seconds=4.0)
+    entered_engine = multiprocessing.Event()
+    release_engine = multiprocessing.Event()
+    stalled = dict(
+        FAKE_ENGINE,
+        barrier_on_call=1,
+        barrier_entered=entered_engine,
+        barrier_release=release_engine,
+    )
     source = make_container(tmp_path, "speech.mp3")
     records = []
 
@@ -1225,39 +1264,43 @@ async def test_finalize_giveup_keeps_owner_when_persist_times_out(tmp_path, monk
     monkeypatch.setattr(runner_module, "HTTP_FINALIZE_TIMEOUT", 0.3)
     try:
         async with running_runner_server(tmp_path, options=stalled) as harness:
-            recovery = tmp_path / "resume.json"
-            handle = await submit(
-                harness, source, recovery, seg_duration=5.0, seg_overlap=1.0
-            )
-            job_id = handle.job_id
-            assert (await wait_state(harness, recovery, "RUNNING")).state == "RUNNING"
-            await _wait_engine_calls(harness, 1)
-            entered = asyncio.Event()
+            try:
+                recovery = tmp_path / "resume.json"
+                handle = await submit(
+                    harness, source, recovery, seg_duration=5.0, seg_overlap=1.0
+                )
+                job_id = handle.job_id
+                assert (await wait_state(harness, recovery, "RUNNING")).state == "RUNNING"
+                assert await asyncio.to_thread(entered_engine.wait, 30), "假引擎未进入第 1 次调用"
+                await _wait_engine_calls(harness, 1)
+                entered = asyncio.Event()
 
-            async def stuck_fail_job(job_id_, error_code):
-                entered.set()
-                await asyncio.sleep(60)
+                async def stuck_fail_job(job_id_, error_code):
+                    entered.set()
+                    await asyncio.sleep(60)
 
-            monkeypatch.setattr(harness.http_server, "fail_job", stuck_fail_job)
-            loop = asyncio.get_running_loop()
-            started = loop.time()
-            # 落库超时/失败的统一语义：不释放 owner，按监督路径一致语义非零退出
-            # （SystemExit 直接抛进等待方协程；旧形态是正常返回，此处会变红）
-            with pytest.raises(SystemExit):
-                await fail_active_tasks(harness.state, "internal", "R4 超时兜底探针")
-            assert entered.is_set(), "fail_active_tasks 没有触发持久写，探针没打到点"
-            assert loop.time() - started < 10, (
-                "finalize 没有在超时限内放弃，进程会被永久挂住"
-            )
-            row = harness.read_db(
-                "SELECT state, error_code FROM jobs WHERE job_id=?", (job_id,)
-            )[0]
-            assert (row["state"], row["error_code"]) == ("RUNNING", None), dict(row)
-            assert job_id in list(harness.state.active_http_jobs)
-            record = harness.state.tasks[make_task_key("http", job_id)]
-            assert record.status not in {"DONE", "FAILED"}
-            messages = [r.getMessage() for r in records if r.levelno >= logging.ERROR]
-            assert any("持久失败事实未落库" in m for m in messages), messages
+                monkeypatch.setattr(harness.http_server, "fail_job", stuck_fail_job)
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                # 落库超时/失败的统一语义：不释放 owner，按监督路径一致语义非零退出
+                # （SystemExit 直接抛进等待方协程；旧形态是正常返回，此处会变红）
+                with pytest.raises(SystemExit):
+                    await fail_active_tasks(harness.state, "internal", "R4 超时兜底探针")
+                assert entered.is_set(), "fail_active_tasks 没有触发持久写，探针没打到点"
+                assert loop.time() - started < 10, (
+                    "finalize 没有在超时限内放弃，进程会被永久挂住"
+                )
+                row = harness.read_db(
+                    "SELECT state, error_code FROM jobs WHERE job_id=?", (job_id,)
+                )[0]
+                assert (row["state"], row["error_code"]) == ("RUNNING", None), dict(row)
+                assert job_id in list(harness.state.active_http_jobs)
+                record = harness.state.tasks[make_task_key("http", job_id)]
+                assert record.status not in {"DONE", "FAILED"}
+                messages = [r.getMessage() for r in records if r.levelno >= logging.ERROR]
+                assert any("持久失败事实未落库" in m for m in messages), messages
+            finally:
+                release_engine.set()
     finally:
         server_logger.removeHandler(capture)
 

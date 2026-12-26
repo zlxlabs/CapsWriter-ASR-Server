@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
@@ -112,8 +113,14 @@ def _http_url(websocket_url: str) -> str:
 
 @pytest.mark.asyncio
 async def test_health_endpoint_tracks_work_and_preserves_http_and_websocket():
+    entered = multiprocessing.Event()
+    release = multiprocessing.Event()
     harness = await ManagedFakeServerHarness.start(
-        options={"delay_on_call": 1, "delay_seconds": 2.0}
+        options={
+            "barrier_on_call": 1,
+            "barrier_entered": entered,
+            "barrier_release": release,
+        }
     )
     try:
         status_code, payload = await asyncio.to_thread(
@@ -169,6 +176,7 @@ async def test_health_endpoint_tracks_work_and_preserves_http_and_websocket():
                 seg_duration=5.0,
                 seg_overlap=1.0,
             )
+            assert await asyncio.to_thread(entered.wait, 5), "假引擎未进入第 1 次调用"
             await harness.wait_for_calls(1)
             _, active = await asyncio.to_thread(
                 _get_health, f"{_http_url(harness.url)}/health"
@@ -176,6 +184,7 @@ async def test_health_endpoint_tracks_work_and_preserves_http_and_websocket():
             assert active["active_tasks"] == 1
             assert active["queued_segments"] == 1
 
+            release.set()
             messages, closed = await collect_terminal(
                 websocket, task_id="health-active-task", timeout=10
             )
@@ -188,6 +197,7 @@ async def test_health_endpoint_tracks_work_and_preserves_http_and_websocket():
         assert idle["active_tasks"] == 0
         assert idle["queued_segments"] == 0
     finally:
+        release.set()
         await harness.stop()
 
 

@@ -45,7 +45,19 @@ class ProgrammableFakeEngine(BaseASREngine):
         result_tokens: Optional[list[str]] = None,
         result_timestamps: Optional[list[float]] = None,
         calls=None,
+        barrier_on_call: Optional[int] = None,
+        barrier_entered=None,
+        barrier_release=None,
+        barrier_completed=None,
+        barrier_timeout: float = 30.0,
     ):
+        if barrier_on_call is None and any(
+            event is not None
+            for event in (barrier_entered, barrier_release, barrier_completed)
+        ):
+            raise ValueError(
+                "barrier_on_call is required when barrier events are provided"
+            )
         super().__init__(config)
         self.fail_on_call = fail_on_call
         self.delay_on_call = delay_on_call
@@ -60,6 +72,11 @@ class ProgrammableFakeEngine(BaseASREngine):
         self.result_tokens = result_tokens
         self.result_timestamps = result_timestamps
         self.calls = calls if calls is not None else []
+        self.barrier_on_call = barrier_on_call
+        self.barrier_entered = barrier_entered
+        self.barrier_release = barrier_release
+        self.barrier_completed = barrier_completed
+        self.barrier_timeout = barrier_timeout
         self.call_count = 0
 
     @property
@@ -90,25 +107,39 @@ class ProgrammableFakeEngine(BaseASREngine):
         }
         self.calls.append(call)
 
-        if self.call_count == self.fail_on_call:
-            raise RuntimeError(f"programmed fake engine failure on call {self.call_count}")
-        if self.call_count == self.delay_on_call:
-            time.sleep(self.delay_seconds)
-        if self.call_count == self.exit_on_call:
-            os._exit(self.exit_code)
+        is_barrier_call = self.call_count == self.barrier_on_call
+        try:
+            if is_barrier_call:
+                if self.barrier_entered is not None:
+                    self.barrier_entered.set()
+                if self.barrier_release is not None and not self.barrier_release.wait(
+                    self.barrier_timeout
+                ):
+                    raise TimeoutError(
+                        f"programmed fake engine barrier timed out on call {self.call_count}"
+                    )
+            if self.call_count == self.fail_on_call:
+                raise RuntimeError(f"programmed fake engine failure on call {self.call_count}")
+            if self.call_count == self.delay_on_call:
+                time.sleep(self.delay_seconds)
+            if self.call_count == self.exit_on_call:
+                os._exit(self.exit_code)
 
-        start_ms = round(start_sample * 1000 / sample_rate)
-        duration_ms = round(len(samples) * 1000 / sample_rate)
-        stream.result.text = (
-            self.result_text
-            if self.result_text is not None
-            else f"{start_ms}ms=[s={start_ms},n={duration_ms}]"
-        )
-        if self.result_tokens is not None:
-            stream.result.tokens = list(self.result_tokens)
-        if self.result_timestamps is not None:
-            stream.result.timestamps = list(self.result_timestamps)
-        return stream.result
+            start_ms = round(start_sample * 1000 / sample_rate)
+            duration_ms = round(len(samples) * 1000 / sample_rate)
+            stream.result.text = (
+                self.result_text
+                if self.result_text is not None
+                else f"{start_ms}ms=[s={start_ms},n={duration_ms}]"
+            )
+            if self.result_tokens is not None:
+                stream.result.tokens = list(self.result_tokens)
+            if self.result_timestamps is not None:
+                stream.result.timestamps = list(self.result_timestamps)
+            return stream.result
+        finally:
+            if is_barrier_call and self.barrier_completed is not None:
+                self.barrier_completed.set()
 
     def cleanup(self):
         return None

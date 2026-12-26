@@ -17,27 +17,42 @@ def _configure_fake_pipeline(options):
     return options
 
 
+def _release_barrier_on_failure(options):
+    for key in ("barrier_release", "barrier_completed"):
+        event = options.get(key)
+        if event is not None:
+            event.set()
+
+
 def run_fake_worker(queue_in, queue_out, sockets_id, options, calls):
-    handler = TaskHandler(queue_in, queue_out, sockets_id, WorkerState())
-    handler.set_engine(
-        ProgrammableFakeEngine(
-            calls=calls, **_configure_fake_pipeline(options)
+    try:
+        handler = TaskHandler(queue_in, queue_out, sockets_id, WorkerState())
+        handler.set_engine(
+            ProgrammableFakeEngine(
+                calls=calls, **_configure_fake_pipeline(options)
+            )
         )
-    )
-    queue_out.put(True)
-    handler.loop()
+        queue_out.put(True)
+        handler.loop()
+    except BaseException:
+        _release_barrier_on_failure(options)
+        raise
 
 
 def run_health_fake_worker(queue_in, queue_out, sockets_id, options, calls):
     """提供与生产 worker 相同的跨进程模型就绪负载。"""
-    handler = TaskHandler(queue_in, queue_out, sockets_id, WorkerState())
-    handler.set_engine(
-        ProgrammableFakeEngine(
-            calls=calls, **_configure_fake_pipeline(options)
+    try:
+        handler = TaskHandler(queue_in, queue_out, sockets_id, WorkerState())
+        handler.set_engine(
+            ProgrammableFakeEngine(
+                calls=calls, **_configure_fake_pipeline(options)
+            )
         )
-    )
-    queue_out.put({"loaded": True, "aligner": "loaded"})
-    handler.loop()
+        queue_out.put({"loaded": True, "aligner": "loaded"})
+        handler.loop()
+    except BaseException:
+        _release_barrier_on_failure(options)
+        raise
 
 
 def received_task_record(task) -> dict:
@@ -122,32 +137,36 @@ def run_recording_worker(
     记录发生在队列的两侧，字段直接取自对象，断言因此覆盖真实
     multiprocessing 序列化边界，而不是在测试里手造协议 payload。
     """
-    handler = TaskHandler(
-        queue_in, queue_out, sockets_id, WorkerState(), active_http_jobs
-    )
-    handler.set_engine(
-        ProgrammableFakeEngine(
-            calls=calls, **_configure_fake_pipeline(options)
+    try:
+        handler = TaskHandler(
+            queue_in, queue_out, sockets_id, WorkerState(), active_http_jobs
         )
-    )
-    real_get = queue_in.get
-    real_put = queue_out.put
+        handler.set_engine(
+            ProgrammableFakeEngine(
+                calls=calls, **_configure_fake_pipeline(options)
+            )
+        )
+        real_get = queue_in.get
+        real_put = queue_out.put
 
-    def recording_get(*args, **kwargs):
-        task = real_get(*args, **kwargs)
-        if hasattr(task, "task_id"):
-            received.append({"event": "task", **received_task_record(task)})
-        return task
+        def recording_get(*args, **kwargs):
+            task = real_get(*args, **kwargs)
+            if hasattr(task, "task_id"):
+                received.append({"event": "task", **received_task_record(task)})
+            return task
 
-    def recording_put(item, *args, **kwargs):
-        if isinstance(item, SegmentResult):
-            # 真实跨队列单段增量载荷：Worker 不再累计整篇，只回传本段自身 token
-            received.append({"event": "segment", **segment_payload(item)})
-        elif isinstance(item, Result):
-            received.append({"event": "result", **result_payload(item)})
-        return real_put(item, *args, **kwargs)
+        def recording_put(item, *args, **kwargs):
+            if isinstance(item, SegmentResult):
+                # 真实跨队列单段增量载荷：Worker 不再累计整篇，只回传本段自身 token
+                received.append({"event": "segment", **segment_payload(item)})
+            elif isinstance(item, Result):
+                received.append({"event": "result", **result_payload(item)})
+            return real_put(item, *args, **kwargs)
 
-    queue_in.get = recording_get
-    queue_out.put = recording_put
-    queue_out.put({"loaded": True, "aligner": "loaded"})
-    handler.loop()
+        queue_in.get = recording_get
+        queue_out.put = recording_put
+        queue_out.put({"loaded": True, "aligner": "loaded"})
+        handler.loop()
+    except BaseException:
+        _release_barrier_on_failure(options)
+        raise
