@@ -745,42 +745,6 @@ def test_all_callers_awaited_repo_wide():
     assert not offenders, "存在未 await 的 count_active_tasks 调用：\n" + "\n".join(offenders)
 
 
-def test_counter_calls_are_awaited():
-    """两个准入点对 count_active_tasks 的调用必须被 Await 包裹。
-
-    背景：门禁曾报 ``compatibility-async-counter-callers``（崩溃），主脑核实为
-    **不成立**——全仓只有 2 个生产调用方（ws_recv.py、http_server.py），均已 await。
-    但原结构测试只断言「调用恰好一次」，没有断言「被 await」，也就是没有对住主审
-    担心的那个机制。本测试把证据固化进 CI：将来有人把调用改成同步（例如把原语退回
-    纯内存口径、不再 await DB 计数）时，这里直接失败，而不是等一个缺 REPO FACTS
-    的评审来猜。
-    """
-    for relpath, func_name in (
-        ("connection/ws_recv.py", "ws_recv"),
-        ("http_server.py", "_commit_upload"),
-    ):
-        node = _functions(_load(relpath))[func_name]
-        calls = [
-            item
-            for item in ast.walk(node)
-            if isinstance(item, ast.Call) and _call_name(item.func) == "count_active_tasks"
-        ]
-        assert len(calls) == 1, f"{func_name} 应恰好调用 count_active_tasks 一次，实际 {len(calls)}"
-        awaited = {
-            id(item.value)
-            for item in ast.walk(node)
-            if isinstance(item, ast.Await) and isinstance(item.value, ast.Call)
-        }
-        assert id(calls[0]) in awaited, (
-            f"{func_name} 的 count_active_tasks 调用没有被 await 包裹——"
-            f"原语是 async 的，同步调用会拿到协程对象而非计数"
-        )
-
-    # 原语自身必须是 async（同步定义会让上面的 await 直接类型错误）
-    primitive = _functions(_load("state.py"))["count_active_tasks"]
-    assert isinstance(primitive, ast.AsyncFunctionDef), "count_active_tasks 必须是 async def"
-
-
 def test_exclude_key_removed():
     """count_active_tasks 不得再带 exclude_key 参数。
 

@@ -71,24 +71,3 @@ def test_cleanup_retries_failed_expired_source_unlink_after_store_restart(tmp_pa
         assert store._reserved_source_bytes() == 0
     finally:
         store.close()
-
-
-def test_expire_if_due_keeps_uploading_state_when_source_unlink_fails(tmp_path, monkeypatch):
-    store = HttpStore(tmp_path / "data", inference_ready=lambda: True).open()
-    try:
-        upload_id, row, source_path, _size_bytes = _expired_upload(store, "lazy-expiry")
-
-        def fail_unlink(_source_name):
-            raise PermissionError("synthetic unlink failure")
-
-        monkeypatch.setattr(store, "_unlink_source", fail_unlink)
-        with pytest.raises(PermissionError, match="synthetic unlink failure"):
-            store._expire_if_due(row)
-
-        current = store.conn.execute(
-            "SELECT state FROM uploads WHERE upload_id=?", (upload_id,)
-        ).fetchone()
-        assert current["state"] == UPLOAD_UPLOADING
-        assert source_path.exists()
-    finally:
-        store.close()

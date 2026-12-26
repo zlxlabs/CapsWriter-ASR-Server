@@ -675,12 +675,30 @@ async def test_body_and_handler_admission_rejects_without_waiting(tmp_path):
                 writer.write(request)
                 await writer.drain()
                 pairs.append((reader, writer))
-            reads = [asyncio.create_task(reader.readline()) for reader, _ in pairs]
-            done, pending = await asyncio.wait(reads, timeout=1)
-            status_lines = [task.result() for task in done]
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            # 先等 2 个持有者进入 _read_body 占满 body 名额，再有界收齐 15 个 429
+            await _wait_until(
+                lambda: server._body_slots._value == 0,
+                "2 个请求体占位进入 _read_body",
+                timeout=5.0,
+            )
+            pending = {asyncio.create_task(reader.readline()) for reader, _ in pairs}
+            status_lines = []
+            deadline = asyncio.get_running_loop().time() + 5.0
+            try:
+                while len(status_lines) < 15 and pending:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        break
+                    done, pending = await asyncio.wait(
+                        pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if not done:
+                        break
+                    status_lines.extend(task.result() for task in done)
+            finally:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
             assert len(status_lines) == 15
             assert all(b" 429 " in line for line in status_lines)
             assert server._handler_slots._value == 14
@@ -1220,10 +1238,11 @@ async def test_slow_chunks_succeed_when_each_gap_is_below_idle(tmp_path, monkeyp
                     f"Upload-Offset: 0\r\nContent-Type: application/octet-stream\r\n\r\n"
                 ).encode())
                 await writer.drain()
-                for byte in payload:
+                for index, byte in enumerate(payload):
                     writer.write(bytes([byte]))
                     await writer.drain()
-                    await asyncio.sleep(gap)
+                    if index + 1 < len(payload):
+                        await asyncio.sleep(gap)
                 status, _ = await _read_raw_http_response(reader, idle + 2)
                 writer.close()
                 await writer.wait_closed()
@@ -1465,24 +1484,38 @@ class _BarrierCounter:
     """包一层 DB 计数来源，用**屏障**而不是调度概率制造并发窗口。
 
     屏障放在**读快照之后**：每个请求先把 DB 的 QUEUED+RUNNING 集合读出来，再进屏障
-    等「本批全部到齐」，到齐（或超时）后才放行去判定。
+    等「本批快照全部到齐（无锁并发）」或「本批全部尝试取准入锁（有锁串行）」即放行。
 
     * 无锁（并发进入临界区）：本批所有请求都在任何 Job 落库之前读完了快照，于是拿到
       **同一份空快照**，全部判定通过、随后全部落库 → 静默超限。
-    * 有锁：临界区一次只进一个，第 2 个请求根本到不了这里，屏障等不到人、超时后
-      自行放行，行为退化成正常串行——每个请求都读到自己那一轮的真实快照。
-
-    屏障只在「本批全部到齐」时才真正同步；超时只是保证有锁时不会死锁，
-    判定的通过/失败不依赖超时是否发生。
+    * 有锁：第 8 个请求一调用 ``admission_lock.acquire()`` 立刻触发放行，行为退化成
+      确定性串行——每个请求都读到自己那一轮的真实快照，无需盲等超时。
+    * 未等到任一条件时直接报错（fail-loud），绝不静默超时放行。
     """
 
-    def __init__(self, inner, batch: int, timeout: float = 0.5):
+    def __init__(self, inner, batch: int, timeout: float = 5.0):
         self._inner = inner
         self._batch = batch
         self._timeout = timeout
         self._arrived = 0
+        self._lock_attempts = 0
         self._all_here = asyncio.Event()
         self.snapshots: list = []
+
+    def _note_lock_attempt(self) -> None:
+        self._lock_attempts += 1
+        if self._lock_attempts >= self._batch:
+            self._all_here.set()
+
+    def wrap_lock(self) -> asyncio.Lock:
+        note = self._note_lock_attempt
+
+        class _CountingLock(asyncio.Lock):
+            async def acquire(self):
+                note()
+                return await super().acquire()
+
+        return _CountingLock()
 
     async def __call__(self):
         snapshot = set(await self._inner())
@@ -1492,8 +1525,11 @@ class _BarrierCounter:
             self._all_here.set()
         try:
             await asyncio.wait_for(self._all_here.wait(), self._timeout)
-        except asyncio.TimeoutError:
-            pass  # 有锁时凑不齐本批：放行本请求，串行语义不受影响
+        except asyncio.TimeoutError as exc:
+            raise AssertionError(
+                f"并发准入屏障超时：arrived={self._arrived}/{self._batch}, "
+                f"lock_attempts={self._lock_attempts}/{self._batch}"
+            ) from exc
         return snapshot
 
 
@@ -1532,10 +1568,14 @@ async def test_concurrent_http_commit_respects_budget(tmp_path):
     """
     async with running_server(tmp_path, inference=True) as (server, base_url):
         state = server._app.state
+        original_lock = state.admission_lock
         counter = _BarrierCounter(state.http_active_job_counter, batch=8)
         state.http_active_job_counter = counter
-
-        accepted = await _gather_commits(tmp_path, base_url, 8, "burst")
+        state.admission_lock = counter.wrap_lock()
+        try:
+            accepted = await _gather_commits(tmp_path, base_url, 8, "burst")
+        finally:
+            state.admission_lock = original_lock
         # 必须在测试自己再调 count_active_tasks 之前取快照（那会多记一条）
         sizes = sorted(len(snapshot) for snapshot in counter.snapshots)
 
@@ -1571,10 +1611,14 @@ async def test_concurrent_mixed_admission_respects_shared_total(tmp_path):
             state.tasks[make_task_key("ws", f"ws-task-{index}", f"socket-{index}")] = (
                 TaskLifecycle()
             )
+        original_lock = state.admission_lock
         counter = _BarrierCounter(state.http_active_job_counter, batch=8)
         state.http_active_job_counter = counter
-
-        accepted = await _gather_commits(tmp_path, base_url, 8, "mixed")
+        state.admission_lock = counter.wrap_lock()
+        try:
+            accepted = await _gather_commits(tmp_path, base_url, 8, "mixed")
+        finally:
+            state.admission_lock = original_lock
         sizes = sorted(len(snapshot) for snapshot in counter.snapshots)
 
         http_rows = _read_db(

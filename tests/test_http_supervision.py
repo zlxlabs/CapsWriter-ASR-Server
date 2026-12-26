@@ -354,10 +354,19 @@ def _read_http_from_socket(sock: socket.socket, timeout: float) -> bytes:
 
 def test_http_is_off_by_default_and_sigterm_still_exits_zero(tmp_path):
     ws_port = _free_port()
-    process = _run_probe(tmp_path, CW_PORT=str(ws_port), CW_ADDR="127.0.0.1",
-                         PROBE_SIGTERM_AFTER="3")
+    process = _run_probe(tmp_path, CW_PORT=str(ws_port), CW_ADDR="127.0.0.1")
     try:
         _wait_for(process, "HTTP_DISABLED")
+        deadline = time.monotonic() + 20
+        while True:
+            with socket.socket() as sock:
+                sock.settimeout(0.2)
+                if sock.connect_ex(("127.0.0.1", ws_port)) == 0:
+                    break
+            assert process.poll() is None, "服务进程在 WS 就绪前退出"
+            assert time.monotonic() < deadline, "WS 端口未在期限内就绪"
+            time.sleep(0.02)
+        process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=60) == 0
         stdout = process.stdout.read()
         assert "HTTP_LISTENER_READY" not in stdout
@@ -373,8 +382,7 @@ def test_enabled_http_serves_and_sigterm_exits_zero_releasing_port(tmp_path):
     ws_port = _free_port()
     http_port = _free_port()
     process = _run_probe(tmp_path, CW_PORT=str(ws_port), CW_ADDR="127.0.0.1",
-                         CW_HTTP_PORT=str(http_port), CW_HTTP_DATA_DIR=str(tmp_path / "data"),
-                         PROBE_SIGTERM_AFTER="3")
+                         CW_HTTP_PORT=str(http_port), CW_HTTP_DATA_DIR=str(tmp_path / "data"))
     try:
         _wait_for(process, "HTTP_LISTENER_READY")
         import httpx
@@ -382,6 +390,7 @@ def test_enabled_http_serves_and_sigterm_exits_zero_releasing_port(tmp_path):
         response = httpx.get(f"http://127.0.0.1:{http_port}/v1/jobs/unknown",
                              headers={"Authorization": "Bearer probe-token"}, timeout=10)
         assert response.status_code == 404
+        process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=60) == 0
         assert "EXIT_CODE=0" in process.stdout.read()
     finally:
