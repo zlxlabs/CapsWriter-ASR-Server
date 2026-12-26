@@ -508,6 +508,8 @@ def _child_with_stderr(args, stderr_fd):
     import sys as _sys
 
     os.setsid()
+    # 在启动服务及创建后代之前发布组所有权，启动失败时清理仍可识别本组。
+    args[-1]["session_pgid"] = os.getpgrp()
     os.dup2(stderr_fd, 2)
     _sys.stderr = open(2, "w", buffering=1, errors="replace", closefd=False)
     run_managed_http_server(*args)
@@ -620,8 +622,8 @@ class ManagedHttpServerHarness:
             # 识别子进程不会自动退出，必须按组号收掉，否则每次运行都漏孤儿。
             # 必须在回收主进程之前拿组号，reap 之后 getpgid 会查不到。
             pgid = self.process.pid
+            self._owns_group = self._owns_group or self.published.get("session_pgid") == pgid
             if self.process.is_alive():
-                self._owns_group = os.getpgid(pgid) == pgid
                 self.process.kill()
                 await self.wait_for_exit(5)
             if self._owns_group:
