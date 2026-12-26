@@ -1212,7 +1212,8 @@ def test_loop_batches_file_segments_end_to_end():
     """真实 loop()：多条 file 段经 pop_batch 合成一次 decode_streams。"""
     engine = BatchFakeEngine(max_batch_size=8, batch_wait_ms=0)
     q_in: queue.Queue = queue.Queue()
-    handler = TaskHandler(q_in, SinkQueue(), ["socket-a"], WorkerState())
+    q_out: queue.Queue = queue.Queue()
+    handler = TaskHandler(q_in, q_out, ["socket-a"], WorkerState())
     handler.set_engine(engine)
     handler.pipeline.aligner = _FakeAligner()
 
@@ -1220,9 +1221,7 @@ def test_loop_batches_file_segments_end_to_end():
     thread.start()
     for i in range(3):
         q_in.put(_task("A", "file", seq_no=i))
-    deadline = time.monotonic() + 5
-    while len(handler.queue_out.items) < 3 and time.monotonic() < deadline:
-        time.sleep(0.01)
+    results = [q_out.get(timeout=5) for _ in range(3)]
     q_in.put(None)
     thread.join(timeout=5)
     assert not thread.is_alive()
@@ -1230,7 +1229,7 @@ def test_loop_batches_file_segments_end_to_end():
     assert len(engine.batch_calls) == 1
     assert engine.batch_calls[0]["count"] == 3
     assert engine.single_calls == []
-    assert [s.seq_no for s in handler.queue_out.items] == [0, 1, 2]
+    assert [s.seq_no for s in results] == [0, 1, 2]
 
 
 def test_loop_keeps_single_segment_path_for_engine_without_decode_streams():
@@ -1239,7 +1238,8 @@ def test_loop_keeps_single_segment_path_for_engine_without_decode_streams():
 
     engine = ProgrammableFakeEngine()
     q_in: queue.Queue = queue.Queue()
-    handler = TaskHandler(q_in, SinkQueue(), ["socket-a"], WorkerState())
+    q_out: queue.Queue = queue.Queue()
+    handler = TaskHandler(q_in, q_out, ["socket-a"], WorkerState())
     handler.set_engine(engine)
     handler.pipeline.aligner = _FakeAligner()
 
@@ -1247,14 +1247,12 @@ def test_loop_keeps_single_segment_path_for_engine_without_decode_streams():
     thread.start()
     for i in range(2):
         q_in.put(_task("A", "file", seq_no=i))
-    deadline = time.monotonic() + 5
-    while len(handler.queue_out.items) < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
+    results = [q_out.get(timeout=5) for _ in range(2)]
     q_in.put(None)
     thread.join(timeout=5)
     assert not thread.is_alive()
 
     assert engine.call_count == 2
-    assert len(handler.queue_out.items) == 2
-    assert all(isinstance(s, SegmentResult) for s in handler.queue_out.items)
-    assert all(s.error_code == "" for s in handler.queue_out.items)
+    assert len(results) == 2
+    assert all(isinstance(s, SegmentResult) for s in results)
+    assert all(s.error_code == "" for s in results)
