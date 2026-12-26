@@ -301,6 +301,7 @@ async def test_progress_is_received_before_upload_finishes(tmp_path, monkeypatch
     pcm = b"\0" * (3 * 256 * 1024)
     monkeypatch.setattr(sdk_client, "_transcode", lambda *_: asyncio.sleep(0, result=pcm))
     sent = {"final_send_returned": False}
+    progress_seen = asyncio.Event()
     original_connect = websockets.connect
 
     class DelayedConnection:
@@ -327,7 +328,7 @@ async def test_progress_is_received_before_upload_finishes(tmp_path, monkeypatch
             if json.loads(message)["is_final"]:
                 sent["final_send_returned"] = True
             if self.calls == 1:
-                await asyncio.sleep(0.1)
+                await asyncio.wait_for(progress_seen.wait(), timeout=5)
 
         async def recv(self):
             return await self.ws.recv()
@@ -357,12 +358,16 @@ async def test_progress_is_received_before_upload_finishes(tmp_path, monkeypatch
                 await ws.send(json.dumps(final_result(task_id=frame["task_id"])))
                 return
 
+    def record_progress(result):
+        progress_observed.append((result, sent["final_send_returned"]))
+        progress_seen.set()
+
     async with fake_v2_server(reply_on_first_frame) as (url, state):
         await transcribe_file(
             audio_path,
             url,
             encoding="flac",
-            on_progress=lambda result: progress_observed.append((result, sent["final_send_returned"])),
+            on_progress=record_progress,
         )
     assert [result for result, _ in progress_observed] == [
         {"type": "result", "is_final": False, "text": "进度",
@@ -626,12 +631,12 @@ async def test_idle_timeout_still_fires_after_upload(tmp_path, fake_media_tools)
     async with fake_v2_server(swallow_everything) as (url, state):
         started = time.monotonic()
         with pytest.raises(AsrError) as caught:
-            await transcribe_file(audio_path, url, idle_timeout=2, deadline_total=30)
+            await transcribe_file(audio_path, url, idle_timeout=1, deadline_total=30)
     assert caught.value.code == "timeout"
-    assert caught.value.message.startswith("等待结果连续 2 秒没有进展")
+    assert caught.value.message.startswith("等待结果连续 1 秒没有进展")
     assert "已发送 1/1 帧" in caught.value.message
     assert "收到中间结果 0 条" in caught.value.message
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 5
     assert state["frames"][-1]["is_final"] is True
 
 
@@ -649,7 +654,7 @@ async def test_receive_idle_budget_does_not_fire_while_uploads_keep_succeeding(
     monkeypatch.setattr(sdk_client, "_transcode", lambda *_: asyncio.sleep(0, result=pcm))
     original_connect = websockets.connect
     idle_timeout = 1.0
-    send_delay = 0.5
+    send_delay = 0.4
     final_send_entered = asyncio.Event()
     release_final_send = asyncio.Event()
     four_frames_received = asyncio.Event()
@@ -1008,7 +1013,7 @@ async def test_idle_timeout_is_independent_of_incoming_messages(tmp_path):
     async with fake_v2_server(never_reply) as (url, _):
         started = time.monotonic()
         with pytest.raises(AsrError) as caught:
-            await transcribe_file(audio_path, url, idle_timeout=2, deadline_total=10)
+            await transcribe_file(audio_path, url, idle_timeout=1, deadline_total=10)
     assert caught.value.code == "timeout"
     assert time.monotonic() - started < 5
 
@@ -1059,9 +1064,9 @@ async def test_blocked_send_with_silent_server_reports_idle_stall(tmp_path, monk
     async with fake_v2_server(accept_and_finish) as (url, _state):
         started = time.monotonic()
         with pytest.raises(AsrError) as caught:
-            await transcribe_file(audio_path, url, idle_timeout=2, deadline_total=10)
+            await transcribe_file(audio_path, url, idle_timeout=1, deadline_total=10)
     assert caught.value.code == "timeout"
-    assert caught.value.message.startswith("上传连续 2 秒没有进展"), caught.value.message
+    assert caught.value.message.startswith("上传连续 1 秒没有进展"), caught.value.message
     assert "已发送 0/1 帧" in caught.value.message, caught.value.message
     assert "收到中间结果 0 条" in caught.value.message, caught.value.message
     assert time.monotonic() - started < 5
@@ -1094,7 +1099,7 @@ async def test_total_deadline_expires_despite_continuous_progress(tmp_path):
             await transcribe_file(
                 audio_path,
                 url,
-                deadline_total=3,
+                deadline_total=1,
                 idle_timeout=10,
                 on_progress=lambda _result: None,
             )
