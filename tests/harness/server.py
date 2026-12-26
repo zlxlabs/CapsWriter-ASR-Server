@@ -65,7 +65,7 @@ class FakeServerHarness:
 
 def run_managed_fake_server(
     info_queue, options, calls, observed, queue_in, queue_out, stall_first_send,
-    monitor_interval, server_config,
+    monitor_interval, server_config, close_timeout=None,
 ):
     """在独立主进程中运行真 websocket、真 worker 和真实存活监控。"""
     from config_server import ServerConfig
@@ -121,6 +121,7 @@ def run_managed_fake_server(
             max_size=None,
             ping_interval=None,
             process_request=functools.partial(health_process_request, app=app),
+            **({"close_timeout": close_timeout} if close_timeout is not None else {}),
         )
         info_queue.put((server.sockets[0].getsockname()[1], worker.pid))
         sender = asyncio.create_task(ws_send(app))
@@ -162,7 +163,7 @@ class ManagedFakeServerHarness:
     @classmethod
     async def start(
         cls, options=None, *, stall_first_send=False, monitor_interval=None,
-        server_config=None,
+        server_config=None, close_timeout: float | None = None,
     ):
         self = cls()
         self.manager = multiprocessing.Manager()
@@ -183,6 +184,7 @@ class ManagedFakeServerHarness:
                 stall_first_send,
                 monitor_interval,
                 dict(server_config or {}),
+                close_timeout,
             ),
         )
         self.process.start()
@@ -519,6 +521,7 @@ class ManagedHttpServerHarness:
         self.stderr_path = None
         self._stderr_handle = None
         self.exitcode = None
+        self._owns_group = False
 
     @classmethod
     async def start(cls, *, data_dir, options=None, fault=None, ffmpeg_shim=None,
@@ -557,6 +560,8 @@ class ManagedHttpServerHarness:
             raise AssertionError(
                 f"等待 HTTP 测试服务启动信息超时 (30s)：{self.stderr_tail()}"
             ) from exc
+        self._owns_group = os.getpgid(self.process.pid) == self.process.pid
+        assert self._owns_group, "HTTP 测试服务未建立独立进程组"
         self.port = port
         self.base_url = f"http://127.0.0.1:{port}"
         self.ws_port = None
@@ -583,11 +588,13 @@ class ManagedHttpServerHarness:
             conn.close()
 
     async def wait_for_exit(self, timeout: float = 20) -> int:
-        await asyncio.to_thread(self.process.join, timeout)
-        if self.process.is_alive():
-            raise AssertionError(
-                f"服务主进程在 {timeout}s 内未退出：{self.stderr_tail()}"
-            )
+        deadline = asyncio.get_running_loop().time() + timeout
+        while self.process.is_alive():
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError(
+                    f"服务主进程在 {timeout}s 内未退出：{self.stderr_tail()}"
+                )
+            await asyncio.sleep(0.01)
         self.exitcode = self.process.exitcode
         return self.exitcode
 
@@ -614,13 +621,14 @@ class ManagedHttpServerHarness:
             # 必须在回收主进程之前拿组号，reap 之后 getpgid 会查不到。
             pgid = self.process.pid
             if self.process.is_alive():
+                self._owns_group = os.getpgid(pgid) == pgid
                 self.process.kill()
-            await asyncio.to_thread(self.process.join, 5)
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await asyncio.to_thread(self.process.join, 5)
+                await self.wait_for_exit(5)
+            if self._owns_group:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         self.exitcode = self.process.exitcode if self.process is not None else None
         if self._stderr_handle is not None:
             self._stderr_handle.close()
