@@ -208,7 +208,7 @@ async def test_s1_upload_midway_decode_stall_returns_decode_stalled_and_reaps_ff
     idle = 3.0
     head, tail = flac[:len(flac) // 3], flac[len(flac) // 3:]
     server = await ManagedFakeServerHarness.start(
-        server_config={"upload_idle_seconds": idle}, monitor_interval=0.5
+        server_config={"upload_idle_seconds": idle}, monitor_interval=0.5, close_timeout=1
     )
     ffmpeg_pid = None
     pumping = None
@@ -239,8 +239,7 @@ async def test_s1_upload_midway_decode_stall_returns_decode_stalled_and_reaps_ff
             pumping.cancel()
             await asyncio.gather(pumping, return_exceptions=True)
             pumping = None
-            # 服务端关闭握手要排在客户端仍在写的音频帧之后（websockets 的
-            # close_timeout 默认 10s），因此这里的等待上限按那个量级给。
+            # 关闭握手仍可能排在客户端音频帧之后，保留原等待上限。
             await _assert_closed(client, timeout=20)
         error = _only_error(messages)
         assert error["code"] == "decode_stalled", error
