@@ -206,7 +206,7 @@ async def test_compressed_backpressure_does_not_extend_any_deadline(
     flac = _encode_flac(samples)
     monkeypatch.setattr(ServerConfig, "seg_cut_snap", False)
     monkeypatch.setattr(ServerConfig, "max_inflight_segments", 1)
-    monkeypatch.setattr(ServerConfig, "upload_idle_seconds", 0.4)
+    monkeypatch.setattr(ServerConfig, "upload_idle_seconds", 1)
     task_id = str(uuid.uuid4())
     release = multiprocessing.Event()
     server = await LocalServer.start(release_event=release)
@@ -223,7 +223,7 @@ async def test_compressed_backpressure_does_not_extend_any_deadline(
                 assert time.monotonic() < deadline
                 await asyncio.sleep(0.01)
             frozen_at = record.last_progress_at
-            await asyncio.sleep(0.55)
+            await asyncio.sleep(1.2)
             assert record.last_progress_at == frozen_at, (
                 f"背压期间不得推迟看门狗截止时间；实际从 {frozen_at} 变成 "
                 f"{record.last_progress_at}"

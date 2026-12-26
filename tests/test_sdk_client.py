@@ -654,7 +654,7 @@ async def test_receive_idle_budget_does_not_fire_while_uploads_keep_succeeding(
     monkeypatch.setattr(sdk_client, "_transcode", lambda *_: asyncio.sleep(0, result=pcm))
     original_connect = websockets.connect
     idle_timeout = 1.0
-    send_delay = 0.4
+    send_delay = 0.5
     final_send_entered = asyncio.Event()
     release_final_send = asyncio.Event()
     four_frames_received = asyncio.Event()
