@@ -56,7 +56,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 AUDIO_SECONDS = 600
 FRAME_SECONDS = 60
 FRAME_TOTAL = AUDIO_SECONDS // FRAME_SECONDS
-IDLE = 3.0
+IDLE = 1.0
 
 
 # --------------------------------------------------------------------------- #
@@ -392,7 +392,7 @@ async def test_blocked_upload_with_silent_server_fails_on_idle_before_upload_don
     assert results == 0
     assert error.message.startswith("上传连续"), error.message
     assert "距最近进展" in error.message
-    assert 0 < elapsed < IDLE * 2, f"应在 idle（{IDLE}s）附近失败，实际 {elapsed:.1f}s"
+    assert 0 < elapsed < IDLE + 3.0, f"应在 idle（{IDLE}s）附近失败，实际 {elapsed:.1f}s"
     assert leaked == [], f"失败后 SDK 内部任务未回收：{leaked}"
 
 
@@ -404,7 +404,7 @@ async def test_blocked_upload_with_silent_server_fails_on_idle_before_upload_don
 @pytest.mark.asyncio
 async def test_successful_sends_keep_upload_alive_past_one_idle_window(long_s16le_audio):
     """上传耗时超过一个 idle 窗口，但每帧都真的发出去 → 上传途中不得误报无进展。"""
-    read_interval = 0.9  # 每 ~0.9 秒放行一帧 < idle 3 秒
+    read_interval = 0.35  # 每 ~0.35 秒放行一帧 < idle 1 秒
     async with FakeRemoteServer(
         read_interval=read_interval, progress_kind="none", on_upload_complete="silent"
     ) as server:
@@ -456,7 +456,7 @@ async def test_idle_fires_after_upload_completes_without_any_result(short_s16le_
 async def test_backpressure_with_continuous_results_survives_and_finalizes(long_s16le_audio, monkeypatch):
     """正常背压：服务端停止读取但仍在回中间结果 → 超过一个 idle 也不误杀，松开后能 final。"""
     async with FakeRemoteServer(
-        progress_kind="matched", progress_interval=0.4, on_upload_complete="final"
+        progress_kind="matched", progress_interval=0.15, on_upload_complete="final"
     ) as server:
         remote = server.remote
         observer = _CloseObserver()
@@ -508,7 +508,7 @@ async def test_messages_that_are_not_task_progress_do_not_refresh_idle(
 ):
     """未知 type 与陌生 task_id 持续到达：必须在 idle 上暴露，不得拖到总预算。"""
     async with FakeRemoteServer(
-        progress_kind=kind, progress_interval=0.2, on_upload_complete="silent"
+        progress_kind=kind, progress_interval=0.1, on_upload_complete="silent"
     ) as server:
         remote = server.remote
         started = time.monotonic()
@@ -519,7 +519,7 @@ async def test_messages_that_are_not_task_progress_do_not_refresh_idle(
 
     assert caught.value.code == "timeout", caught.value
     assert _parse_stall_counts(caught.value.message)[2] == 0, caught.value.message
-    assert elapsed < 15, f"应在 idle 上暴露，实际拖了 {elapsed:.1f}s（总预算是 90s）"
+    assert elapsed < IDLE + 3.0, f"应在 idle 上暴露，实际拖了 {elapsed:.1f}s（总预算是 90s）"
     assert getattr(remote, noise_field) >= 5, (
         f"噪声消息没有持续到达（{getattr(remote, noise_field)} 条），被测前提不成立"
     )
@@ -638,12 +638,12 @@ async def test_error_frame_wins_over_final_sent_in_the_same_tick(short_s16le_aud
 async def test_explicit_deadline_total_still_wins_with_continuous_results(long_s16le_audio):
     """连续有效结果下，显式 deadline_total 仍按用户要求终止（它是绝对墙钟）。"""
     async with FakeRemoteServer(
-        progress_kind="matched", progress_interval=0.3, on_upload_complete="silent"
+        progress_kind="matched", progress_interval=0.2, on_upload_complete="silent"
     ) as server:
         remote = server.remote
         caller = asyncio.create_task(
             transcribe_file(long_s16le_audio, server.url, encoding="s16le",
-                            idle_timeout=IDLE, deadline_total=5,
+                            idle_timeout=IDLE, deadline_total=2,
                             on_progress=lambda _r: None)
         )
         await _wait_for_frames(remote, 1, timeout=20)
@@ -657,26 +657,32 @@ async def test_explicit_deadline_total_still_wins_with_continuous_results(long_s
     error = caller.exception()
     assert isinstance(error, AsrError) and error.code == "timeout", error
     assert "转录超过deadline_total" in error.message
-    assert elapsed < 20, f"显式 deadline_total=5 未在有界时间内终止，实际 {elapsed:.1f}s"
+    assert elapsed < 20, f"显式 deadline_total=2 未在有界时间内终止，实际 {elapsed:.1f}s"
     assert remote.results_sent >= 3, "被测前提不成立：期间没有持续有效结果"
     assert leaked == [], f"SDK 内部任务未回收：{leaked}"
 
 
 @pytest.mark.asyncio
-async def test_cancellation_under_backpressure_reclaims_everything(long_s16le_audio):
+async def test_cancellation_under_backpressure_reclaims_everything(long_s16le_audio, monkeypatch):
     """真实背压（上传协程正卡在 ws.send）下取消：CancelledError 上抛且不留内部任务。"""
     async with FakeRemoteServer(
         progress_kind="none", on_upload_complete="silent"
     ) as server:
         remote = server.remote
+        observer = _CloseObserver()
+        monkeypatch.setattr(sdk_client.websockets, "connect", observer.connect)
         caller = asyncio.create_task(
             transcribe_file(long_s16le_audio, server.url, encoding="s16le",
                             idle_timeout=IDLE, deadline_total=90)
         )
         await _wait_for_frames(remote, 1, timeout=20)
         remote.read_gate.clear()
+        loop = asyncio.get_running_loop()
+        send_deadline = loop.time() + 20
+        while not observer.send_pending and loop.time() < send_deadline:
+            await asyncio.sleep(0.01)
+        assert observer.send_pending is True, "取消前真实 ws.send 尚未进入 pending"
         pending_before_cancel = _pending_sdk_tasks()
-        await asyncio.sleep(IDLE / 2)
         caller.cancel()
         done, _ = await asyncio.wait({caller}, timeout=20)
         leaked = _pending_sdk_tasks()
@@ -748,7 +754,7 @@ async def test_deadline_during_graceful_close_aborts_the_connection(
         started = time.monotonic()
         with pytest.raises(AsrError) as caught:
             await transcribe_file(long_s16le_audio, server.url, encoding="s16le",
-                                  idle_timeout=30, deadline_total=5)
+                                  idle_timeout=30, deadline_total=2)
         elapsed = time.monotonic() - started
         leaked = _pending_sdk_tasks()
 
@@ -766,7 +772,7 @@ async def test_deadline_during_graceful_close_aborts_the_connection(
     assert observer.paused_at_exit is True, (
         f"被测前提不成立：close 开始时写缓冲没有积压（paused={observer.paused_at_exit}）"
     )
-    assert elapsed < 20, f"显式 deadline_total=5 未在有界时间内终止，实际 {elapsed:.1f}s"
+    assert elapsed < 20, f"显式 deadline_total=2 未在有界时间内终止，实际 {elapsed:.1f}s"
     assert leaked == [], f"SDK 内部任务未回收：{leaked}"
 
 

@@ -156,7 +156,7 @@ async def test_inflight_limit_stops_reads_and_returns_all_results(monkeypatch, s
     monkeypatch.setattr(ServerConfig, "max_inflight_segments", 2)
     monkeypatch.setattr(ServerConfig, "max_tasks", 8)
     release = multiprocessing.Event()
-    server = await server_factory(release_event=release, delay_seconds=1)
+    server = await server_factory(release_event=release, delay_seconds=0.02)
     sending = None
     receiver = None
     try:
@@ -198,8 +198,18 @@ async def test_inflight_limit_stops_reads_and_returns_all_results(monkeypatch, s
             assert max(in_flight_samples) <= 2, in_flight_samples
 
             release.set()
-            await asyncio.wait_for(sending, timeout=40)
-            results = await asyncio.wait_for(receiver, timeout=45)
+            post_release_deadline = asyncio.get_running_loop().time() + 45
+            while not (sending.done() and receiver.done()):
+                assert asyncio.get_running_loop().time() < post_release_deadline, (
+                    f"释放背压后任务未在 45 秒内完成: sending={sending.done()} receiver={receiver.done()}"
+                )
+                in_flight_samples.append(sum(
+                    len(pending) for pending in server.state.pending_segments.values()
+                ))
+                await asyncio.sleep(0.01)
+            assert max(in_flight_samples) <= 2, in_flight_samples
+            await asyncio.wait_for(sending, timeout=5)
+            results = await asyncio.wait_for(receiver, timeout=5)
             assert len(results) == 20
             assert results[-1]["is_final"] is True
             assert [call["sample_count"] for call in server.calls] == [15 * 16000] * 20

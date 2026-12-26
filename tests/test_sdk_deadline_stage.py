@@ -441,7 +441,7 @@ async def test_remote_stage_timeout_message(tmp_path, monkeypatch):
     async with fake_v2_server(never_reply) as url:
         with pytest.raises(AsrError) as caught:
             await transcribe_file(
-                audio, url, encoding="s16le", deadline_total=1, idle_timeout=5
+                audio, url, encoding="s16le", deadline_total=0.4, idle_timeout=5
             )
     assert caught.value.code == "timeout"
     assert "远端转录" in caught.value.message
@@ -467,7 +467,7 @@ async def test_local_and_remote_timeout_messages_are_distinguishable(
     async with fake_v2_server(never_reply) as url:
         with pytest.raises(AsrError) as remote:
             await transcribe_file(
-                audio, url, encoding="s16le", deadline_total=1, idle_timeout=5
+                audio, url, encoding="s16le", deadline_total=0.4, idle_timeout=5
             )
     messages["remote"] = remote.value.message
 
@@ -478,20 +478,13 @@ async def test_local_and_remote_timeout_messages_are_distinguishable(
     async with fake_v2_server(never_reply) as url:
         with pytest.raises(AsrError) as local:
             await transcribe_file(
-                audio, url, encoding="s16le", deadline_total=1, idle_timeout=5
+                audio, url, encoding="s16le", deadline_total=0.4, idle_timeout=5
             )
     messages["local"] = local.value.message
 
     assert "本地准备" in messages["local"]
     assert "远端转录" in messages["remote"]
     assert messages["local"] != messages["remote"]
-
-def test_auto_budget_covers_observed_93s_recognition():
-    """93 秒音频的一次真实识别约需 306 秒，自动预算必须留有余量。
-
-    旧公式 max(120, 93 + 60) = 153 秒会在识别仍在跑时误杀长音频（issue #69）。
-    """
-    assert _auto_budget(93) > 306
 
 
 def test_auto_budget_formula_is_four_times_duration_plus_120():
@@ -526,7 +519,10 @@ def _install_93s_transcode(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_auto_budget_lets_93s_identification_finish(tmp_path, monkeypatch):
-    """93 秒音频、识别耗时 306 秒：默认自动预算下必须成功返回，不得误杀。"""
+    """93 秒音频、实测识别耗时约 306 秒：默认自动预算下必须成功返回，不得误杀。
+
+    旧公式 max(120, 93 + 60) = 153 秒会在识别仍在跑时误杀长音频（issue #69）。
+    """
     audio = _write_93s_stub_audio(tmp_path)
     clock = _install_fake_clock(monkeypatch)
     _install_93s_transcode(monkeypatch)
@@ -596,9 +592,9 @@ async def test_local_stage_timeout_message_names_entry_cap(tmp_path, monkeypatch
     async with fake_v2_server(never_reply) as url:
         with pytest.raises(AsrError) as caught:
             # 默认路径入口上限 120 秒，但本地阶段由假时钟推不倒，改用显式上限断言消息结构。
-            await transcribe_file(audio, url, encoding="s16le", deadline_total=7)
+            await transcribe_file(audio, url, encoding="s16le", deadline_total=2)
 
     assert caught.value.code == "timeout"
     assert "本地准备" in caught.value.message
-    assert "7" in caught.value.message
+    assert "2 秒" in caught.value.message
     assert "音频" not in caught.value.message

@@ -106,7 +106,7 @@ def mismatched_tracks_mp4(tmp_path_factory: pytest.TempPathFactory) -> Path:
     path = tmp_path_factory.mktemp("samples-total") / "mismatched-tracks.mp4"
     _run_ffmpeg(
         "-f", "lavfi",
-        "-i", "testsrc=size=320x240:rate=10:duration=300",
+        "-i", "color=c=black:s=32x32:r=1:d=300",
         "-f", "lavfi",
         "-i", "sine=frequency=440:duration=60",
         "-c:v", "libx264",

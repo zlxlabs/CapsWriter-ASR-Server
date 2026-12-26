@@ -45,7 +45,7 @@ def _make_av_mp4(path: Path) -> Path:
     """现场生成 5 秒、含视频轨 + 音轨的 mp4。"""
     _run_ffmpeg(
         "-f", "lavfi",
-        "-i", "testsrc=size=320x240:rate=10:duration=5",
+        "-i", "color=c=black:s=32x32:r=1:d=5",
         "-f", "lavfi",
         "-i", "sine=frequency=440:duration=5",
         "-c:v", "libx264",
@@ -64,7 +64,7 @@ def _make_video_only_mp4(path: Path) -> Path:
     """现场生成 5 秒、只有视频轨的 mp4。"""
     _run_ffmpeg(
         "-f", "lavfi",
-        "-i", "testsrc=size=320x240:rate=10:duration=5",
+        "-i", "color=c=black:s=32x32:r=1:d=5",
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-pix_fmt", "yuv420p",
@@ -72,6 +72,12 @@ def _make_video_only_mp4(path: Path) -> Path:
         str(path),
     )
     return path
+
+
+@pytest.fixture(scope="module")
+def av_mp4(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """模块级只读 A/V 输入复用，避免多条选轨用例重复编码视频。"""
+    return _make_av_mp4(tmp_path_factory.mktemp("transcode-track") / "with-video.mp4")
 
 
 @pytest.fixture
@@ -100,8 +106,8 @@ def _argv_for_source(calls: list[list[str]], path: Path) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_transcode_argv_maps_only_first_audio_track(captured_ffmpeg_argv, tmp_path):
-    source = _make_av_mp4(tmp_path / "with-video.mp4")
+async def test_transcode_argv_maps_only_first_audio_track(captured_ffmpeg_argv, av_mp4):
+    source = av_mp4
     assert not captured_ffmpeg_argv, "样本生成阶段不应触发 SDK 的转码子进程"
 
     audio = await sdk_client._transcode(source, "flac")
@@ -127,9 +133,9 @@ async def test_transcode_argv_maps_only_first_audio_track(captured_ffmpeg_argv, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("encoding", ["flac", "ogg_opus", "f32le", "s16le"])
 async def test_transcode_argv_maps_first_track_for_every_encoding(
-    captured_ffmpeg_argv, tmp_path, encoding
+    captured_ffmpeg_argv, av_mp4, encoding
 ):
-    source = _make_av_mp4(tmp_path / "with-video.mp4")
+    source = av_mp4
 
     await sdk_client._transcode(source, encoding)
 
