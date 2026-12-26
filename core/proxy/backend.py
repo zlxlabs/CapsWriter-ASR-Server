@@ -84,10 +84,9 @@ class BackendState:
         self.model = None
         self.git_sha = None
 
-    def record_connect_failure(self, refresh_cooldown: bool = True) -> None:
+    def record_connect_failure(self) -> None:
         self.consecutive_failures += 1
-        if refresh_cooldown:
-            self.last_failure_time = time.time()
+        self.last_failure_time = time.time()
         if self.consecutive_failures >= self.max_connect_failures:
             self.healthy = False
 

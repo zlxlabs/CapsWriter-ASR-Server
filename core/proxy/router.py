@@ -38,12 +38,6 @@ class NoCompatibleBackendError(NoHealthyBackendError):
         super().__init__(f"没有健康且支持{details}")
 
 
-def parse_audio_message(raw_message: str) -> AudioMessage:
-    """Parse client AudioMessage JSON and validate the CapsWriter protocol."""
-    data = json.loads(raw_message)
-    return AudioMessage.from_dict(data)
-
-
 def is_final_recognition_message(raw_message: str) -> bool:
     """Return True when a backend RecognitionMessage is the final result."""
     data = json.loads(raw_message)
@@ -141,10 +135,6 @@ class TaskRouter:
 
     def backend_score(self, backend: BackendState) -> float:
         return (backend.active_tasks + 1) / backend.weight
-
-    def get_backend_for_task(self, task_id: str) -> Optional[BackendState]:
-        session = self.task_sessions.get(task_id)
-        return session.backend if session else None
 
     async def route_client_message(self, raw_message: str, client_ws) -> None:
         data = json.loads(raw_message)

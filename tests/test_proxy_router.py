@@ -11,7 +11,6 @@ from core.proxy.router import (
     NoHealthyBackendError,
     TaskRouter,
     is_final_recognition_message,
-    parse_audio_message,
 )
 
 
@@ -46,14 +45,6 @@ def make_recognition(task_id: str, is_final: bool = False) -> str:
             "text": "ok",
         }
     )
-
-
-def test_parse_audio_message_extracts_task_id():
-    msg = parse_audio_message(make_audio("task-a"))
-
-    assert msg.task_id == "task-a"
-    assert msg.source == "file"
-    assert msg.is_final is False
 
 
 def test_is_final_recognition_message_detects_final_result():
@@ -322,22 +313,6 @@ def test_router_logs_selected_score(monkeypatch):
     assert any("score=" in message for message in infos)
 
 
-def test_router_keeps_task_affinity_for_existing_session():
-    backends = [
-        BackendState(id="backend-0", url="ws://a"),
-        BackendState(id="backend-1", url="ws://b"),
-    ]
-    router = TaskRouter(backends)
-
-    router.task_sessions["task-a"] = type(
-        "FakeSession",
-        (),
-        {"backend": backends[1]},
-    )()
-
-    assert router.get_backend_for_task("task-a") is backends[1]
-
-
 @pytest.mark.asyncio
 async def test_router_reserves_backend_load_before_connect_completes():
     backends = [
@@ -421,7 +396,7 @@ async def test_connect_failure_retries_next_healthy_backend():
 
     assert "ws://bad" in connected_urls
     assert "ws://good" in connected_urls
-    assert router.get_backend_for_task("task-a") is None  # closed
+    assert "task-a" in router.task_sessions and router.task_sessions["task-a"] is None  # failed tombstone
     assert bad.healthy is False or bad.consecutive_failures > 0
 
 
@@ -684,7 +659,7 @@ async def test_router_connect_deadline_releases_reservation_and_sends_task_error
     assert attempts == [backend.url]
     assert backend.active_tasks == 0
     assert backend.consecutive_failures == 1
-    assert router.get_backend_for_task("hung") is None
+    assert "hung" in router.task_sessions and router.task_sessions["hung"] is None  # failed tombstone
     assert sent == [{
         "type": "error",
         "task_id": "hung",
