@@ -146,6 +146,7 @@ def test_socket_manager_mounts_bounded_executor_and_shuts_down(monkeypatch):
             await loop.run_in_executor(
                 None, lambda: seen.append(threading.current_thread().name)
             )
+            q.put(None)
 
         # queue_out 留空：ws_send 卡在首欠 get(True, 1) 的 1s 超时轮询上，
         # monitor 的执行器探测（毫秒级）必然先完成 —— 消除竞态，确定性验出

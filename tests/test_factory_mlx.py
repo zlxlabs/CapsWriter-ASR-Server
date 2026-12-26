@@ -11,10 +11,6 @@ import pytest
 from core.server.engines.factory import EngineFactory
 
 
-def test_mlx_registered():
-    assert "qwen_asr_mlx" in EngineFactory._ASR_LOADERS
-
-
 def test_mlx_loader_triple():
     loader = EngineFactory._ASR_LOADERS["qwen_asr_mlx"]
     EngineClass, ConfigClass, ArgsObj = loader()
