@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import multiprocessing
 import os
 import signal
 import sys
@@ -208,7 +209,7 @@ async def test_s1_upload_midway_decode_stall_returns_decode_stalled_and_reaps_ff
     idle = 3.0
     head, tail = flac[:len(flac) // 3], flac[len(flac) // 3:]
     server = await ManagedFakeServerHarness.start(
-        server_config={"upload_idle_seconds": idle}, monitor_interval=0.5
+        server_config={"upload_idle_seconds": idle}, monitor_interval=0.5, close_timeout=1
     )
     ffmpeg_pid = None
     pumping = None
@@ -239,8 +240,7 @@ async def test_s1_upload_midway_decode_stall_returns_decode_stalled_and_reaps_ff
             pumping.cancel()
             await asyncio.gather(pumping, return_exceptions=True)
             pumping = None
-            # 服务端关闭握手要排在客户端仍在写的音频帧之后（websockets 的
-            # close_timeout 默认 10s），因此这里的等待上限按那个量级给。
+            # 关闭握手仍可能排在客户端音频帧之后，保留原等待上限。
             await _assert_closed(client, timeout=20)
         error = _only_error(messages)
         assert error["code"] == "decode_stalled", error
@@ -311,10 +311,13 @@ async def test_s2_final_frame_decode_stall_returns_decode_stalled_and_reaps_ffmp
 async def test_s3_slow_inference_with_inflight_segment_is_not_judged_stalled():
     """S3 不误杀慢推理：空闲上限远小于单段推理耗时，任务仍须正常收到 final。"""
     idle = 2.0
+    interval = 0.5
+    entered, release, completed = (multiprocessing.Event() for _ in range(3))
     server = await ManagedFakeServerHarness.start(
-        options={"delay_on_call": 1, "delay_seconds": 8.0},
+        options={"barrier_on_call": 1, "barrier_entered": entered,
+                 "barrier_release": release, "barrier_completed": completed},
         server_config={"upload_idle_seconds": idle, "max_inflight_segments": 1},
-        monitor_interval=0.5,
+        monitor_interval=interval,
     )
     try:
         task_id = "s3-slow-inference"
@@ -324,18 +327,25 @@ async def test_s3_slow_inference_with_inflight_segment_is_not_judged_stalled():
         ) as client:
             await client.send(_raw_frame(task_id, pcm))
             await server.wait_for_calls(1)
-            # 在途片段存在 → 归段推理看门狗；此处比空闲上限多等两拍，
-            # 任何 decode_stalled 都是误杀。
-            seen = await _drain_results(client, quiet=idle * 2, timeout=idle * 2 + 2)
+            assert await asyncio.to_thread(entered.wait, 5), "推理未进入屏障"
+            # 在途片段存在 → 归段推理看门狗，跨过空闲上限和两个监控周期。
+            started = time.monotonic()
+            seen = await _drain_results(client, quiet=idle + 2 * interval,
+                                        timeout=idle + 2 * interval + 2)
+            await asyncio.sleep(max(0, idle + 2 * interval - (time.monotonic() - started)))
             assert not [m for m in seen if m.get("type") == "error"], (
                 f"慢推理期间不得被判停滞: {seen!r}"
             )
+            await _wait_for_active_tasks(server.url, 1)
+            release.set()
+            assert await asyncio.to_thread(completed.wait, 5), "推理未完成屏障"
             await client.send(_raw_frame(task_id, pcm, final=True))
             messages, closed = await collect_terminal(client, task_id=task_id, timeout=20)
         assert closed is False, closed
         assert not [m for m in messages if m.get("type") == "error"], messages
         assert messages[-1].get("is_final") is True, messages
     finally:
+        release.set()
         await server.stop()
 
 
@@ -390,8 +400,10 @@ async def test_s4_client_stops_sending_is_reported_as_upload_stage_stall():
 async def test_s5_segment_timeout_fails_only_that_task_and_keeps_server_alive(monkeypatch):
     """S5 反向约束：段推理超时不退出服务，只终结该任务并关闭它的连接。"""
     monkeypatch.setenv("CW_SEGMENT_TIMEOUT", "2")
+    entered, release, completed = (multiprocessing.Event() for _ in range(3))
     server = await ManagedFakeServerHarness.start(
-        options={"delay_on_call": 1, "delay_seconds": 4.0},
+        options={"barrier_on_call": 1, "barrier_entered": entered,
+                 "barrier_release": release, "barrier_completed": completed},
         server_config={"upload_idle_seconds": 300.0},
         monitor_interval=0.5,
     )
@@ -404,6 +416,7 @@ async def test_s5_segment_timeout_fails_only_that_task_and_keeps_server_alive(mo
                 task_id, np.zeros(5 * 16000, dtype="<f4").tobytes()
             ))
             await server.wait_for_calls(1)
+            assert await asyncio.to_thread(entered.wait, 5), "推理未进入屏障"
             messages, _closed = await collect_terminal(client, task_id=task_id, timeout=15)
             await _assert_closed(client)
         error = _only_error(messages)
@@ -413,9 +426,9 @@ async def test_s5_segment_timeout_fails_only_that_task_and_keeps_server_alive(mo
         assert server.process.is_alive(), (
             f"段推理超时不得退出服务主进程（exitcode={server.process.exitcode}）"
         )
-        # 服务仍然可用：另一个任务能正常跑完。先等假引擎那 4s 卡顿真正结束，
-        # 否则第二段会再次落进同一个 2s 段超时（那正是本用例要区分的两种机制）。
-        await asyncio.sleep(4)
+        # 超时和回收均已确认，放行屏障并确认 worker 完成，再验证服务可用。
+        release.set()
+        assert await asyncio.to_thread(completed.wait, 5), "推理未完成屏障"
         other = "s5-after-timeout"
         async with websockets.connect(
             server.url, max_size=None, ping_interval=None
@@ -429,4 +442,5 @@ async def test_s5_segment_timeout_fails_only_that_task_and_keeps_server_alive(mo
             messages, closed = await collect_terminal(client, task_id=other, timeout=30)
         assert not closed and messages[-1].get("is_final") is True, messages
     finally:
+        release.set()
         await server.stop()
