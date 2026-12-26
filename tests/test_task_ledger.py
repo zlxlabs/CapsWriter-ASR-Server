@@ -478,6 +478,14 @@ async def test_ws_paths_emit_done_failed_and_rejected(ledger_path, monkeypatch):
     failed_id = "task-ws-failed"
     rejected_id = "task-ws-rejected"
     try:
+        async def wait_task_accepted(task_id: str, timeout: float = 5.0) -> None:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if any(key[2] == task_id for key in state.tasks):
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"任务 {task_id} 未在 {timeout}s 内被受理")
+
         samples = np.zeros(16000, dtype=np.float32)
         async with websockets.connect(url, max_size=None, ping_interval=None) as client:
             await send_audio(
@@ -493,7 +501,7 @@ async def test_ws_paths_emit_done_failed_and_rejected(ledger_path, monkeypatch):
                 "is_final": False, "time_start": time.time(),
                 "seg_duration": 5, "seg_overlap": 0,
             }))
-            await asyncio.sleep(0.3)
+            await wait_task_accepted(failed_id)
             # 客户端在末帧前断开：已受理任务以 client_disconnected 收口
 
         async with websockets.connect(url, max_size=None, ping_interval=None) as holder:
@@ -502,7 +510,7 @@ async def test_ws_paths_emit_done_failed_and_rejected(ledger_path, monkeypatch):
                 "is_final": False, "time_start": time.time(),
                 "seg_duration": 5, "seg_overlap": 0,
             }))
-            await asyncio.sleep(0.2)
+            await wait_task_accepted("task-ws-holder")
             async with websockets.connect(url, max_size=None, ping_interval=None) as rejected:
                 await rejected.send(json.dumps({
                     "task_id": rejected_id, "source": "file", "data": "",
