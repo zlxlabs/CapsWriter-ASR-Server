@@ -150,50 +150,62 @@ async def test_real_ws_and_http_share_one_worker_without_key_pollution(tmp_path)
 
             reader_task = asyncio.create_task(reader())
             chunk = round(0.5 * WS_SAMPLE_RATE)
+            first_seg = round(5.0 * WS_SAMPLE_RATE)
+            ws_can_finish = asyncio.Event()
             finished = asyncio.Event()
 
             async def streamer():
+                # 立即发满首段触发 worker，后续分块等事件化放行
+                waited = False
                 for start in range(0, len(samples), chunk):
                     await live.send(ws_frame(samples[start:start + chunk], "ws-live",
                                              is_final=False))
-                    await asyncio.sleep(0.05)
+                    if not waited and start + chunk >= first_seg:
+                        waited = True
+                        await asyncio.wait_for(ws_can_finish.wait(), timeout=30)
                 await live.send(ws_frame(samples[len(samples):], "ws-live", is_final=True))
                 finished.set()
 
             stream_task = asyncio.create_task(streamer())
-            await wait_until(
-                lambda: len(ws_task_records(harness, "ws-live")) >= 1,
-                "识别子进程收到第一个 WS 段",
-            )
+            try:
+                await wait_until(
+                    lambda: len(ws_task_records(harness, "ws-live")) >= 1,
+                    "识别子进程收到第一个 WS 段",
+                )
 
-            recovery_b = tmp_path / "resume_b.json"
-            handle_b = await submit(harness, source, recovery_b, seg_duration=5.0, seg_overlap=1.0)
-            job_b = handle_b.job_id
+                recovery_b = tmp_path / "resume_b.json"
+                handle_b = await submit(harness, source, recovery_b, seg_duration=5.0, seg_overlap=1.0)
+                job_b = handle_b.job_id
 
-            # 抓「两类 key 同时存在于 state.tasks」的窗口：HTTP Job 先在 SQLite 排队，
-            # 进入内存 state.tasks 之后才算在场；轮询到两类 key 同时在场或该 Job 已离场
-            both_seen = False
-            http_seen = False
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + 30
-            while loop.time() < deadline:
-                keys = set(harness.state.tasks)
-                if ("http", job_b, job_b) in keys:
-                    http_seen = True
-                    if any(key[0] == "ws" for key in keys):
-                        both_seen = True
+                # 抓「两类 key 同时存在于 state.tasks」的窗口：HTTP Job 先在 SQLite 排队，
+                # 进入内存 state.tasks 之后才算在场；轮询到两类 key 同时在场或该 Job 已离场
+                both_seen = False
+                http_seen = False
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + 30
+                while loop.time() < deadline:
+                    keys = set(harness.state.tasks)
+                    if ("http", job_b, job_b) in keys:
+                        http_seen = True
+                        if any(key[0] == "ws" for key in keys):
+                            both_seen = True
+                            break
+                    elif http_seen:
                         break
-                elif http_seen:
-                    break
-                await asyncio.sleep(0.005)
-            assert both_seen, (
-                f"没有观察到 WS 与 HTTP 任务同时在场，state.tasks={harness.state.tasks!r}"
-            )
+                    await asyncio.sleep(0.005)
+                assert both_seen, (
+                    f"没有观察到 WS 与 HTTP 任务同时在场，state.tasks={harness.state.tasks!r}"
+                )
+            finally:
+                ws_can_finish.set()
 
             assert (await wait_terminal(harness, recovery_b)).state == "DONE"
             await asyncio.wait_for(finished.wait(), timeout=30)
             await asyncio.wait_for(stream_task, timeout=30)
-            await asyncio.sleep(0.3)
+            await wait_until(
+                lambda: any(item.get("is_final") for item in messages),
+                "WS 客户端收到 final 结果",
+            )
 
             # ---- 3. key 不污染：worker 侧收到的两类 Task 形状互斥 -------------
             ws_records = ws_task_records(harness, "ws-live")
@@ -229,20 +241,28 @@ async def test_real_ws_and_http_share_one_worker_without_key_pollution(tmp_path)
             # ---- 5. 断开的 WS 不再被处理，HTTP 不受影响 ------------------------
             dropped = await websockets.connect(ws_url, max_size=None, ping_interval=None)
 
+            stop_drop = asyncio.Event()
+
             async def drop_streamer():
+                waited = False
                 for start in range(0, len(samples), chunk):
                     await dropped.send(ws_frame(samples[start:start + chunk], "ws-drop",
                                                 is_final=False))
-                    await asyncio.sleep(0.05)
+                    if not waited and start + chunk >= first_seg:
+                        waited = True
+                        await asyncio.wait_for(stop_drop.wait(), timeout=30)
 
             drop_task = asyncio.create_task(drop_streamer())
-            await wait_until(
-                lambda: len(ws_task_records(harness, "ws-drop")) >= 1,
-                "识别子进程收到被丢弃 WS 任务的段",
-            )
-            await dropped.close()
-            drop_task.cancel()
-            await asyncio.gather(drop_task, return_exceptions=True)
+            try:
+                await wait_until(
+                    lambda: len(ws_task_records(harness, "ws-drop")) >= 1,
+                    "识别子进程收到被丢弃 WS 任务的段",
+                )
+            finally:
+                stop_drop.set()
+                drop_task.cancel()
+                await asyncio.gather(drop_task, return_exceptions=True)
+                await dropped.close()
             # TaskKey = (owner_kind, owner_id, task_id)：断连清理后 ws-drop 这个
             # task_id 在三张表里都必须消失（key[2] 才是 task_id，owner_id 是 socket_id）
             await wait_until(
