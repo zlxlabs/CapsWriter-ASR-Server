@@ -84,6 +84,8 @@ def _run_fake_service() -> None:
         loop.run_until_complete(socket_manager.start())
     finally:
         if worker.is_alive():
+            state.queue_in.put(None)
+            state.queue_out.put(None)
             worker.join(timeout=5)
         if worker.is_alive():
             worker.terminate()
