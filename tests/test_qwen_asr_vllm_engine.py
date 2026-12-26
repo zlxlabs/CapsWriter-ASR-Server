@@ -17,6 +17,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 import wave
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -754,8 +755,11 @@ def test_timeout_raises_vllm_request_failed(vllm_server):
     vllm_server.fail = "timeout"
     with open_engine(vllm_server, timeout_sec=0.4) as engine:
         stream = _stream(engine, 0)
+        started = time.monotonic()
         with pytest.raises(RuntimeError, match="vllm-request-failed") as caught:
             engine.decode_stream(stream)
+        # 耗时上界：客户端按 timeout_sec=0.4 超时，远低于假服务 5.0s 挂起上界。
+        assert time.monotonic() - started < 1.5
         # 双侧确认：请求确已进入挂起 handler 且客户端已完成真实 aiohttp 超时后再释放。
         assert vllm_server.release_timeout_handlers(wait_entered=True) == 1
         assert "段序号=0" in str(caught.value)
@@ -763,7 +767,9 @@ def test_timeout_raises_vllm_request_failed(vllm_server):
         assert stream.result.text == ""
 
         batched = _stream(engine, 0)
+        started = time.monotonic()
         engine.decode_streams([batched])
+        assert time.monotonic() - started < 1.5
         assert vllm_server.release_timeout_handlers(wait_entered=True) == 1
         assert isinstance(batched.result.error, RuntimeError)
         assert "vllm-request-failed" in str(batched.result.error)
