@@ -1220,10 +1220,11 @@ async def test_slow_chunks_succeed_when_each_gap_is_below_idle(tmp_path, monkeyp
                     f"Upload-Offset: 0\r\nContent-Type: application/octet-stream\r\n\r\n"
                 ).encode())
                 await writer.drain()
-                for byte in payload:
+                for index, byte in enumerate(payload):
                     writer.write(bytes([byte]))
                     await writer.drain()
-                    await asyncio.sleep(gap)
+                    if index + 1 < len(payload):
+                        await asyncio.sleep(gap)
                 status, _ = await _read_raw_http_response(reader, idle + 2)
                 writer.close()
                 await writer.wait_closed()

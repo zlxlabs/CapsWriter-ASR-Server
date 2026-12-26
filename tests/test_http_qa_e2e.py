@@ -257,16 +257,15 @@ async def test_real_ws_and_http_share_one_worker_without_key_pollution(tmp_path)
                 key[2] != "ws-drop" for key in harness.state.pending_segments
             ), harness.state.pending_segments
             settled = len(ws_task_records(harness, "ws-drop"))
-            await asyncio.sleep(1.5)
-            assert len(ws_task_records(harness, "ws-drop")) == settled, (
-                "断开的 WS 任务仍在被投递给识别子进程"
-            )
             # 断 WS 之后 HTTP 入口照常
             recovery_c = tmp_path / "resume_c.json"
             handle_c = await submit(harness, source, recovery_c, seg_duration=5.0, seg_overlap=1.0)
             assert (await wait_terminal(harness, recovery_c)).state == "DONE"
             transcript_c = await get_file_result_http(harness.base_url, resume_path=recovery_c)
             assert transcript_c.raw["task_id"] == handle_c.job_id
+            assert len(ws_task_records(harness, "ws-drop")) == settled, (
+                "断开的 WS 任务仍在被投递给识别子进程"
+            )
 
             await live.close()
             await reader_task
