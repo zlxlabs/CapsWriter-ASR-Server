@@ -39,8 +39,8 @@ from core.server.segmenter import PcmSegment, PcmSegmenter
 
 SR = AudioFormat.SAMPLE_RATE
 BPS = AudioFormat.BYTES_PER_SECOND
-# 与 core/server/segmenter.py 一致：搜索窗起点向下对齐的 4.0s 网格
-CUT_WINDOW_ALIGN_SAMPLES = FRAME_SAMPLES * 125
+# 仅用于冻结旧实现参照和原有的推理上限，不是当前会话锚点。
+_LEGACY_WINDOW_SAMPLES = FRAME_SAMPLES * 125
 
 
 # --------------------------------------------------------------- 旧实现参照
@@ -130,8 +130,8 @@ class _LegacySegmenter(PcmSegmenter):
             window_hi = min(hi, self.duration)
             start_samples = (
                 int(max(0.0, lo - WARMUP_SEC) * AudioFormat.SAMPLE_RATE)
-                // CUT_WINDOW_ALIGN_SAMPLES
-            ) * CUT_WINDOW_ALIGN_SAMPLES
+                // _LEGACY_WINDOW_SAMPLES
+            ) * _LEGACY_WINDOW_SAMPLES
             end_samples = min(
                 len(self._chunks) // AudioFormat.BYTES_PER_SAMPLE,
                 -(-int(window_hi * AudioFormat.SAMPLE_RATE) // FRAME_SAMPLES)
@@ -365,12 +365,39 @@ def test_no_gap_extension_matches_legacy(mode, chunk_samples):
     _skip_without_vad(mode)
     # 缩小的搜索窗参数：语义与生产一致（先小窗、找不到就扩到 max_cut），
     # 但音频短，远程跑得动。
-    fresh, _, _ = _compare(
+    fresh, segmenter, _ = _compare(
         mode, _extension_audio(mode), chunk_samples,
         source='file', nominal=6.0, overlap=1.0,
         search_before=2.0, search_after=2.0, max_cut=12.0, final=False,
     )
     assert any(not s.is_final for s in fresh)
+    assert segmenter.last_search.extensions > 0
+
+
+@pytest.mark.parametrize('mode', ['vad', 'rms'])
+@pytest.mark.parametrize('source, final', [('file', False), ('mic', False), ('file', True)])
+def test_direct_forced_cut_does_not_count_as_extension(mode, source, final):
+    """首块已达强切条件，未等待下一块时次数为零。"""
+    _skip_without_vad(mode)
+    audio = _extension_audio(mode)[:9 * SR + 7]
+    fresh, segmenter, _ = _compare(
+        mode, audio, len(audio), source=source, nominal=6.0, overlap=1.0,
+        search_before=2.0, search_after=2.0, max_cut=12.0 if source == 'mic' else 8.0,
+        final=final,
+    )
+    assert sum(not s.is_final for s in fresh) == 1
+    assert segmenter.last_search.extensions == 0
+
+
+def test_empty_rms_window_counts_as_extension():
+    """首轮 lo == hi 没有分数，但确实等待了下一块。"""
+    fresh, segmenter, _ = _compare(
+        'rms', _audio_no_gap(9.0), 7 * SR,
+        source='file', nominal=6.0, overlap=1.0,
+        search_before=0.0, search_after=0.0, max_cut=8.0, final=False,
+    )
+    assert len(fresh) == 1
+    assert segmenter.last_search.extensions == 1
 
 
 @pytest.mark.parametrize('mode', ['vad', 'rms'])
@@ -445,8 +472,8 @@ def test_extension_recomputes_each_frame_at_most_once():
     for frames, segment in zip(counts, cuts):
         stride = len(segment.data) / BPS - overlap
         slice_start = (
-            int(max(0.0, lo - WARMUP_SEC) * SR) // CUT_WINDOW_ALIGN_SAMPLES
-        ) * CUT_WINDOW_ALIGN_SAMPLES / SR
+            int(max(0.0, lo - WARMUP_SEC) * SR) // _LEGACY_WINDOW_SAMPLES
+        ) * _LEGACY_WINDOW_SAMPLES / SR
         assert frames <= _frame_budget(lo, stride, slice_start)
         # 上限必须远小于旧实现的重扫量：从首次可搜（约 9s）扩到
         # max_cut（12s）至少重算整窗两次。
@@ -613,8 +640,8 @@ def test_production_entry_matches_legacy_and_bounds_frames():
     assert all(a.data == b.data for a, b in zip(legacy, fresh))
     lo = max(nominal - search_before, min(nominal, 1.0))
     slice_start = (
-        int(max(0.0, lo - WARMUP_SEC) * SR) // CUT_WINDOW_ALIGN_SAMPLES
-    ) * CUT_WINDOW_ALIGN_SAMPLES / SR
+        int(max(0.0, lo - WARMUP_SEC) * SR) // _LEGACY_WINDOW_SAMPLES
+    ) * _LEGACY_WINDOW_SAMPLES / SR
     cuts = [s for s in fresh if not s.is_final]
     assert len(counts) == len(cuts)
     for frames, segment in zip(counts, cuts):

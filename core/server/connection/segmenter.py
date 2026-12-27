@@ -11,7 +11,7 @@
 - 模型文件缺失或 onnxruntime 不可用时，降级为 RMS 能量检测并告警；
 - 两者都基于 32ms 帧网格，返回的切点已对齐到帧边界。
 
-本模块运行在服务端网络主进程中，`CutFinder.find()` 是同步阻塞调用
+本模块运行在服务端网络主进程中，切点打分是同步阻塞调用
 （VAD 推理 CPU 开销约为音频时长的 2%~5%），调用方必须放入线程池执行，
 不可阻塞 event loop。
 """
@@ -212,12 +212,10 @@ def _snap_to_frame(sec: float) -> float:
 class CutSearchSession:
     """一段切点搜索的增量打分会话。
 
-    锚定在与旧实现完全相同的切片起点（缓冲相对的整数样本）：VAD 模式
-    起点是 `lo − WARMUP_SEC` 向下对齐到 4.0s 网格，RMS 模式预热为 0、
-    起点就是 `lo` 对齐后的位置。只推理新到达的帧，分数缓存在会话里；
-    每轮 `pick` 把分数精确截到旧实现 `int(hi*SR)` 会得到的帧数再调用
-    `pick_cut`，多给或少给一帧都会因连续段识别与 `np.convolve(mode='same')`
-    改变结果。
+    锚定在实际打分起点（缓冲相对的整数样本）：VAD 模式从 lo − WARMUP_SEC
+    开始，RMS 模式从 lo 开始，不额外对齐帧网格。只推理新到达的帧；
+    每轮 `pick` 把缓存分数截到 `int(hi*SR)` 会得到的帧数再调用 `pick_cut`，
+    多给或少给一帧都会因连续段识别与 `np.convolve(mode='same')` 改变结果。
 
     同一时刻只允许一个推理在执行：调用方（HTTP 单协程、WS final 前
     await decoder_task）是串行的，重入说明调用方破了这个前提，直接抛错。
@@ -230,24 +228,22 @@ class CutSearchSession:
             raise RuntimeError('VAD 模式的切点搜索会话缺少 SileroVAD')
         self.start_sample = start_sample
         self.mode = mode
-        self._vad = vad
         # 流的尾巴可能使 frontier 停在非帧边界上，故 frontier 以采样计
-        self._frontier = start_sample
+        self.frontier = start_sample
         self._scores = np.zeros(0, dtype=np.float32)
-        # scores[0] 覆盖的采样位置。RMS 模式在打分起点丢弃前缀后，
-        # 它大于 start_sample。
-        self._score_origin = start_sample
         self._stream = vad.stream() if mode == 'vad' else RmsStream()
         self._advancing = False
         self.frames_computed = 0
-        # 本段内 pick 因不可信而返回的次数，即「等待更多音频延长搜索」的次数
+        # 文件任务等更多音频以延长搜索的次数，由分段器记账。
         self.extensions = 0
+        self.started_at: float = 0.0
+        self.elapsed: float = 0.0
 
     def advance(self, samples: np.ndarray, n_frames: int) -> None:
         """把新到的采样喂进流，直到缓存分数凑满 n_frames 帧。
 
-        samples 覆盖缓冲的 [_frontier, end)（end 可大于目标帧尾，尾巴
-        留在流里）；n_frames 是截至 hi 的目标帧数，必须不小于已缓存帧数。
+        samples 覆盖缓冲的 [frontier, end)（end 可大于目标帧尾，尾巴
+        留在流里）；n_frames 是本轮 pick 所需的帧数。
         """
         if self._advancing:
             raise RuntimeError('切点搜索会话已有推理在执行')
@@ -256,7 +252,7 @@ class CutSearchSession:
         self._advancing = True
         try:
             fresh = self._stream.feed(samples)
-            self._frontier += len(samples)
+            self.frontier += len(samples)
             # 喂到帧对齐的 end_samples 会比 int(hi*SR) 多出最多一帧，
             # 多出的帧留在缓存里由 pick 截掉。不能把采样退回流再重算：
             # VAD 状态已经吃过这些帧，退回后重推状态就错了。
@@ -272,66 +268,24 @@ class CutSearchSession:
 
     def pick(
         self, n_frames: int, region_start: float,
-        lo: float, hi: float, nominal: float, offset_frames: int = 0,
+        lo: float, hi: float, nominal: float,
     ) -> Tuple[float, bool]:
-        """在缓存分数的 [offset_frames, n_frames) 上重跑 pick_cut。
-
-        offset_frames 丢掉网格对齐多覆盖、但旧 find 不分析的前缀帧
-        （仅 RMS 模式：网格按 1 秒预热对齐，打分却从 lo 开始），
-        使 scores[0] 精确对应 region_start。
-        """
-        if offset_frames < 0 or offset_frames > n_frames:
-            raise RuntimeError(
-                f'切点搜索截取范围非法: [{offset_frames}, {n_frames})'
-            )
+        """在缓存分数的前 n_frames 帧上重跑 pick_cut。"""
+        if n_frames < 0:
+            raise RuntimeError(f'切点搜索截取帧数为负: {n_frames}')
         if n_frames > len(self._scores):
             raise RuntimeError(
-                f'切点搜索分数不足: 需要 [{offset_frames}, {n_frames}) 帧，'
-                f'已有 {len(self._scores)} 帧'
+                f'切点搜索分数不足: 需要 {n_frames} 帧，已有 {len(self._scores)} 帧'
             )
-        scores = self._scores[offset_frames:n_frames]
+        scores = self._scores[:n_frames]
         if self.mode == 'vad':
             threshold = Config.seg_vad_threshold
         else:
             threshold = rms_threshold(scores)
-        cut, confident = pick_cut(
+        return pick_cut(
             scores, region_start, lo, hi, nominal,
             threshold=threshold, min_quiet=Config.seg_min_quiet,
         )
-        if not confident:
-            self.extensions += 1
-        return cut, confident
-
-    def drop_prefix(self, sample_pos: int) -> None:
-        """丢弃 sample_pos 之前的分数，并把流尾巴留到 sample_pos。
-
-        RMS 模式的网格起点（按 1 秒预热对齐）早于打分起点 lo：若让流
-        连续跨过 lo，帧边界会落在 lo 之前的余数上，与旧实现从 lo 重新
-        分帧的相位不同。丢弃后 scores[0] 精确覆盖 [sample_pos,
-        sample_pos + 512)，与旧 find 的 region 逐位相同。
-        """
-        if sample_pos < self._score_origin or sample_pos > self._frontier:
-            raise RuntimeError(
-                f'切点搜索丢弃位置越界: {sample_pos} 不在'
-                f' [{self._score_origin}, {self._frontier}]'
-            )
-        frame_pos = self._score_origin + len(self._scores) * FRAME_SAMPLES
-        if sample_pos < frame_pos:
-            shift = (sample_pos - self._score_origin) // FRAME_SAMPLES
-            self._scores = self._scores[shift:]
-            self._score_origin += shift * FRAME_SAMPLES
-        if sample_pos > self._score_origin:
-            # sample_pos 落在已完成帧与 frontier 之间，帧相位对不齐。
-            # 旧 find 从 region_start 冷启动重新分帧，这里同样重置流
-            # （VAD 状态一并归零），调用方负责把预热区重新喂入。
-            # 已产出的分数全部作废，实算帧数按最终保留的计。
-            self.frames_computed -= len(self._scores)
-            self._stream = (
-                self._vad.stream() if self.mode == 'vad' else RmsStream()
-            )
-            self._scores = np.zeros(0, dtype=np.float32)
-            self._score_origin = sample_pos
-            self._frontier = sample_pos
 
 
 class CutFinder:

@@ -3,10 +3,8 @@
 卡 cw-261209-cardB 起整窗字节片改为增量会话）。
 
 覆盖两件事：
-1. PcmSegmenter 切点吸附的搜索会话锚定在与旧实现相同的切片起点
-   （4.0s 网格向下对齐并预留 WARMUP_SEC 预热），且下刀位置与全量缓冲
-   调用逐位一致；覆盖 lo > WARMUP_SEC 与 lo ≤ WARMUP_SEC（起点钳到 0）
-   两种边界。
+1. PcmSegmenter 切点搜索会话直接锚定在实际打分起点，首轮不推理多余前缀，
+   且下刀位置与全量缓冲调用逐位一致；覆盖非帧对齐起点与起点钳到 0。
 2. SocketManager.start() 给事件循环挂载的默认执行器是有界
    ThreadPoolExecutor（thread_name_prefix="cw-io"，max_workers ≤ 8，
    不再是无界 SimpleDaemonExecutor），run_in_executor 实际落在 cw-io
@@ -26,14 +24,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 from config_server import ServerConfig as Config
 from core.constants import AudioFormat
-from core.server.connection.segmenter import FRAME_SEC, FRAME_SAMPLES, WARMUP_SEC, CutFinder
+from core.server.connection.segmenter import FRAME_SAMPLES, WARMUP_SEC, CutFinder
 from core.server.connection.server_manager import SocketManager
 from core.server.segmenter import PcmSegmenter
 
 SR = AudioFormat.SAMPLE_RATE
-BPS = AudioFormat.BYTES_PER_SECOND
-# 与 core/server/segmenter.py 一致：搜索窗起点向下对齐的 4.0s 网格
-WINDOW_ALIGN_SAMPLES = FRAME_SAMPLES * 125
 
 
 # ------------------------------------------------------- 切点搜索窗字节切片
@@ -54,38 +49,32 @@ def _synth_buffer(seconds: int) -> bytes:
 
 
 class RecordingCutFinder(CutFinder):
-    """记录每次 open_search 的锚点，打分委托真实 CutFinder。
-
-    卡 B 起分段器不再整窗调用 find()，会话起点就是原来的切片起点。
-    """
+    """记录每次开会话和喂入的实际采样，打分仍委托真实 CutFinder。"""
 
     def __init__(self):
         super().__init__()
-        self.real = self
         self.opened = []
+        self.fed = []
 
     def open_search(self, start_sample, mode):
         self.opened.append((start_sample, mode))
-        return super().open_search(start_sample, mode)
+        feeds = []
+        self.fed.append(feeds)
+        session = super().open_search(start_sample, mode)
+        advance = session.advance
 
+        def record(samples, n_frames):
+            feeds.append(samples.tobytes())
+            advance(samples, n_frames)
 
-def _expected_window_bytes(buf_len: int, lo: float, hi: float, total: float):
-    """复算搜索窗字节边界：起点 4.0s 网格向下对齐（覆盖 lo-WARMUP 预热），
-    终点向上帧对齐 min(hi, total)。"""
-    start_samples = (
-        int(max(0.0, lo - WARMUP_SEC) * SR) // WINDOW_ALIGN_SAMPLES
-    ) * WINDOW_ALIGN_SAMPLES
-    end_samples = min(
-        buf_len // AudioFormat.BYTES_PER_SAMPLE,
-        -(-int(min(hi, total) * SR) // FRAME_SAMPLES) * FRAME_SAMPLES,
-    )
-    return start_samples * AudioFormat.BYTES_PER_SAMPLE, end_samples * AudioFormat.BYTES_PER_SAMPLE
+        session.advance = record
+        return session
 
 
 @pytest.mark.parametrize(
     "nominal, search_before",
     [
-        (10.0, 5.0),  # lo=5.0 > WARMUP_SEC，窗口起点落在缓冲中部
+        (10.137, 5.0),  # lo - 预热不在 4 秒网格或 32ms 帧边界上
         (5.0, 4.0),   # lo=1.0 == WARMUP_SEC，起点被钳到 0（前缀切片）
     ],
 )
@@ -119,12 +108,14 @@ def test_segmenter_slices_window_bytes_and_keeps_cut_identical(
     assert len(finder.opened) == len(segments) >= 1
     start_sample, mode = finder.opened[0]
 
-    start_byte, end_byte = _expected_window_bytes(len(full), lo, hi, 60.0)
-    slice_start = start_byte / BPS
-    # 会话起点与旧实现的切片起点一致，且只覆盖搜索窗而非整块缓冲
-    assert start_sample * AudioFormat.BYTES_PER_SAMPLE == start_byte
-    assert end_byte < len(full) // 2
+    width = AudioFormat.BYTES_PER_SAMPLE
+    expected_start = int(max(0.0, lo - WARMUP_SEC) * SR)
+    end_samples = -(-int(hi * SR) // FRAME_SAMPLES) * FRAME_SAMPLES
+    assert start_sample == expected_start
+    assert end_samples * width < len(full) // 2
     assert mode == 'vad'
+    # 首轮只喂入有效窗口；若先计算前缀再重置流，会多一次 advance。
+    assert finder.fed[0] == [full[expected_start * width:end_samples * width]]
     # 下刀位置与全量缓冲直接调用 find() 逐位一致（_cut 按 round(cut*SR) 取样）
     ref_cut, ref_confident = CutFinder.find(finder, full, lo, hi, nominal)
     assert ref_confident
