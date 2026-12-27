@@ -14,6 +14,7 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -31,7 +32,8 @@ from tests.harness.worker import run_fake_worker
 
 
 ISOLATED_TIMEOUT_SECONDS = 15.0
-ISOLATED_WS_ROUNDS_TIMEOUT_SECONDS = 45.0
+# 与单轮背压准备、终态和关闭握手的判据分开，仅负责隔离进程回收。
+ISOLATED_WS_ROUND_TIMEOUT_SECONDS = 25.0
 
 
 def _encode_audio(samples: np.ndarray, codec: str, output_format: str) -> bytes:
@@ -62,23 +64,41 @@ def long_compressed_audio() -> tuple[np.ndarray, dict[str, bytes]]:
     }
 
 
-def _stream_buffered(reader) -> int:
-    return len(reader._buffer)
+def _backpressure_state(reader) -> str:
+    return f"paused={reader._paused} buffered={len(reader._buffer)} limit={reader._limit}"
 
 
-async def _wait_for_backpressure(process, timeout: float = 5.0) -> None:
-    reader = process.stdout
-    limit = reader._limit
+async def _wait_for_backpressure(reader, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        buffered = _stream_buffered(reader)
-        if reader._paused and buffered > 2 * limit:
-            return
+    # StreamReader 只有在降至 limit 时才恢复读取，不能用暂停时的高水位判断。
+    while not reader._paused:
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"backpressure-setup-failed: ffmpeg stdout 未形成真实背压；"
+                f"{_backpressure_state(reader)}"
+            )
         await asyncio.sleep(0.01)
-    raise AssertionError(
-        f"ffmpeg stdout 未形成真实背压：paused={reader._paused} "
-        f"buffered={_stream_buffered(reader)} limit={limit}"
-    )
+
+
+@pytest.mark.asyncio
+async def test_wait_for_backpressure_accepts_stream_reader_hysteresis():
+    reader = asyncio.StreamReader(limit=1024)
+    transport = Mock(spec=asyncio.ReadTransport)
+    reader.set_transport(transport)
+    reader.feed_data(bytes(2560))
+    transport.pause_reading.assert_called_once()
+
+    # 消费一块后稍停：缓冲已低于暂停水位，但仍高于恢复水位。
+    await reader.read(1024)
+    await asyncio.sleep(0.01)
+    assert 1024 < len(reader._buffer) <= 2048
+    await _wait_for_backpressure(reader, timeout=0.1)
+    transport.resume_reading.assert_not_called()
+
+    await reader.read(512)
+    transport.resume_reading.assert_called_once()
+    with pytest.raises(AssertionError, match="backpressure-setup-failed:.*paused=False"):
+        await _wait_for_backpressure(reader, timeout=0.01)
 
 
 def _ffmpeg_pids() -> set[int]:
@@ -198,7 +218,7 @@ async def _scenario_cancel(encoding: str, payload: bytes) -> None:
     process = decoder.process
     feed_task = asyncio.create_task(decoder.feed(payload))
     started = time.monotonic()
-    await _wait_for_backpressure(process)
+    await _wait_for_backpressure(process.stdout)
     await decoder.cancel()
     elapsed = time.monotonic() - started
     if elapsed >= 2:
@@ -217,7 +237,7 @@ async def _scenario_finish_cancel(payload: bytes) -> None:
     await decoder.feed(b"")
     process = decoder.process
     feed_task = asyncio.create_task(decoder.feed(payload))
-    await _wait_for_backpressure(process)
+    await _wait_for_backpressure(process.stdout)
     finish_task = asyncio.create_task(decoder.finish())
     await asyncio.sleep(0)
     finish_task.cancel()
@@ -250,42 +270,49 @@ def _tracking_decoder_class(real_decoder):
 
         def __init__(self, decoder_encoding):
             super().__init__(decoder_encoding)
-            self.backpressure_observed = False
+            self.abort_started_at = None
+            self.backpressure_error = None
             type(self).instances.append(self)
-
-        async def _wait_for_backpressure(self):
-            reader = self.process.stdout
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                if reader._paused and _stream_buffered(reader) > 2 * reader._limit:
-                    self.backpressure_observed = True
-                    return
-                await asyncio.sleep(0.01)
-            raise AssertionError("消费侧停止取许可后 stdout 未形成真实背压")
 
         async def pcm_chunks(self):
             async for pcm in super().pcm_chunks():
-                if self.samples_emitted > 5 * 16000 and not self.backpressure_observed:
-                    await self._wait_for_backpressure()
+                if self.samples_emitted > 5 * 16000 and self.abort_started_at is None:
+                    try:
+                        await _wait_for_backpressure(self.process.stdout, timeout=10)
+                    except AssertionError as exc:
+                        self.backpressure_error = str(exc)
+                        raise
+                    # 只有在真实暂停后才交出越线块，触发服务端时长检查与中止。
+                    self.abort_started_at = time.monotonic()
                 yield pcm
 
-        async def cancel(self):
-            if self.process is not None:
-                reader = self.process.stdout
-                self.backpressure_observed |= (
-                    reader._paused and _stream_buffered(reader) > 2 * reader._limit
-                )
-            await super().cancel()
-
     return TrackingDecoder
+
+
+def _require_prepared_decoder(decoder_class):
+    if not decoder_class.instances:
+        raise AssertionError("backpressure-setup-failed: 未创建 TrackingDecoder")
+    decoder = decoder_class.instances[-1]
+    if decoder.backpressure_error is not None:
+        raise AssertionError(decoder.backpressure_error)
+    if decoder.abort_started_at is None:
+        state = (
+            _backpressure_state(decoder.process.stdout)
+            if decoder.process is not None else "ffmpeg 未启动"
+        )
+        raise AssertionError(
+            f"backpressure-setup-failed: 未在越线前观测到真实背压；"
+            f"samples_emitted={decoder.samples_emitted} {state}"
+        )
+    return decoder
 
 
 async def _run_ws_client(url, payload, encoding, samples_total, *, final_only, decoder_class):
     task_id = f"cw93-{encoding}-{uuid.uuid4()}"
     decoder_class.instances.clear()
-    started = time.monotonic()
+    # 客户端自己的断链超时必须晚于 2s 握手断言，不能靠客户端先放弃来过关。
     async with websockets.connect(
-        url, max_size=None, ping_interval=None, close_timeout=0.1
+        url, max_size=None, ping_interval=None, close_timeout=3
     ) as client:
         async def send_stream() -> None:
             if final_only:
@@ -304,27 +331,35 @@ async def _run_ws_client(url, payload, encoding, samples_total, *, final_only, d
             ))
 
         sender = asyncio.create_task(send_stream())
-        messages, closed = await collect_terminal(client, task_id=task_id, timeout=5)
-        await asyncio.gather(sender, return_exceptions=True)
-        elapsed = time.monotonic() - started
-        error = next(message for message in messages if message.get("type") == "error")
-        if error["code"] != "audio_too_long":
-            raise AssertionError(f"expected code=audio_too_long, actual {error}")
-        if elapsed > 5:
-            raise AssertionError(f"expected error in ≤5s, actual {elapsed:.3f}s")
-        if not closed:
+        try:
             try:
-                await asyncio.wait_for(client.recv(), timeout=2)
-            except (websockets.ConnectionClosed, TimeoutError):
-                pass
-    if not decoder_class.instances:
-        raise AssertionError("expected TrackingDecoder instance")
-    decoder = decoder_class.instances[-1]
-    if not decoder.backpressure_observed:
-        raise AssertionError("expected real stdout backpressure before audio_too_long")
-    if decoder.process.returncode is None:
-        raise AssertionError("expected ffmpeg reaped, actual returncode=None")
-    return elapsed
+                messages, closed = await collect_terminal(client, task_id=task_id, timeout=15)
+            except AssertionError:
+                _require_prepared_decoder(decoder_class)
+                raise
+            terminal_received_at = time.monotonic()
+            decoder = _require_prepared_decoder(decoder_class)
+            assert not closed, f"终态到达前连接已关闭：{messages!r}"
+            error = messages[-1]
+            assert error.get("type") == "error" and error.get("code") == "audio_too_long", error
+            abort_elapsed = terminal_received_at - decoder.abort_started_at
+            assert abort_elapsed <= 5, f"中止至错误终态超过 5s：{abort_elapsed:.3f}s"
+
+            try:
+                with pytest.raises(websockets.ConnectionClosed) as close:
+                    await asyncio.wait_for(client.recv(), timeout=2)
+            except TimeoutError as exc:
+                raise AssertionError("audio_too_long 后 2s 内未完成服务端关闭握手") from exc
+            close_elapsed = time.monotonic() - terminal_received_at
+            received = close.value.rcvd
+            assert received is not None and received.code == 4000, close.value
+            assert received.reason == "audio_too_long", close.value
+            assert decoder.process.returncode is not None, "ffmpeg 未回收"
+        finally:
+            if not sender.done():
+                sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+    return abort_elapsed, close_elapsed
 
 
 async def _scenario_ws(encoding, payload, samples_total, final_only, rounds):
@@ -395,7 +430,7 @@ async def test_http_decoder_close_drains_backpressured_ffmpeg_pipes(
     process = decoder.process
     await anext(chunks)
     try:
-        await _wait_for_backpressure(process)
+        await _wait_for_backpressure(process.stdout)
         with caplog.at_level(logging.ERROR):
             await asyncio.wait_for(decoder.close(), timeout=2)
         assert process.returncode is not None
@@ -415,16 +450,17 @@ def test_ws_compressed_audio_too_long_is_delivered_with_backpressure(
     long_compressed_audio, encoding
 ):
     samples, encoded = long_compressed_audio
+    rounds = 5
     elapsed = _run_isolated(
         "ws",
-        (encoding, encoded[encoding], int(samples.size), False, 5),
-        ISOLATED_WS_ROUNDS_TIMEOUT_SECONDS,
+        (encoding, encoded[encoding], int(samples.size), False, rounds),
+        rounds * ISOLATED_WS_ROUND_TIMEOUT_SECONDS,
     )
-    assert all(item <= 5 for item in elapsed), elapsed
-    for round_number, item in enumerate(elapsed, start=1):
+    assert len(elapsed) == rounds and all(abort <= 5 for abort, _ in elapsed), elapsed
+    for round_number, (abort, close) in enumerate(elapsed, start=1):
         print(
             f"cw93_e2e_latency encoding={encoding} round={round_number} "
-            f"elapsed_s={item:.6f}",
+            f"elapsed_s={abort:.6f} close_s={close:.6f}",
             flush=True,
         )
 
@@ -437,4 +473,5 @@ def test_ws_final_frame_audio_too_long_observes_decoder_failure(
     _run_isolated(
         "ws",
         (encoding, encoded[encoding], int(samples.size), True, 1),
+        ISOLATED_WS_ROUND_TIMEOUT_SECONDS,
     )

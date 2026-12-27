@@ -460,6 +460,29 @@ async def _cancel_audio_cache(cache: AudioCache) -> None:
         await cache.decoder.cancel()
 
 
+async def _discard_inbound_until_closed(websocket) -> None:
+    try:
+        while True:
+            await websocket.recv()
+    except websockets.ConnectionClosed:
+        pass
+
+
+async def _error_and_close(
+    state, websocket, socket_id, task_id, code, message, retryable,
+) -> None:
+    # 仅接收循环退出时接管 recv（压缩接收的子任务也已回收）。丢弃迟到帧，
+    # 让 websockets 恢复读取；否则队列背压也会挡住对端的 Close 回包。
+    async with asyncio.TaskGroup() as group:
+        discard = group.create_task(_discard_inbound_until_closed(websocket))
+        try:
+            await queue_error_and_close(
+                state, websocket, socket_id, task_id, code, message, retryable,
+            )
+        finally:
+            discard.cancel()
+
+
 async def ws_recv(websocket, app) -> None:
     """
     WebSocket 接收主函数
@@ -515,7 +538,7 @@ async def ws_recv(websocket, app) -> None:
                 # 只有「连接上没有活动任务」这一条路径会到达；有任务的停滞超时
                 # 统一由 worker 监控协程的进展看门狗判定。
                 await _cancel_audio_cache(cache)
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, '', 'decode_stalled',
                     f"上传阶段未推进：连接上没有活动任务，"
                     f"{Config.upload_idle_seconds:g}s 内未收到任何上行音频帧",
@@ -525,7 +548,7 @@ async def ws_recv(websocket, app) -> None:
             except AudioDecodeError as e:
                 if active is not None:
                     await _cancel_audio_cache(cache)
-                    await queue_error_and_close(
+                    await _error_and_close(
                         state, websocket, socket_id, active[2], e.code,
                         e.message, False,
                     )
@@ -574,7 +597,7 @@ async def ws_recv(websocket, app) -> None:
                 if malformed_key is not None and active != malformed_key:
                     begin_task(state, malformed_key)
                     transition_terminal(state, malformed_key, 'FAILED', code='bad_request')
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, task_id, 'bad_request',
                     f"{type(e).__name__}: {e}", False,
                 )
@@ -587,7 +610,7 @@ async def ws_recv(websocket, app) -> None:
                 transition_terminal(state, active, 'FAILED', code='task_conflict')
                 begin_task(state, key)
                 transition_terminal(state, key, 'FAILED', code='task_conflict')
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, msg.task_id, 'task_conflict',
                     f"连接上任务 {active[2]} 尚未终结，不能开始任务 {msg.task_id}", False,
                 )
@@ -600,7 +623,7 @@ async def ws_recv(websocket, app) -> None:
                 #
                 # 「计数 → 判定 → 登记」三步全在共享准入锁内完成。登记（begin_task）
                 # 必须在锁内：否则 N 个并发首帧可以都读到未达上限的计数、各自通过判定，
-                # 再先后登记，静默越过 max_tasks。拒绝路径的网络写（queue_error_and_close）
+                # 再先后登记，静默越过 max_tasks。拒绝路径的网络写（_error_and_close）
                 # 刻意放在锁外，不让一个慢客户端占着准入锁。
                 ensure_server_runtime(state)
                 try:
@@ -620,7 +643,7 @@ async def ws_recv(websocket, app) -> None:
                         code='overloaded', source=msg.source,
                         git_sha=getattr(state, 'git_sha', None),
                     )
-                    await queue_error_and_close(
+                    await _error_and_close(
                         state, websocket, socket_id, msg.task_id, 'overloaded',
                         f"服务端活动任务已达上限 {Config.max_tasks}", True,
                     )
@@ -628,7 +651,7 @@ async def ws_recv(websocket, app) -> None:
             record = state.tasks[key]
             if msg.model is not None and msg.model != Config.model_type:
                 await _cancel_audio_cache(cache)
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, msg.task_id, 'bad_request',
                     f"请求模型 {msg.model!r} 与服务端模型 {Config.model_type!r} 不符", False,
                 )
@@ -639,7 +662,7 @@ async def ws_recv(websocket, app) -> None:
                 record.encoding_set = True
             elif msg.encoding != record.declared_encoding:
                 await _cancel_audio_cache(cache)
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, msg.task_id, 'bad_request',
                     '同一任务的 encoding 不可改变', False,
                 )
@@ -653,7 +676,7 @@ async def ws_recv(websocket, app) -> None:
                 _validate_segmentation(msg, cache)
             except ValueError as e:
                 await _cancel_audio_cache(cache)
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, msg.task_id, 'bad_request',
                     str(e), False,
                 )
@@ -668,14 +691,14 @@ async def ws_recv(websocket, app) -> None:
                     return
             except AudioDecodeError as e:
                 await _cancel_audio_cache(cache)
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, msg.task_id, e.code,
                     e.message, False,
                 )
                 return
             except binascii.Error as e:
                 await _cancel_audio_cache(cache)
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, msg.task_id, 'decode_failed',
                     f"{type(e).__name__}: {e}", False,
                 )
@@ -683,7 +706,7 @@ async def ws_recv(websocket, app) -> None:
             except Exception as e:
                 logger.error(f"连接 {socket_id} 处理任务异常", exc_info=True)
                 await _cancel_audio_cache(cache)
-                await queue_error_and_close(
+                await _error_and_close(
                     state, websocket, socket_id, msg.task_id, 'internal',
                     f"{type(e).__name__}: {e}", True,
                 )
@@ -703,7 +726,7 @@ async def ws_recv(websocket, app) -> None:
         active = state.connection_tasks.get(socket_id)
         if active:
             await _cancel_audio_cache(cache)
-            await queue_error_and_close(
+            await _error_and_close(
                 state, websocket, socket_id, active[2], 'internal',
                 f"{type(e).__name__}: {e}", True,
             )
