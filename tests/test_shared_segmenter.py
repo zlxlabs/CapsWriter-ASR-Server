@@ -1,6 +1,7 @@
 # coding: utf-8
 """E1 共享 PCM 分段与 WebSocket producer 契约验收。"""
 
+import asyncio
 import queue
 
 import numpy as np
@@ -12,7 +13,7 @@ from core.server.connection import ws_recv
 from core.server.connection.ws_recv import AudioCache, _submit_segments, _validate_segmentation
 from core.server.schema import Result
 from core.server import segmenter as shared_segmenter
-from core.server.connection.segmenter import FRAME_SAMPLES
+from core.server.connection.segmenter import FRAME_SAMPLES, CutFinder
 from core.server.segmenter import PcmSegmenter
 from core.server.worker.audio import process_audio_task
 
@@ -26,9 +27,14 @@ def _pcm(n_samples: int) -> bytes:
     return np.arange(n_samples, dtype="<f4").tobytes()
 
 
-class _FrameAlignedFinder:
-    def find(self, chunks, lo, hi, nominal):
-        return 5.12, True
+class _FrameAlignedFinder(CutFinder):
+    def _get_vad(self):
+        return None
+
+    def open_search(self, start_sample, mode):
+        session = super().open_search(start_sample, mode)
+        session.pick = lambda *_: (5.12, True)
+        return session
 
 
 def test_ws_receiver_uses_shared_pcm_segmenter():
@@ -365,46 +371,41 @@ def test_final_segment_and_property_return_detached_bytes():
 
 
 @pytest.mark.asyncio
-async def test_cut_finder_receives_detached_snapshot():
-    """传给 cut_finder.find 的必须是独立 bytes 快照，不携带活引用进线程池。"""
-
-    class _RecordingFinder:
-        def __init__(self):
-            self.received = []
-
-        def find(self, chunks, lo, hi, nominal):
-            self.received.append((chunks, chunks is segmenter.chunks))
-            return 5.12, True
-
-    finder = _RecordingFinder()
+async def test_cut_finder_receives_detached_snapshot(monkeypatch):
+    """记录真实执行器收到的首轮窗口与延长轮新增 PCM。"""
+    finder = CutFinder()
+    finder._vad_failed = True
     segmenter = PcmSegmenter()
     segmenter.configure(
         cut_finder=finder,
         engine_segment_limit=80.0,
         cut_snap=True,
-        search_before=5.0,
-        search_after=5.0,
-        max_cut=72.0,
+        search_before=2.0,
+        search_after=2.0,
+        max_cut=10.0,
     )
-    total_bytes = 12 * AudioFormat.BYTES_PER_SECOND
-    segmenter.append(b"x" * total_bytes)
+    payloads = []
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
 
-    segments = await segmenter.drain_ready(source="ws", nominal=5.0, overlap=1.0)
+    def record(executor, callback, *args):
+        if args:
+            payloads.extend(args)
+        return run_in_executor(executor, callback, *args)
+
+    monkeypatch.setattr(loop, 'run_in_executor', record)
+    sr, width = AudioFormat.SAMPLE_RATE, AudioFormat.BYTES_PER_SAMPLE
+    pcm = np.arange(11 * sr, dtype='<f4').tobytes()
+    first_end = (9 * sr + 7) * width
+    segmenter.append(pcm[:first_end])
+    assert await segmenter.drain_ready(source='file', nominal=6.0, overlap=1.0) == []
+    segmenter.append(pcm[first_end:])
+    segments = await segmenter.drain_ready(source='file', nominal=6.0, overlap=1.0)
 
     assert len(segments) == 1
-    assert len(finder.received) == 1
-    snapshot, was_live_reference = finder.received[0]
-    assert type(snapshot) is bytes
-    # 卡4 起快照是切点搜索窗字节片而非整块缓冲：lo=1.0 → 起点 floor4(max(0,
-    # lo-WARMUP)) = 0，终点帧对齐 min(hi=10, total=12) = 160256 采样的前缀；
-    # 「独立快照、不携带活引用」的不变式不变。
-    window_end_samples = (
-        -(-int(10.0 * AudioFormat.SAMPLE_RATE) // FRAME_SAMPLES) * FRAME_SAMPLES
-    )
-    expected_window_bytes = min(
-        total_bytes, window_end_samples * AudioFormat.BYTES_PER_SAMPLE
-    )
-    assert len(snapshot) == expected_window_bytes
-    assert snapshot == b"x" * expected_window_bytes
-    # 传入当刻不得是内部缓冲的活引用（否则线程池读到并发变更的缓冲）
-    assert was_live_reference is False
+    assert segmenter.last_search.extensions == 1
+    assert len(payloads) == 2
+    assert all(type(payload) is bytes for payload in payloads)
+    first_frontier = -(-(8 * sr + 7) // FRAME_SAMPLES) * FRAME_SAMPLES * width
+    last_frontier = -(-(10 * sr) // FRAME_SAMPLES) * FRAME_SAMPLES * width
+    assert payloads == [pcm[4 * sr * width:first_frontier], pcm[first_frontier:last_frontier]]

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from core.server.connection.segmenter import CutFinder
 from core.server.engines.base import EngineCapabilities
 from core.server.schema import Task
 from core.server.segmenter import PcmSegmenter
@@ -17,27 +18,34 @@ SAMPLE_RATE, INPUT_SECONDS = 16_000, 600
 NOMINAL_CUT, SNAPPED_CUT, OVERLAP = 30.0, 30.12, 1.0
 
 
-class _SilenceFinder:
-    """确认合成 PCM 的静音切点存在，再返回帧对齐切点。
-
-    卡4 起切点搜索窗按窗口字节片投递：切片起点恒为 floor4(max(0, lo-WARMUP))
-    = floor4(24.0) = 24.0s（每轮迭代 lo=25/hi=31 以当前缓冲原点为坐标零点，
-    静音网格恰为 30.12 的整数倍，故相对位置逐轮不变），find() 收到的
-    lo/hi/nominal 与返回切点均为切片局部坐标。
-    """
-
-    SLICE_START = 24.0
+class _SilenceFinder(CutFinder):
+    """确认本段喂入的 PCM 有静音切点，再返回相对缓冲原点的切点。"""
 
     def __init__(self):
+        super().__init__()
         self.calls = 0
 
-    def find(self, chunks, lo, hi, nominal):
-        samples = np.frombuffer(chunks, dtype="<f4")
-        cut_sample = round((SNAPPED_CUT - self.SLICE_START) * SAMPLE_RATE)
-        assert lo <= SNAPPED_CUT - self.SLICE_START <= hi
-        assert np.all(samples[cut_sample - 16 : cut_sample + 16] == 0)
-        self.calls += 1
-        return SNAPPED_CUT - self.SLICE_START, True
+    def _get_vad(self):
+        return None
+
+    def open_search(self, start_sample, mode):
+        session = super().open_search(start_sample, mode)
+        advance = session.advance
+        cut_sample = round(SNAPPED_CUT * SAMPLE_RATE) - start_sample
+
+        def record(samples, n_frames):
+            assert 16 <= cut_sample <= len(samples) - 16
+            assert np.all(samples[cut_sample - 16 : cut_sample + 16] == 0)
+            advance(samples, n_frames)
+
+        def pick(_n_frames, _region_start, lo, hi, _nominal):
+            assert lo <= SNAPPED_CUT <= hi
+            self.calls += 1
+            return SNAPPED_CUT, True
+
+        session.advance = record
+        session.pick = pick
+        return session
 
 
 class _FakeStream:

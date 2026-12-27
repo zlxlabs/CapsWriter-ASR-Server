@@ -20,6 +20,7 @@ from config_server import ServerConfig
 from core.protocol import AudioMessage
 from core.server import segmenter as shared_segmenter
 from core.server.connection import ws_recv
+from core.server.connection.segmenter import CutFinder
 from core.server.connection.ws_recv import AudioCache
 from tests.harness.client import collect_terminal, transcribe
 from tests.harness.server import ManagedFakeServerHarness
@@ -124,13 +125,19 @@ def test_gguf_engine_rejects_audio_over_chunk_size(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_final_file_cut_does_not_wait_for_more_audio(monkeypatch):
-    class Finder:
-        def find(self, chunks, lo, hi, nominal):
-            # 卡4 起切点搜索窗按字节片投递：切片起点 = floor4(max(0, lo-WARMUP))
-            # = floor4(9.0) = 8.0s，lo/hi/nominal 为切片局部坐标；返回局部切点
-            # 64.0，加回 8.0 后绝对切点仍达 max_cut=72 ——「末段不等待」契约不变。
-            assert (lo, hi, nominal) == (10.0 - 8.0, 72.0 - 8.0, 15.0 - 8.0)
-            return 72.0 - 8.0, False
+    class Finder(CutFinder):
+        def _get_vad(self):
+            return None
+
+        def open_search(self, start_sample, mode):
+            session = super().open_search(start_sample, mode)
+
+            def pick(_n_frames, region_start, lo, hi, nominal):
+                assert (region_start, lo, hi, nominal) == (10.0, 10.0, 72.0, 15.0)
+                return 72.0, False
+
+            session.pick = pick
+            return session
 
     monkeypatch.setattr(ServerConfig, "seg_cut_snap", True)
     monkeypatch.setattr(shared_segmenter, "engine_segment_limit", lambda: 80.0)

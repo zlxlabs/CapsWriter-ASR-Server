@@ -26,12 +26,6 @@ from core.constants import AudioFormat
 from .connection.segmenter import FRAME_SAMPLES, WARMUP_SEC
 from . import logger
 
-# 切点搜索窗字节片的起点对齐粒度：64000 采样 = 4.0s = 512 帧 × 125。
-# 既是 32ms 帧的整数倍（切点帧吸附随切片起点整体平移，结果不变），
-# 又保证切片起点秒数（字节数 / 64000）是二进制浮点精确值，
-# find() 内部 "秒×采样率→样本下标" 换算与全量缓冲路径逐位一致。
-CUT_WINDOW_ALIGN_SAMPLES = FRAME_SAMPLES * 125
-
 
 def engine_segment_limit() -> float | None:
     """读取当前 ASR 配置的单段上限，不加载识别模型。"""
@@ -250,7 +244,6 @@ class PcmSegmenter:
         lo = max(nominal - w_before, min(nominal, 1.0))
         limit = self.engine_segment_limit
         final_limit = limit if limit is not None else max_cut + overlap
-        loop = asyncio.get_running_loop()
         segments = []
 
         while True:
@@ -267,49 +260,8 @@ class PcmSegmenter:
             else:
                 hi = nominal + w_after
 
-            # 只投递搜索窗字节：起点向下对齐到 4.0s 网格并预留 WARMUP_SEC
-            # 预热，终点帧对齐到 min(hi, total_sec)；lo/hi/nominal 平移到
-            # 切片局部坐标，返回切点再加回起点，切点与可信标志与全量
-            # 缓冲调用逐位一致。
-            window_hi = min(hi, self.duration)
-            # 切片起点与旧实现逐位相同：lo-预热向下对齐到 4.0s 网格。
-            # 旧实现的预热取自 find 内部（VAD 1 秒、RMS 0），而网格对齐在
-            # find 之外按 WARMUP_SEC 计算，两处不一致必须原样保留，否则
-            # RMS 模式的锚点会偏离旧实现。
-            start_samples = (
-                int(max(0.0, lo - WARMUP_SEC) * AudioFormat.SAMPLE_RATE)
-                // CUT_WINDOW_ALIGN_SAMPLES
-            ) * CUT_WINDOW_ALIGN_SAMPLES
-            end_samples = min(
-                len(self._chunks) // AudioFormat.BYTES_PER_SAMPLE,
-                -(-int(window_hi * AudioFormat.SAMPLE_RATE) // FRAME_SAMPLES)
-                * FRAME_SAMPLES,
-            )
-            slice_start = (
-                start_samples * AudioFormat.BYTES_PER_SAMPLE
-                / AudioFormat.BYTES_PER_SECOND
-            )
-            if self._finder_is_incremental():
-                cut, confident = await loop.run_in_executor(
-                    None,
-                    self._advance_search,
-                    start_samples, end_samples, lo, hi, nominal,
-                )
-            else:
-                # 测试替身只实现 find(chunks, lo, hi, nominal)：保持旧的
-                # 整窗字节片调用方式，坐标平移与加回起点不变。
-                cut, confident = await loop.run_in_executor(
-                    None,
-                    self.cut_finder.find,
-                    bytes(self._chunks[
-                        start_samples * AudioFormat.BYTES_PER_SAMPLE
-                        :end_samples * AudioFormat.BYTES_PER_SAMPLE
-                    ]),
-                    lo - slice_start,
-                    hi - slice_start,
-                    nominal - slice_start,
-                )
-                cut += slice_start
+            cut, confident = await self._advance_search(lo, hi, nominal)
+            session = self.search_session
             if (
                 not is_final
                 and not confident
@@ -317,6 +269,7 @@ class PcmSegmenter:
                 and hi < max_cut
             ):
                 self.search_to = hi
+                session.extensions += 1
                 logger.debug(
                     f"切点吸附: [{lo:.1f}, {hi:.1f}]s 无可信断点，等待更多音频延长搜索"
                 )
@@ -330,73 +283,62 @@ class PcmSegmenter:
                     f"切点吸附: [{lo:.1f}, {hi:.1f}]s 内无可信静音断点，"
                     f"取最低分点 {cut:.2f}s 下刀"
                 )
-            session = self.search_session
-            if session is not None:
-                logger.info(
-                    f"切点搜索: 延长 {session.extensions} 次，"
-                    f"实算 {session.frames_computed} 帧，"
-                    f"累计耗时 {session.elapsed:.3f}s"
-                )
+            logger.info(
+                f"切点搜索: 延长 {session.extensions} 次，"
+                f"实算 {session.frames_computed} 帧，"
+                f"累计耗时 {session.elapsed:.3f}s"
+            )
             self.search_to = 0.0
             # 下刀会裁掉缓冲前缀，会话坐标随缓冲原点失效
             self.last_search = session
             self.search_session = None
             segments.append(self._cut(cut, overlap))
 
-    def _finder_is_incremental(self) -> bool:
-        """真实 CutFinder 走增量会话；只实现 find 的测试替身走整窗路径。"""
-        return hasattr(self.cut_finder, 'open_search')
+    async def _advance_search(self, lo: float, hi: float, nominal: float):
+        """在事件循环冻结新增 PCM，仅将独立字节片交给执行器打分。"""
+        loop = asyncio.get_running_loop()
+        sample_rate = AudioFormat.SAMPLE_RATE
+        width = AudioFormat.BYTES_PER_SAMPLE
+        total_samples, remainder = divmod(len(self._chunks), width)
+        if remainder:
+            raise ValueError('buffer size must be a multiple of element size')
 
-    def _advance_search(
-        self, start_samples: int, end_samples: int,
-        lo: float, hi: float, nominal: float,
-    ):
-        """在执行器线程里推进当前段的搜索会话并重跑 pick_cut。
-
-        会话不存在时按 start_samples 冷启动；已存在时只把
-        [frontier, end_samples) 的新采样喂进去。分数按旧实现
-        `end_idx = min(len, int(hi*SR))` 的帧数截断，region_start 取
-        实际截取起点（与 find 内 `start_idx / SAMPLE_RATE` 相同）。
-        """
-        samples = np.frombuffer(bytes(self._chunks), dtype='<f4')
-        vad = self.cut_finder._get_vad()
-        mode = 'vad' if vad is not None else 'rms'
-        # 打分起点与旧 find 逐位相同：VAD 从 lo-1s 起，RMS 从 lo 起，
-        # 再按 int(秒×采样率) 落到采样。网格对齐后的 start_samples 只是
-        # 切片起点；RMS 模式下它早于打分起点，前缀必须在打分起点处
-        # 重新分帧，否则帧相位与旧实现不同。
-        warmup = WARMUP_SEC if vad is not None else 0.0
-        region_start_idx = int(max(0.0, lo - warmup) * AudioFormat.SAMPLE_RATE)
-        end_idx = min(len(samples), int(hi * AudioFormat.SAMPLE_RATE))
-        if end_idx <= region_start_idx:
-            return min(nominal, len(samples) / AudioFormat.SAMPLE_RATE), False
-
+        finder = self.cut_finder
         session = self.search_session
         if session is None:
-            session = self.cut_finder.open_search(start_samples, mode)
-            self.search_session = session
+            # 首次可能加载 ONNX 模型，不可阻塞事件循环。
+            vad = await loop.run_in_executor(None, finder._get_vad)
+            mode = 'vad' if vad is not None else 'rms'
+        else:
+            mode = session.mode
+        warmup = WARMUP_SEC if mode == 'vad' else 0.0
+        region_start_idx = int(max(0.0, lo - warmup) * sample_rate)
+        end_idx = min(total_samples, int(hi * sample_rate))
+        if session is None:
+            session = self.search_session = finder.open_search(region_start_idx, mode)
             session.started_at = time.monotonic()
-        elif session.mode != mode or session.start_sample != start_samples:
-            raise RuntimeError(
-                f'切点搜索会话锚点变化: {session.mode}@{session.start_sample}'
-                f' -> {mode}@{start_samples}'
-            )
-        if region_start_idx > session._score_origin:
-            # 打分起点落在网格起点之后（lo-预热不是 4 秒整数倍，或
-            # RMS 模式预热为 0）。旧 find 从 region_start 冷启动重新
-            # 分帧，前缀帧的相位对不上，丢弃并重置流。
-            if region_start_idx > session._frontier:
-                session.advance(samples[session._frontier:region_start_idx], 0)
-            session.drop_prefix(region_start_idx)
-        n_frames = (end_idx - session._score_origin) // FRAME_SAMPLES
-        fresh = samples[session._frontier:end_samples]
-        session.advance(fresh, n_frames)
-        session.elapsed = time.monotonic() - session.started_at
-        cut, confident = session.pick(
-            n_frames, session._score_origin / AudioFormat.SAMPLE_RATE,
-            lo, hi, nominal,
+        if end_idx <= region_start_idx:
+            return min(nominal, total_samples / sample_rate), False
+
+        window_hi = min(hi, self.duration)
+        end_samples = min(
+            total_samples, -(-int(window_hi * sample_rate) // FRAME_SAMPLES) * FRAME_SAMPLES,
         )
-        return cut, confident
+        n_frames = (end_idx - region_start_idx) // FRAME_SAMPLES
+        snapshot = bytes(memoryview(self._chunks)[session.frontier * width:end_samples * width])
+
+        def score(data: bytes):
+            current_mode = 'vad' if finder._get_vad() is not None else 'rms'
+            if session.mode != current_mode or session.start_sample != region_start_idx:
+                raise RuntimeError(
+                    f'切点搜索会话锚点变化: {session.mode}@{session.start_sample}'
+                    f' -> {current_mode}@{region_start_idx}'
+                )
+            session.advance(np.frombuffer(data, dtype='<f4'), n_frames)
+            session.elapsed = time.monotonic() - session.started_at
+            return session.pick(n_frames, region_start_idx / sample_rate, lo, hi, nominal)
+
+        return await loop.run_in_executor(None, score, snapshot)
 
     def _cut(self, cut: float, overlap: float) -> PcmSegment:
         stride_samples = round(cut * AudioFormat.SAMPLE_RATE)
