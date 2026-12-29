@@ -350,7 +350,7 @@ def _apply_fault(fault):
 
 def run_managed_http_server(
     info_queue, options, calls, received, data_dir,
-    fault=None, ffmpeg_shim=None, env=None, num_workers=1,
+    fault=None, ffmpeg_shim=None, env=None, num_workers=1, worker_start_method=None,
 ):
     """独立主进程：真 HTTP listener + 真文件 runner + 真 ws_send + 真识别子进程。
 
@@ -378,7 +378,7 @@ def run_managed_http_server(
 
     ServerConfig.seg_cut_snap = False
     ServerConfig.num_workers = num_workers
-    ctx = multiprocessing.get_context('spawn')
+    ctx = multiprocessing.get_context(worker_start_method)
     pm_module.Process = ctx.Process
     pm_module.Queue = ctx.Queue
     pm_module.check_model = lambda: None
@@ -489,7 +489,12 @@ def run_managed_http_server(
             traceback.print_exception(type(error), error, error.__traceback__)
             raise error
 
-    asyncio.run(serve())
+    try:
+        asyncio.run(serve())
+    finally:
+        # A dead worker cannot drain its pipe. Match app.stop() on the fatal path
+        # so the service doesn't join the input feeder at interpreter shutdown.
+        process_manager.stop()
 
 
 def _child_with_stderr(args, stderr_fd, session_pgid):
@@ -521,7 +526,8 @@ class ManagedHttpServerHarness:
 
     @classmethod
     async def start(cls, *, data_dir, options=None, fault=None, ffmpeg_shim=None,
-                    stderr_path=None, env=None, enable_ws=False, num_workers=1):
+                    stderr_path=None, env=None, enable_ws=False, num_workers=1,
+                    worker_start_method=None):
         self = cls()
         self.records = TemporaryDirectory()
         self.calls = IpcRecords(Path(self.records.name) / 'calls.jsonl')
@@ -540,7 +546,7 @@ class ManagedHttpServerHarness:
             args=(
                 (
                     self.info_queue, options or {}, self.calls, self.received,
-                    Path(data_dir), fault, ffmpeg_shim, child_env, num_workers,
+                    Path(data_dir), fault, ffmpeg_shim, child_env, num_workers, worker_start_method,
                 ),
                 self._stderr_handle.fileno(),
                 self.session_pgid,

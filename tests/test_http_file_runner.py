@@ -351,7 +351,7 @@ async def test_spawn_pool_serves_ws_and_http_without_active_owner_proxies(tmp_pa
     recovery = tmp_path / 'resume.json'
     harness = await ManagedHttpServerHarness.start(
         data_dir=tmp_path / 'httpdata', options=FAKE_ENGINE,
-        enable_ws=True, num_workers=num_workers,
+        enable_ws=True, num_workers=num_workers, worker_start_method='spawn',
     )
     try:
         job = await submit(harness, source, recovery)
@@ -1248,7 +1248,9 @@ async def test_worker_crash_persists_failed(tmp_path):
         job_id = handle.job_id
         assert (await wait_state(harness, recovery, "RUNNING")).state == "RUNNING"
         observations = []
+        deadline = asyncio.get_running_loop().time() + 30
         while True:
+            assert asyncio.get_running_loop().time() < deadline, 'Service did not exit after worker crash'
             # 先采样、后判活：FAILED 的提交严格先于进程死亡，最后一份样本
             # 必然落在提交之后（若先判活，死亡检测的毫秒级延迟会漏掉
             # 「提交 → 死亡」之间的窄窗口，把真绿误判成红）
@@ -1261,7 +1263,6 @@ async def test_worker_crash_persists_failed(tmp_path):
                 break
             await asyncio.sleep(0.01)
         await harness.wait_for_exit(30)
-        # Manager 代理在 cleanup 之后不可访问，崩溃证据必须在 cleanup 前取出
         crash_call_count = len(harness.calls)
     finally:
         await harness.cleanup()
