@@ -20,7 +20,6 @@ from config_server import ServerConfig
 from core.server.engines.base import EngineCapabilities
 from core.server.reorder_merger import ReorderMerger
 from core.server.schema import SegmentResult, Task
-from core.server.state import WorkerState
 from core.server.worker.task_handler import TaskHandler
 
 
@@ -91,9 +90,8 @@ class _Stream:
 def _emit_final(queue_out, task, setup, args):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ServerConfig, "format_spell", False)
-        patch.setattr(ServerConfig, "gpu_boost_enabled", False)
         calls = []
-        handler = TaskHandler(Queue(), queue_out, [task.socket_id], WorkerState())
+        handler = TaskHandler(Queue(), queue_out)
         handler.set_engine(*setup(patch, calls, *args))
         handler.handle_audio_task(task)
         queue_out.put(calls)

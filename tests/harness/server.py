@@ -9,6 +9,7 @@ import os
 import queue
 import signal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import websockets
@@ -16,11 +17,12 @@ import websockets
 from core.server.connection.ws_recv import ws_recv
 from core.server.connection.ws_send import ws_send
 from core.server.connection.health import process_request as health_process_request
+from core.server.dispatcher import TaskDispatcher
 from core.server.state import ServerState
 from core.server.worker.process_manager import ProcessManager
 
 from tests.harness.fake_engine import IDENTITY_MARKER
-from tests.harness.worker import run_health_fake_worker
+from tests.harness.worker import IpcRecords, run_health_fake_worker
 
 
 class ObservedTaskQueue:
@@ -78,11 +80,7 @@ def run_managed_fake_server(
     for name, value in dict(server_config or {}).items():
         setattr(ServerConfig, name, value)
     ServerConfig.seg_cut_snap = False
-    manager = multiprocessing.Manager()
-    state = ServerState(queue_in=queue_in, queue_out=queue_out)
-    state.sockets_id = manager.list()
-    state.queue_in = ObservedTaskQueue(queue_in, observed)
-    state.queue_out = queue_out
+    state = ServerState(queue_out=queue_out)
     if stall_first_send:
         from websockets.asyncio.server import ServerConnection
         original_send = ServerConnection.send
@@ -98,7 +96,7 @@ def run_managed_fake_server(
     app = SimpleNamespace(state=state)
     worker = multiprocessing.Process(
         target=run_health_fake_worker,
-        args=(queue_in, queue_out, state.sockets_id, options, calls),
+        args=(queue_in, queue_out, options, calls),
         daemon=True,
     )
     worker.start()
@@ -107,6 +105,10 @@ def run_managed_fake_server(
     process_manager._process = worker
     process_manager.is_alive = True
     app.process_manager = process_manager
+    dispatcher = TaskDispatcher(queue_in, state=state)
+    process_manager._dispatcher = dispatcher
+    process_manager._worker_queue_in = queue_in
+    state.queue_in = ObservedTaskQueue(dispatcher, observed)
     process_manager._wait_for_models()
 
     async def serve():
@@ -138,6 +140,7 @@ def run_managed_fake_server(
             await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5)
             server.close()
             await asyncio.wait_for(server.wait_closed(), timeout=5)
+            process_manager.stop()
             executor.shutdown(wait=False, cancel_futures=True)
 
     asyncio.run(serve())
@@ -166,12 +169,12 @@ class ManagedFakeServerHarness:
         server_config=None, close_timeout: float | None = None,
     ):
         self = cls()
-        self.manager = multiprocessing.Manager()
-        self.calls = self.manager.list()
-        self.observed = self.manager.list()
+        self.records = TemporaryDirectory()
+        self.calls = IpcRecords(Path(self.records.name) / 'calls.jsonl')
+        self.observed = IpcRecords(Path(self.records.name) / 'observed.jsonl')
         self.info_queue = multiprocessing.Queue()
-        self.queue_in = self.manager.Queue()
-        self.queue_out = self.manager.Queue()
+        self.queue_in = multiprocessing.Queue(maxsize=1)
+        self.queue_out = multiprocessing.Queue()
         self.process = multiprocessing.Process(
             target=run_managed_fake_server,
             args=(
@@ -195,8 +198,7 @@ class ManagedFakeServerHarness:
                 self.process.terminate()
             await asyncio.to_thread(self.process.join, 5)
             assert not self.process.is_alive(), "启动超时后服务主进程在 5 秒内未退出"
-            self.info_queue.close()
-            self.manager.shutdown()
+            self.close_ipc()
             raise AssertionError("等待测试服务启动信息超时 (20s)") from exc
         self.url = f"ws://127.0.0.1:{port}"
         return self
@@ -215,11 +217,8 @@ class ManagedFakeServerHarness:
             # 先收回本 owner fork 出来的解码子进程，再让服务主进程走正常收尾。
             await self._reclaim_decoder_children()
         finally:
-            # reclaim 只能在服务主进程收尾之前发生（顺序是根治点），但它上抛时
-            # 原有的服务停止/join、IPC 队列 close 与 Manager shutdown 通道仍必须走完，
-            # 否则会把一次可见失败变成残留进程。错误仍 fail loud：finally 里不吞、不重试。
+            # Worker/IPC cleanup must still run if reclaim fails.
             if self.process.is_alive():
-                self.queue_in.put(None)
                 self.queue_out.put(None)
                 await asyncio.to_thread(self.process.join, 5)
             graceful_timeout = self.process.is_alive()
@@ -227,9 +226,13 @@ class ManagedFakeServerHarness:
                 self.process.terminate()
             await asyncio.to_thread(self.process.join, 5)
             assert not self.process.is_alive(), "服务主进程在 teardown 的 5 秒 join 后仍存活"
-            self.info_queue.close()
-            self.manager.shutdown()
+            self.close_ipc()
             assert not graceful_timeout, "服务主进程未在 5 秒内响应 worker 停止信号"
+
+    def close_ipc(self):
+        for channel in (self.info_queue, self.queue_in, self.queue_out):
+            channel.close()
+        self.records.cleanup()
 
     async def _reclaim_decoder_children(self, timeout: float = 5.0) -> None:
         """stop() 的第一步：把本服务主进程名下的解码子进程收干净。
@@ -346,8 +349,8 @@ def _apply_fault(fault):
 
 
 def run_managed_http_server(
-    info_queue, options, calls, received, queue_in, queue_out, data_dir,
-    fault=None, ffmpeg_shim=None, env=None, published=None,
+    info_queue, options, calls, received, data_dir,
+    fault=None, ffmpeg_shim=None, env=None, num_workers=1,
 ):
     """独立主进程：真 HTTP listener + 真文件 runner + 真 ws_send + 真识别子进程。
 
@@ -370,34 +373,27 @@ def run_managed_http_server(
     from config_server import ServerConfig
     from core.server.http_file_runner import HttpFileRunner
     from core.server.http_server import HttpServer
-    from tests.harness.worker import run_recording_worker
+    from core.server.worker import process_manager as pm_module
+    from tests.harness.worker import start_recording_worker
 
     ServerConfig.seg_cut_snap = False
-    manager = multiprocessing.Manager()
-    state = ServerState(queue_in=queue_in, queue_out=queue_out)
-    state.sockets_id = manager.list()
-    state.active_http_jobs = manager.list()
-    _apply_fault(fault)
-    if fault == "enqueue":
-        state.queue_in = _FaultyPutQueue(queue_in)
-
-    app = SimpleNamespace(state=state)
-    # 镜像生产 Application（core/server/app.py 的 ServerState(app=self)）：
-    # fail_active_tasks 等终态收尾从 state.app 取真实 runner
-    state.app = app
-    worker = multiprocessing.Process(
-        target=run_recording_worker,
-        args=(queue_in, queue_out, state.sockets_id, state.active_http_jobs,
-              options, calls, received),
-        daemon=True,
+    ServerConfig.num_workers = num_workers
+    ctx = multiprocessing.get_context('spawn')
+    pm_module.Process = ctx.Process
+    pm_module.Queue = ctx.Queue
+    pm_module.check_model = lambda: None
+    pm_module.start_worker = functools.partial(
+        start_recording_worker, options=options, calls=calls, received=received,
     )
-    worker.start()
-    state.recognize_process = worker
+    state = ServerState(queue_out=ctx.Queue())
+    faulty_put = _apply_fault(fault)
+    app = SimpleNamespace(state=state)
+    state.app = app
     process_manager = ProcessManager(app)
-    process_manager._process = worker
-    process_manager.is_alive = True
     app.process_manager = process_manager
-    process_manager._wait_for_models()
+    process_manager.start()
+    if faulty_put is not None:
+        state.queue_in = faulty_put(state.queue_in)
 
     http_server = HttpServer(app, "127.0.0.1", 0, data_dir)
     http_server.prepare()
@@ -464,10 +460,8 @@ def run_managed_http_server(
                 ping_interval=None,
                 process_request=functools.partial(health_process_request, app=app),
             )
-            if published is not None:
-                published["ws_port"] = ws_server.sockets[0].getsockname()[1]
-        # 旧消费者仍只解包 (http_port, worker_pid)；WS 端口走 published，不改二元组。
-        info_queue.put((http_server._bound_port, worker.pid))
+        ws_port = ws_server.sockets[0].getsockname()[1] if ws_server is not None else None
+        info_queue.put((http_server._bound_port, [p.pid for p in state.recognize_processes], ws_port))
 
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         error = None
@@ -498,18 +492,18 @@ def run_managed_http_server(
     asyncio.run(serve())
 
 
-def _child_with_stderr(args, stderr_fd):
+def _child_with_stderr(args, stderr_fd, session_pgid):
     """子进程先独立成组并把 fd 2/sys.stderr 指到测试日志文件，再进入真实服务主体。
 
     两处都要处理：pytest 之类的捕获器可能已经把 sys.stderr 换成指向临时文件的对象，
     只 dup2 不足以让 rich/print/traceback 落到本文件；独立成组则让父进程能用
-    killpg 一次收掉它自己 fork 出去的 Manager 与识别子进程，避免 SIGKILL 后遗留孤儿。
+    killpg 一次收掉它自己 fork 出去的识别与解码进程，避免 SIGKILL 后遗留孤儿。
     """
     import sys as _sys
 
     os.setsid()
     # 在启动服务及创建后代之前发布组所有权，启动失败时清理仍可识别本组。
-    args[-1]["session_pgid"] = os.getpgrp()
+    session_pgid.value = os.getpgrp()
     os.dup2(stderr_fd, 2)
     _sys.stderr = open(2, "w", buffering=1, errors="replace", closefd=False)
     run_managed_http_server(*args)
@@ -527,15 +521,13 @@ class ManagedHttpServerHarness:
 
     @classmethod
     async def start(cls, *, data_dir, options=None, fault=None, ffmpeg_shim=None,
-                    stderr_path=None, env=None, enable_ws=False):
+                    stderr_path=None, env=None, enable_ws=False, num_workers=1):
         self = cls()
-        self.manager = multiprocessing.Manager()
-        self.calls = self.manager.list()
-        self.received = self.manager.list()
+        self.records = TemporaryDirectory()
+        self.calls = IpcRecords(Path(self.records.name) / 'calls.jsonl')
+        self.received = IpcRecords(Path(self.records.name) / 'received.jsonl')
         self.info_queue = multiprocessing.Queue()
-        self.queue_in = self.manager.Queue()
-        self.queue_out = self.manager.Queue()
-        self.published = self.manager.dict()
+        self.session_pgid = multiprocessing.Value('i', 0, lock=False)
         self.stderr_path = stderr_path or (Path(data_dir).parent / "server-stderr.log")
         self.data_dir = Path(data_dir)
         self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
@@ -548,15 +540,15 @@ class ManagedHttpServerHarness:
             args=(
                 (
                     self.info_queue, options or {}, self.calls, self.received,
-                    self.queue_in, self.queue_out, Path(data_dir), fault, ffmpeg_shim,
-                    child_env, self.published,
+                    Path(data_dir), fault, ffmpeg_shim, child_env, num_workers,
                 ),
                 self._stderr_handle.fileno(),
+                self.session_pgid,
             ),
         )
         self.process.start()
         try:
-            port, self.worker_pid = await asyncio.to_thread(self.info_queue.get, True, 30)
+            port, self.worker_pids, ws_port = await asyncio.to_thread(self.info_queue.get, True, 30)
         except queue.Empty as exc:
             await self.cleanup()
             raise AssertionError(
@@ -564,12 +556,13 @@ class ManagedHttpServerHarness:
             ) from exc
         self._owns_group = os.getpgid(self.process.pid) == self.process.pid
         assert self._owns_group, "HTTP 测试服务未建立独立进程组"
+        assert len(self.worker_pids) == num_workers
+        self.worker_pid = self.worker_pids[0]
         self.port = port
         self.base_url = f"http://127.0.0.1:{port}"
         self.ws_port = None
         self.ws_url = None
         if enable_ws:
-            ws_port = self.published.get("ws_port")
             if not isinstance(ws_port, int) or ws_port <= 0:
                 await self.cleanup()
                 raise AssertionError(
@@ -602,7 +595,7 @@ class ManagedHttpServerHarness:
 
     async def terminate(self, signum, timeout: float = 20) -> int:
         # 只给服务主进程发信号：它自己按生产顺序收尾子进程，
-        # 整组广播会让 Manager/识别子进程被抢先杀掉而把正常 SIGTERM 变成非零退出
+        # 整组广播会抢先杀掉识别子进程而把正常 SIGTERM 变成非零退出。
         os.kill(self.process.pid, signum)
         return await self.wait_for_exit(timeout)
 
@@ -618,11 +611,9 @@ class ManagedHttpServerHarness:
 
     async def cleanup(self) -> None:
         if self.process is not None:
-            # 子进程 setsid 后自成组：主进程被 SIGKILL 时，它 fork 出去的 Manager 与
-            # 识别子进程不会自动退出，必须按组号收掉，否则每次运行都漏孤儿。
-            # 必须在回收主进程之前拿组号，reap 之后 getpgid 会查不到。
+            # Reclaim this owned process group even if the service died abruptly.
             pgid = self.process.pid
-            self._owns_group = self._owns_group or self.published.get("session_pgid") == pgid
+            self._owns_group = self._owns_group or self.session_pgid.value == pgid
             if self.process.is_alive():
                 self.process.kill()
                 await self.wait_for_exit(5)
@@ -635,7 +626,5 @@ class ManagedHttpServerHarness:
         if self._stderr_handle is not None:
             self._stderr_handle.close()
             self._stderr_handle = None
-        if self.info_queue is not None:
-            self.info_queue.close()
-        if self.manager is not None:
-            self.manager.shutdown()
+        self.info_queue.close()
+        self.records.cleanup()

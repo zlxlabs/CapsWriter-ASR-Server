@@ -11,11 +11,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.server.dispatcher import TaskDispatcher
 from core.server.schema import Result, SegmentResult, Task
 from core.server.state import (
     ServerState,
     TaskLifecycle,
-    WorkerState,
     begin_task,
     make_task_key,
     register_http_job,
@@ -28,7 +28,7 @@ from core.server.connection.ws_send import ws_send
 from core.server.worker.pipeline import TaskPipeline
 from core.server.worker.task_handler import TaskHandler
 from tests.harness.fake_engine import ProgrammableFakeEngine
-from tests.harness.worker import result_payload, segment_payload
+from tests.harness.worker import IpcRecords, result_payload, segment_payload
 
 # 大于管道容量（Linux 默认 64KiB、上限通常 1MiB），保证 feeder 线程在父进程
 # 读取前一直阻塞在管道写入上，后续 put 的 Result 只进内存缓冲、尚未序列化。
@@ -70,23 +70,17 @@ class ObservingQueue:
         return self.get(block=False)
 
 
-def run_owner_worker(queue_in, queue_out, sockets_id, active_http_jobs, observed):
-    handler = TaskHandler(
-        ObservingQueue(queue_in, observed),
-        queue_out,
-        sockets_id,
-        WorkerState(),
-        active_http_jobs,
-    )
+def run_owner_worker(queue_in, queue_out, observed):
+    handler = TaskHandler(ObservingQueue(queue_in, observed), queue_out)
     handler.set_engine(TimestampFakeEngine())
     queue_out.put(True)
     handler.loop()
 
 
-def run_backlog_worker(queue_in, queue_out, sockets_id, control):
+def run_backlog_worker(queue_in, queue_out, control):
     """真实 TaskHandler 子进程：先用大对象占满结果管道，把「put 交付 →
     feeder 序列化」的异步窗口固定打开，再处理两段音频。"""
-    handler = TaskHandler(queue_in, queue_out, sockets_id, WorkerState())
+    handler = TaskHandler(queue_in, queue_out)
     handler.set_engine(TimestampFakeEngine())
     queue_out.put(_BACKLOG_FILLER)
     real_put = queue_out.put
@@ -206,53 +200,51 @@ def test_unknown_owner_kind_fails_fast():
 
 @pytest.mark.parametrize("active", [True, False])
 def test_http_owner_gate_crosses_real_queue(active):
-    manager = multiprocessing.Manager()
-    incoming = multiprocessing.Queue()
+    incoming = multiprocessing.Queue(maxsize=1)
     outgoing = multiprocessing.Queue()
     observed = multiprocessing.Queue()
-    sockets_id = manager.list()
-    active_http_jobs = manager.list(["job-1"] if active else [])
+    state = ServerState(queue_in=incoming, queue_out=outgoing)
+    live_id = 'job-1' if active else 'job-live'
+    register_http_job(state, live_id)
+    begin_task(state, make_task_key('http', live_id))
     process = multiprocessing.Process(
         target=run_owner_worker,
-        args=(incoming, outgoing, sockets_id, active_http_jobs, observed),
+        args=(incoming, outgoing, observed),
         daemon=True,
     )
     payload = b"\x00\x00\x80?" * 16
+    process.start()
+    dispatcher = TaskDispatcher(incoming, state=state)
     try:
-        process.start()
         assert outgoing.get(timeout=5) is True
-        incoming.put(make_http_task(payload))
-        if active:
-            actual = observed.get(timeout=5)
-            assert actual == {
-                "data": payload,
-                "offset": 1.25,
-                "owner_kind": "http",
-                "socket_id": "",
-                "task_id": "job-1",
-                "is_final": True,
-            }
-            result = outgoing.get(timeout=5)
-            assert result.owner_kind == "http"
-            assert result.socket_id == ""
-            assert result.task_id == "job-1"
-            assert result.is_final is True
-        else:
-            actual = observed.get(timeout=5)
-            assert actual["owner_kind"] == "http"
-            with pytest.raises(queue.Empty):
-                outgoing.get(timeout=0.5)
-        incoming.put(None)
+        dispatcher.put(make_http_task(payload))
+        if not active:
+            # An active segment witnesses progress on the same real queue.
+            dispatcher.put(make_http_task(payload, task_id=live_id))
+        assert observed.get(timeout=5) == {
+            'data': payload,
+            'offset': 1.25,
+            'owner_kind': 'http',
+            'socket_id': '',
+            'task_id': live_id,
+            'is_final': True,
+        }
+        result = outgoing.get(timeout=5)
+        assert (result.owner_kind, result.socket_id, result.task_id) == ('http', '', live_id)
+        assert result.is_final is True
+        dispatcher.close(num_sentinels=1)
         process.join(5)
         assert process.exitcode == 0
+        with pytest.raises(queue.Empty):
+            observed.get_nowait()
     finally:
+        dispatcher.close()
         if process.is_alive():
             process.terminate()
             process.join(5)
         incoming.close()
         outgoing.close()
         observed.close()
-        manager.shutdown()
 
 
 def test_segment_snapshot_survives_queue_backlog():
@@ -268,7 +260,7 @@ def test_segment_snapshot_survives_queue_backlog():
     task2 = make_mic_segment(marked, offset=1.0, is_final=True, seq_no=1)
 
     # 进程内同步参考运行：同代码同输入逐步快照，给出发布时刻的期望负载。
-    reference = TaskPipeline(TimestampFakeEngine(), None, None, WorkerState())
+    reference = TaskPipeline(TimestampFakeEngine())
     expected_first = wire_segment_snapshot(reference.process_segment(task1))
     expected_second = wire_segment_snapshot(reference.process_segment(task2))
     assert expected_first["is_final"] is False
@@ -276,14 +268,12 @@ def test_segment_snapshot_survives_queue_backlog():
     assert expected_first != expected_second
 
     ctx = multiprocessing.get_context("spawn")
-    manager = ctx.Manager()
     incoming = ctx.Queue()
     outgoing = ctx.Queue()
     control = ctx.Queue()
-    sockets_id = manager.list(["socket-1"])
     process = ctx.Process(
         target=run_backlog_worker,
-        args=(incoming, outgoing, sockets_id, control),
+        args=(incoming, outgoing, control),
         daemon=True,
     )
     try:
@@ -324,12 +314,11 @@ def test_segment_snapshot_survives_queue_backlog():
         incoming.close()
         outgoing.close()
         control.close()
-        manager.shutdown()
 
 
-def run_recording_incremental_worker(queue_in, queue_out, sockets_id, received):
+def run_recording_incremental_worker(queue_in, queue_out, received):
     """三段任务的真实 TaskHandler 子进程：逐条记录真实发出的 SegmentResult。"""
-    handler = TaskHandler(queue_in, queue_out, sockets_id, WorkerState())
+    handler = TaskHandler(queue_in, queue_out)
     handler.set_engine(TimestampFakeEngine())
     real_put = queue_out.put
 
@@ -343,7 +332,7 @@ def run_recording_incremental_worker(queue_in, queue_out, sockets_id, received):
 
 
 @pytest.mark.asyncio
-async def test_third_segment_payload_carries_only_its_own_tokens():
+async def test_third_segment_payload_carries_only_its_own_tokens(tmp_path):
     """增量 IPC：三段任务中第 3 段回传的 SegmentResult.tokens 仅为第 3 段自身 token。
 
     旧协议在子进程累计整篇（第 3 段回传全篇 token，随段数二次方膨胀）；
@@ -358,18 +347,16 @@ async def test_third_segment_payload_carries_only_its_own_tokens():
         )
         for index, offset in enumerate((0.0, 1.0, 2.0))
     ]
-    reference = TaskPipeline(TimestampFakeEngine(), None, None, WorkerState())
+    reference = TaskPipeline(TimestampFakeEngine())
     expected = [wire_segment_snapshot(reference.process_segment(task)) for task in segments]
 
     ctx = multiprocessing.get_context("spawn")
-    manager = ctx.Manager()
     incoming = ctx.Queue()
     outgoing = ctx.Queue()
-    sockets_id = manager.list(["socket-1"])
-    received = manager.list()
+    received = IpcRecords(tmp_path / 'received.jsonl')
     process = ctx.Process(
         target=run_recording_incremental_worker,
-        args=(incoming, outgoing, sockets_id, received),
+        args=(incoming, outgoing, received),
         daemon=True,
     )
     try:
@@ -404,7 +391,6 @@ async def test_third_segment_payload_carries_only_its_own_tokens():
             process.join(5)
         incoming.close()
         outgoing.close()
-        manager.shutdown()
 
 
 @pytest.mark.asyncio

@@ -37,25 +37,25 @@ def _start_fake_service(port: int) -> subprocess.Popen:
 
 
 def _run_fake_service() -> None:
-    from multiprocessing import Manager, Process
+    from multiprocessing import Process, Queue
     from types import SimpleNamespace
 
     from core.server.connection.server_manager import SocketManager
+    from core.server.dispatcher import TaskDispatcher
     from core.server.state import ServerState
     from tests.harness.worker import run_health_fake_worker
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     state = ServerState()
-    manager = Manager()
-    state.sockets_id = manager.list()
-    calls = manager.list()
+    queue_in = Queue(maxsize=1)
     worker = Process(
         target=run_health_fake_worker,
-        args=(state.queue_in, state.queue_out, state.sockets_id, {}, calls),
+        args=(queue_in, state.queue_out, {}, []),
         daemon=True,
     )
     worker.start()
+    state.queue_in = TaskDispatcher(queue_in, state=state)
     ready = state.queue_out.get(True, 20)
     assert ready["loaded"] is True
     state.recognize_process = worker
@@ -71,7 +71,7 @@ def _run_fake_service() -> None:
     socket_manager = SocketManager(app)
 
     def stop():
-        state.queue_in.put(None)
+        state.queue_in.close(num_sentinels=1)
         state.queue_out.put(None)
         socket_manager.stop()
         process_manager.stopped.set()
@@ -84,13 +84,14 @@ def _run_fake_service() -> None:
         loop.run_until_complete(socket_manager.start())
     finally:
         if worker.is_alive():
-            state.queue_in.put(None)
+            state.queue_in.close(num_sentinels=1)
             state.queue_out.put(None)
             worker.join(timeout=5)
         if worker.is_alive():
             worker.terminate()
             worker.join(timeout=5)
-        manager.shutdown()
+        state.queue_in.close()
+        queue_in.close()
         loop.close()
 
 

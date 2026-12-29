@@ -18,11 +18,13 @@ import websockets
 
 from config_server import ServerConfig
 from core.server.schema import Task
-from core.server.state import ServerState, WorkerState
+from core.server.state import ServerState
+from core.server.dispatcher import TaskDispatcher
 from core.server.worker.task_handler import TaskHandler
 from core.server.connection.ws_recv import ws_recv
 from core.server.connection.ws_send import ws_send
 from tests.harness.fake_engine import ProgrammableFakeEngine
+from tests.harness.worker import IpcRecords
 
 
 class BackpressureFakeEngine(ProgrammableFakeEngine):
@@ -40,8 +42,8 @@ class BackpressureFakeEngine(ProgrammableFakeEngine):
         return result
 
 
-def run_backpressure_worker(queue_in, queue_out, sockets_id, calls, release_event, delay_seconds):
-    handler = TaskHandler(queue_in, queue_out, sockets_id, WorkerState())
+def run_backpressure_worker(queue_in, queue_out, calls, release_event, delay_seconds):
+    handler = TaskHandler(queue_in, queue_out)
     handler.set_engine(BackpressureFakeEngine(
         calls=calls, release_event=release_event, delay_seconds=delay_seconds
     ))
@@ -51,21 +53,18 @@ def run_backpressure_worker(queue_in, queue_out, sockets_id, calls, release_even
 
 class LocalServer:
     @classmethod
-    async def start(cls, *, release_event=None, delay_seconds=0.0):
+    async def start(cls, calls_path, *, release_event=None, delay_seconds=0.0):
         self = cls()
-        self.manager = multiprocessing.Manager()
-        self.calls = self.manager.list()
-        self.queue_in = multiprocessing.Queue()
+        self.calls = IpcRecords(calls_path)
+        self.queue_in = multiprocessing.Queue(maxsize=1)
         self.queue_out = multiprocessing.Queue()
-        self.state = ServerState(queue_in=self.queue_in, queue_out=self.queue_out)
-        self.state.sockets_id = self.manager.list()
+        self.state = ServerState(queue_out=self.queue_out)
         self.app = SimpleNamespace(state=self.state)
         self.process = multiprocessing.Process(
             target=run_backpressure_worker,
             args=(
                 self.queue_in,
                 self.queue_out,
-                self.state.sockets_id,
                 self.calls,
                 release_event,
                 delay_seconds,
@@ -73,6 +72,7 @@ class LocalServer:
             daemon=True,
         )
         self.process.start()
+        self.state.queue_in = TaskDispatcher(self.queue_in, state=self.state)
         ready = await asyncio.to_thread(self.queue_out.get, True, 10)
         assert ready is True
         self.server = await websockets.serve(
@@ -90,20 +90,19 @@ class LocalServer:
     async def stop(self):
         self.server.close()
         await asyncio.wait_for(self.server.wait_closed(), 5)
+        self.state.queue_in.close(num_sentinels=1)
         if self.process.is_alive():
-            self.queue_in.put(None)
             await asyncio.to_thread(self.process.join, 5)
         assert not self.process.is_alive(), "测试 Worker 未在 5 秒内退出"
         self.queue_out.put(None)
         await asyncio.wait_for(self.sender, 5)
         self.queue_in.close()
         self.queue_out.close()
-        self.manager.shutdown()
 
 
 @pytest.fixture
-def server_factory():
-    return LocalServer.start
+def server_factory(tmp_path):
+    return functools.partial(LocalServer.start, tmp_path / 'calls.jsonl')
 
 
 def audio_frame(task_id, *, data, is_final, seg_duration=15.0):
@@ -269,16 +268,15 @@ def test_drain_queue_caps_each_round_at_sixteen(monkeypatch):
     monkeypatch.setattr(task_handler.Config, "drain_batch", 16)
     incoming = queue.Queue()
     outgoing = queue.Queue()
-    sockets = ["socket"]
     for index in range(50):
         incoming.put(Task(
             type="file", data=b"", offset=0, overlap=0,
             task_id=f"task-{index}", socket_id="socket", is_final=False,
             time_start=0, time_submit=0,
         ))
-    handler = TaskHandler(incoming, outgoing, sockets, WorkerState())
+    handler = TaskHandler(incoming, outgoing)
     assert handler.drain_queue() is True
-    assert sum(map(len, handler.buffer._buffers.values())) == 16
+    assert len(handler.buffer) == 16
     assert incoming.qsize() == 34
 
 

@@ -40,10 +40,10 @@ SUMMARY = REPO_ROOT / "scripts" / "task_ledger_summary.py"
 
 from config_server import ServerConfig  # noqa: E402
 from core.server.connection.ws_recv import ws_recv  # noqa: E402
+from core.server.dispatcher import TaskDispatcher  # noqa: E402
 from core.server.schema import SegmentResult, Task  # noqa: E402
 from core.server.state import (  # noqa: E402
     ServerState,
-    WorkerState,
     begin_task,
     make_task_key,
     note_audio_received,
@@ -369,7 +369,7 @@ def _pcm_task(task_id: str, samples: int, *, overlap: float, is_final: bool,
 def test_batch_infer_s_is_apportioned_by_duration_delta():
     """整批纯推理耗时按各非空段 duration_delta 占比分摊，之和等于批耗时；空段为 None。"""
     engine = _BatchEngine(sleep_s=0.05)
-    pipeline = TaskPipeline(engine, state=WorkerState())
+    pipeline = TaskPipeline(engine)
     tasks = [
         _pcm_task("A", 16000, overlap=0.0, is_final=False, seq_no=0),   # delta 1.0
         _pcm_task("B", 100, overlap=0.0, is_final=False, seq_no=0),     # 空段
@@ -389,7 +389,7 @@ def test_batch_infer_s_is_apportioned_by_duration_delta():
 def test_batch_infer_s_splits_evenly_when_duration_delta_is_zero():
     """非空段 duration_delta 之和 <= 0 时按段数均摊。"""
     engine = _BatchEngine(sleep_s=0.0)
-    pipeline = TaskPipeline(engine, state=WorkerState())
+    pipeline = TaskPipeline(engine)
     # overlap == 片段时长且非 final → duration_delta == 0，仍是非空段
     tasks = [
         _pcm_task("A", 16000, overlap=1.0, is_final=False, seq_no=0),
@@ -403,7 +403,7 @@ def test_batch_infer_s_splits_evenly_when_duration_delta_is_zero():
 
 def test_process_segment_records_its_own_infer_s():
     engine = _BatchEngine(sleep_s=0.02)
-    pipeline = TaskPipeline(engine, state=WorkerState())
+    pipeline = TaskPipeline(engine)
     segment = pipeline.process_segment(
         _pcm_task("A", 16000, overlap=0.0, is_final=True, seq_no=0)
     )
@@ -443,27 +443,24 @@ async def test_ws_paths_emit_done_failed_and_rejected(ledger_path, monkeypatch):
     """真实 ws_recv/ws_send + 真实 worker 子进程：成功、断连失败、准入拒绝各一行。"""
     monkeypatch.setattr(ServerConfig, "seg_cut_snap", False)
     monkeypatch.setattr(ServerConfig, "max_tasks", 1)
-    manager = multiprocessing.Manager()
-    queue_in = multiprocessing.Queue()
+    queue_in = multiprocessing.Queue(maxsize=1)
     queue_out = multiprocessing.Queue()
-    sockets_id = manager.list()
-    calls = manager.list()
-    state = ServerState(queue_in=queue_in, queue_out=queue_out)
-    state.sockets_id = sockets_id
+    state = ServerState(queue_out=queue_out)
     app = SimpleNamespace(state=state)
     worker = multiprocessing.Process(
         target=run_fake_worker,
-        args=(queue_in, queue_out, sockets_id, {
+        args=(queue_in, queue_out, {
             "supports_timestamps": True,
             "result_text": "正文",
             "result_tokens": ["正", "文"],
             "result_timestamps": [0.1, 0.2],
             "delay_seconds": 0.05,
             "delay_on_call": 1,
-        }, calls),
+        }, []),
         daemon=True,
     )
     worker.start()
+    state.queue_in = TaskDispatcher(queue_in, state=state)
     from core.server.connection.ws_send import ws_send
     import functools
     from core.server.connection.ws_recv import ws_recv
@@ -522,7 +519,7 @@ async def test_ws_paths_emit_done_failed_and_rejected(ledger_path, monkeypatch):
     finally:
         server.close()
         await server.wait_closed()
-        queue_in.put(None)
+        state.queue_in.close(num_sentinels=1)
         await asyncio.to_thread(worker.join, 5)
         queue_out.put(None)
         await asyncio.wait_for(sender, 5)
@@ -621,27 +618,23 @@ async def test_http_done_and_rejected_rows(ledger_path, tmp_path, monkeypatch):
     from core.server.connection.ws_send import ws_send
     from tests.harness.worker import run_recording_worker
 
-    manager = multiprocessing.Manager()
-    queue_in = multiprocessing.Queue()
+    queue_in = multiprocessing.Queue(maxsize=1)
     queue_out = multiprocessing.Queue()
-    state = ServerState(queue_in=queue_in, queue_out=queue_out)
-    state.sockets_id = manager.list()
-    state.active_http_jobs = manager.list()
-    received = manager.list()
-    calls = manager.list()
+    state = ServerState(queue_out=queue_out)
     loop = asyncio.get_running_loop()
     app = SimpleNamespace(state=state, loop=loop)
     worker = multiprocessing.Process(
         target=run_recording_worker,
-        args=(queue_in, queue_out, state.sockets_id, state.active_http_jobs, {
+        args=(queue_in, queue_out, {
             "supports_timestamps": True,
             "result_text": "正文",
             "result_tokens": ["正", "文"],
             "result_timestamps": [0.1, 0.2],
-        }, calls, received),
+        }, [], []),
         daemon=True,
     )
     worker.start()
+    state.queue_in = TaskDispatcher(queue_in, state=state)
     from core.server.worker.process_manager import ProcessManager
     state.recognize_process = worker
     process_manager = ProcessManager(app)
@@ -762,7 +755,7 @@ async def test_http_done_and_rejected_rows(ledger_path, tmp_path, monkeypatch):
         sender.cancel()
         await asyncio.gather(sender, return_exceptions=True)
         await http_server.stop()
-        queue_in.put(None)
+        state.queue_in.close(num_sentinels=1)
         await asyncio.to_thread(worker.join, 5)
         queue_out.put(None)
 

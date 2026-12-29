@@ -22,8 +22,9 @@ from config_server import ServerConfig
 
 from core.server.connection.ws_recv import ws_recv
 from core.server.connection.ws_send import ws_send
+from core.server.dispatcher import TaskDispatcher
 from tests.harness.server import FakeServerHarness, ObservedTaskQueue
-from tests.harness.worker import run_fake_worker
+from tests.harness.worker import IpcRecords, run_fake_worker
 
 
 def pytest_configure(config):
@@ -153,7 +154,7 @@ def mlx_engine(fake_mlx):
 
 
 @pytest_asyncio.fixture
-async def fake_asr_server(request, monkeypatch):
+async def fake_asr_server(request, monkeypatch, tmp_path):
     """启动真实 v1 WebSocket 收发层与真 Queue/TaskHandler 子进程。"""
     options = dict(getattr(request, "param", {}))
     monkeypatch.setattr(ServerConfig, "seg_cut_snap", False)
@@ -167,26 +168,21 @@ async def fake_asr_server(request, monkeypatch):
             "sync_tokens_from_text",
             lambda tokens, timestamps, text: ([], []),
         )
-    manager = multiprocessing.Manager()
-    sockets_id = manager.list()
-    calls = manager.list()
-    observed = manager.list()
-    queue_in = multiprocessing.Queue()
+    calls = IpcRecords(tmp_path / 'calls.jsonl')
+    observed = []
+    queue_in = multiprocessing.Queue(maxsize=1)
     queue_out = multiprocessing.Queue()
-    state = SimpleNamespace(
-        queue_in=ObservedTaskQueue(queue_in, observed),
-        queue_out=queue_out,
-        sockets={},
-        sockets_id=sockets_id,
-    )
+    state = SimpleNamespace(queue_out=queue_out, sockets={}, sockets_id=[], active_http_jobs=[])
     app = SimpleNamespace(state=state)
 
     process = multiprocessing.Process(
         target=run_fake_worker,
-        args=(queue_in, queue_out, sockets_id, options, calls),
+        args=(queue_in, queue_out, options, calls),
         daemon=True,
     )
     process.start()
+    dispatcher = TaskDispatcher(queue_in, state=state)
+    state.queue_in = ObservedTaskQueue(dispatcher, observed)
     server = await websockets.serve(
         functools.partial(ws_recv, app=app),
         "127.0.0.1",
@@ -205,7 +201,7 @@ async def fake_asr_server(request, monkeypatch):
     except TimeoutError as exc:
         raise AssertionError("WebSocket 服务关闭超过 5 秒") from exc
 
-    queue_in.put(None)
+    dispatcher.close(num_sentinels=1)
     process.join(timeout=5)
     assert not process.is_alive(), "识别子进程在 teardown 的 5 秒 join 后仍存活"
 
@@ -221,7 +217,6 @@ async def fake_asr_server(request, monkeypatch):
     queue_out.close()
     queue_out._thread.join(timeout=5)
     assert not queue_out._thread.is_alive(), "queue_out feeder 5 秒内未退出"
-    manager.shutdown()
 
 
 def make_audio(seconds: float, sr: int = 16000) -> np.ndarray:

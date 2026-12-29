@@ -121,13 +121,12 @@ def _install_stubbed_inference() -> None:
     ServerConfig.seg_cut_snap = False
     pm.check_model = lambda: None
 
-    def stub_start_worker(queue_in, queue_out, sockets_id, stdin_fn, active_http_jobs=None):
-        # recording worker 与生产 worker 同一条就绪协议与同一条 active_http_jobs
-        # 边界；只有引擎是可编程假引擎，队列/TaskHandler/pipeline 都是生产代码。
+    def stub_start_worker(queue_in, queue_out, stdin_fn):
+        # Keep the production readiness and task IPC payloads; only the engine is fake.
         from tests.harness.worker import run_recording_worker
 
         run_recording_worker(
-            queue_in, queue_out, sockets_id, active_http_jobs, {
+            queue_in, queue_out, {
                 "supports_timestamps": True,
                 "result_text": "探针正文",
                 "result_tokens": ["探", "针", "正", "文"],
