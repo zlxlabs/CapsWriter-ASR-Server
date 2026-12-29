@@ -45,7 +45,7 @@ def build_health_payload(state, process_manager) -> dict:
     model = Config.model_type
 
     llama_build = None
-    if model.lower() in {"qwen_asr", "fun_asr_nano"} or aligner == "loaded":
+    if model.lower() == "qwen_asr" or aligner == "loaded":
         from core.server.engines.llama_build_info import LLAMA_BUILD
 
         llama_build = LLAMA_BUILD

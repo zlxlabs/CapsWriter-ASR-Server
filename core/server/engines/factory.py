@@ -4,7 +4,7 @@ from .base import BaseASREngine, BasePuncEngine, BaseAlignEngine
 from config_server import (
     ServerConfig as Config,
     ParaformerArgs, SenseVoiceSherpaArgs,
-    FunASRNanoGGUFArgs, Qwen3ASRGGUFArgs, QwenASRMLXArgs, QwenASRVLLMArgs,
+    Qwen3ASRGGUFArgs, QwenASRMLXArgs, QwenASRVLLMArgs,
     ModelPaths, ForceAlignerGGUFArgs, ForceAlignerMLXArgs, ForceAlignerCUDAArgs
 )
 
@@ -30,11 +30,6 @@ class EngineFactory:
         return SenseVoiceSherpaEngine, SenseVoiceSherpaConfig, SenseVoiceSherpaArgs
 
     @staticmethod
-    def _load_fun_asr_nano():
-        from .fun_asr_gguf.asr_engine import FunASREngine, ASREngineConfig as FunASRConfig
-        return FunASREngine, FunASRConfig, FunASRNanoGGUFArgs
-
-    @staticmethod
     def _load_qwen_asr():
         from .qwen_asr_gguf.asr_engine import QwenASREngine, ASREngineConfig as QwenASRConfig
         return QwenASREngine, QwenASRConfig, Qwen3ASRGGUFArgs
@@ -54,7 +49,6 @@ class EngineFactory:
     _ASR_LOADERS = {
         'paraformer': _load_paraformer,
         'sensevoice_sherpa': _load_sensevoice_sherpa,
-        'fun_asr_nano': _load_fun_asr_nano,
         'qwen_asr': _load_qwen_asr,
         'qwen_asr_mlx': _load_qwen_asr_mlx,
         'qwen_asr_vllm': _load_qwen_asr_vllm,

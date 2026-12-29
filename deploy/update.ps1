@@ -22,7 +22,7 @@ if (-not $TaskName) { throw '请设置 -TaskName 或 DEPLOY_TASK_NAME' }
 if (-not $Port -or $Port -notmatch '^\d+$' -or [int]$Port -lt 1 -or [int]$Port -gt 65535) {
     throw '请设置有效的 -Port 或 DEPLOY_PORT'
 }
-if ($ModelType -notin @('qwen_asr', 'fun_asr_nano', 'sensevoice_sherpa', 'paraformer')) {
+if ($ModelType -notin @('qwen_asr', 'sensevoice_sherpa', 'paraformer')) {
     throw "Windows 不支持 CW_MODEL_TYPE: $ModelType"
 }
 if ($HealthTimeout -lt 1 -or $HealthInterval -lt 1) { throw '健康检查超时和间隔必须为正整数' }
@@ -39,7 +39,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $refCommit = $refCommit.Trim()
 $targetSha = $refCommit
 
-if ($ModelType -in @('qwen_asr', 'fun_asr_nano')) {
+if ($ModelType -eq 'qwen_asr') {
     $buildInfoPath = 'core/server/engines/llama_build_info.py'
     & git -C $repo cat-file -e "$($refCommit):$buildInfoPath" 2>$null
     if ($LASTEXITCODE -ne 0) {

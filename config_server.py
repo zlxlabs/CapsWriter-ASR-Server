@@ -15,7 +15,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # master 主线一份代码同时支持 Win/Linux/Mac 多平台、多部署实例：部署差异（引擎、
 # 端口、GPU 开关）一律通过环境变量切换，无需改动源码，避免代码漂移。可用变量：
 #   --- 部署标识（区分同机多实例）---
-#   CW_MODEL_TYPE             ASR 引擎：qwen_asr(默认)/qwen_asr_mlx/qwen_asr_vllm/fun_asr_nano/paraformer/sensevoice_sherpa
+#   CW_MODEL_TYPE             ASR 引擎：qwen_asr(默认)/qwen_asr_mlx/qwen_asr_vllm/paraformer/sensevoice_sherpa
 #   CW_PORT                   WebSocket 监听端口：6016(默认)
 #   CW_ADDR                   WebSocket 监听地址：0.0.0.0(默认)
 #   CW_LOG_LEVEL              服务端日志级别：DEBUG(默认)/INFO/WARNING/ERROR/CRITICAL
@@ -31,9 +31,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_HTTP_PORT              HTTP listener 端口：默认不设置（禁用）
 #   CW_HTTP_DATA_DIR          HTTP 持久数据目录（稳定绝对路径）：默认不设置
 #   --- GPU/后端加速 ---
-#   CW_ONNX_PROVIDER          ONNX 后端：CPU(默认)/CUDA/DML/TRT   —— FunASR/Qwen
-#   CW_LLM_USE_GPU            GGUF LLM 是否用 GPU：0(默认)/1       —— FunASR/Qwen
-#   CW_VULKAN_FORCE_FP32      Vulkan 强制 FP32：0(默认)/1          —— FunASR
+#   CW_ONNX_PROVIDER          ONNX 后端：CPU(默认)/CUDA/DML/TRT   —— Qwen GGUF
+#   CW_LLM_USE_GPU            GGUF LLM 是否用 GPU：0(默认)/1       —— Qwen GGUF
 #   CW_ALIGNER_ONNX_PROVIDER  对齐器 ONNX 后端：CPU(默认)/...      —— ForceAligner
 #   CW_ALIGNER_LLM_USE_GPU    对齐器 GGUF 是否用 GPU：0(默认)/1       —— ForceAligner
 #   --- Paraformer / 标点模型 ---
@@ -297,7 +296,7 @@ class ServerConfig:
     # 标点模型 ONNX 推理线程数（CW_PUNC_THREADS 可覆盖）
     punc_num_threads = _env_positive_int('CW_PUNC_THREADS', 4)
 
-    # 语音模型选择：'qwen_asr', 'qwen_asr_mlx', 'qwen_asr_vllm', 'fun_asr_nano',
+    # 语音模型选择：'qwen_asr', 'qwen_asr_mlx', 'qwen_asr_vllm',
     #   'paraformer', 'sensevoice_sherpa'
     #   'qwen_asr_mlx' 为 Apple MLX 版 Qwen3-ASR，仅 Apple Silicon (arm64 macOS) 可用
     #   'qwen_asr_vllm' 把批解码投递到独立 vLLM OpenAI 兼容 HTTP 侧车，本进程不加载模型
@@ -405,14 +404,6 @@ class ModelPaths:
     sensevoice_sherpa_tokens = sensevoice_sherpa_dir / 'tokens.txt'
 
 
-    # Fun-ASR-Nano 模型路径，自带标点
-    fun_asr_nano_gguf_dir = model_dir / 'Fun-ASR-Nano' / 'Fun-ASR-Nano-GGUF'
-    fun_asr_nano_gguf_encoder_adaptor = fun_asr_nano_gguf_dir / 'Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx'
-    fun_asr_nano_gguf_ctc = fun_asr_nano_gguf_dir / 'Fun-ASR-Nano-CTC.fp16.onnx'
-    fun_asr_nano_gguf_llm_decode = fun_asr_nano_gguf_dir / 'Fun-ASR-Nano-Decoder.q5_k.gguf'
-    fun_asr_nano_gguf_token = fun_asr_nano_gguf_dir / 'tokens.txt'
-    fun_asr_nano_gguf_hotwords = Path(BASE_DIR) / 'hot-server.txt'
-
     # Qwen3-ASR 模型路径，自带标点
     qwen3_asr_gguf_dir = model_dir / 'Qwen3-ASR' / 'Qwen3-ASR-1.7B'
     qwen3_asr_gguf_encoder_frontend = qwen3_asr_gguf_dir / 'qwen3_asr_encoder_frontend.onnx'
@@ -468,29 +459,6 @@ class SenseVoiceSherpaArgs:
     use_itn = _env_bool('CW_SENSEVOICE_SHERPA_USE_ITN', True)
     debug = False
 
-
-class FunASRNanoGGUFArgs:
-    """Fun-ASR-Nano-GGUF 模型参数配置"""
-
-    # 模型路径
-    encoder_onnx_path = ModelPaths.fun_asr_nano_gguf_encoder_adaptor.as_posix()
-    ctc_onnx_path = ModelPaths.fun_asr_nano_gguf_ctc.as_posix()
-    decoder_gguf_path = ModelPaths.fun_asr_nano_gguf_llm_decode.as_posix()
-    tokens_path = ModelPaths.fun_asr_nano_gguf_token.as_posix()
-
-    # 显卡加速（默认 CPU，部署时由环境变量覆盖）
-    onnx_provider = _env_str('CW_ONNX_PROVIDER', 'CPU')   # ONNX 推理后端 (CPU/CUDA/DML)
-    llm_use_gpu = _env_bool('CW_LLM_USE_GPU', False)      # 是否启用 GPU 加速 GGUF 模型
-    vulkan_force_fp32 = _env_bool('CW_VULKAN_FORCE_FP32', False)  # 强制 FP32（Intel 集显精度溢出时设 1）
-    
-    # 模型细节
-    enable_ctc = True           # 是否启用 CTC 热词检索
-    n_predict = 512             # LLM 最大生成 token 数
-    n_threads = None            # 线程数，None 表示自动
-    similar_threshold = 0.6     # 热词相似度阈值，超过阈值的热词会被传入 llm decoder 的上下文
-    max_hotwords = 20           # 传入上下文的热词数量上限
-    dml_pad_to = 30             # 开启 DirectML 加速时，短音频统一填充到指定长度，有加速效果
-    verbose = False
 
 class Qwen3ASRGGUFArgs:
     """Qwen3-ASR-GGUF 模型参数配置"""

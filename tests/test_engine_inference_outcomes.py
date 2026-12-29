@@ -4,10 +4,9 @@ import asyncio
 import ctypes
 import multiprocessing as mp
 import queue
-import sys
 from collections import deque
 from contextlib import contextmanager
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -58,8 +57,8 @@ class _NativeBatch:
         pass
 
 
-def _make_engine(patch, name, native, audio_seen):
-    # 复用原生库加载夹具；实际的 ASRStreamDecoder、两个推理内核及适配器均不替换。
+def _make_engine(patch, native, audio_seen):
+    # Load the real Qwen adapter and decoder with a fake native library.
     binding_fixture._mock_gguf_import(patch)
     binding_fixture._mock_library_directory(
         patch, exists=True, present_files=set(binding_fixture._required_library_names()),
@@ -68,15 +67,6 @@ def _make_engine(patch, name, native, audio_seen):
         loader.setattr(ctypes, "CDLL", binding_fixture._FakeLibrary)
         loader.setattr("os.chdir", lambda path: None)
         from core.server.engines.llama import llama
-
-    patch.setitem(sys.modules, "srt", ModuleType("srt"))
-    pypinyin = ModuleType("pypinyin")
-    pypinyin.pinyin, pypinyin.Style = None, None
-    patch.setitem(sys.modules, "pypinyin", pypinyin)
-
-    @contextmanager
-    def sampler(**kwargs):
-        yield sampling
 
     sampling = SimpleNamespace(sample=lambda *args: next(native.tokens))
     embd = np.zeros((1, 2), dtype=np.float32)
@@ -90,27 +80,7 @@ def _make_engine(patch, name, native, audio_seen):
         return TRANSCRIPT.encode()
 
     patch.setattr(llama, "LlamaBatch", _NativeBatch)
-    if name == "fun":
-        from core.server.engines.fun_asr_gguf import asr_engine as fun
-        from core.server.engines.fun_asr_gguf.inference.prompt_builder import PromptBuilder
 
-        def models(config):
-            return SimpleNamespace(
-                config=config, ctx=native, vocab=None, eos_token=EOS,
-                encoder=SimpleNamespace(encode=encode),
-                ctc_decoder=SimpleNamespace(decode=lambda *a, **k: (ctc, [], {})),
-                prompt_builder=PromptBuilder(None, embd),
-            )
-
-        ctc = [SimpleNamespace(text=TRANSCRIPT, timestamp=0.3)]
-        patch.setattr(fun, "Models", models)
-        patch.setattr(llama, "LlamaSampler", sampler)
-        patch.setattr(llama, "text_to_tokens", lambda *args: [0])
-        patch.setattr(llama, "token_to_bytes", lambda vocab, token: token_bytes(token))
-        return fun.FunASREngine(fun.ASREngineConfig(
-            encoder_onnx_path="encoder", ctc_onnx_path="ctc", decoder_gguf_path="llm",
-            tokens_path="tokens", verbose=False,
-        ))
 
     from core.server.engines.qwen_asr_gguf import asr_engine as qwen
     from core.server.engines.qwen_asr_gguf.inference import asr
@@ -127,17 +97,18 @@ def _make_engine(patch, name, native, audio_seen):
     return qwen.QwenASREngine(qwen.ASREngineConfig("models", chunk_size=1.0, verbose=False))
 
 
-def _worker(queue_in, queue_out, name, attempts):
+def _worker(queue_in, queue_out, attempts):
     from config_server import ServerConfig
+    from core.server.engines.interpolate_aligner import InterpolateAligner
     from core.server.state import WorkerState
     from core.server.worker.task_handler import TaskHandler
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ServerConfig, "format_spell", False)
         native = _NativeContext(attempts)
-        engine = _make_engine(patch, name, native, [])
+        engine = _make_engine(patch, native, [])
         handler = TaskHandler(queue_in, queue_out, ["socket"], WorkerState())
-        handler.set_engine(engine)
+        handler.set_engine(engine, aligner=InterpolateAligner())
         handler.loop()
         assert not native.attempts, f"未执行的原生解码轮次：{native.attempts}"
 
@@ -146,33 +117,20 @@ def _offline(queue_in, queue_out, wav_path):
     with pytest.MonkeyPatch.context() as patch:
         audio_seen = []
         native = _NativeContext(["normal"])
-        engine = _make_engine(patch, "qwen", native, audio_seen).engine
+        engine = _make_engine(patch, native, audio_seen).engine
         audio, _ = sf.read(wav_path, dtype="float32")
         full = engine.asr(audio=audio, context="", language=None, chunk_size_sec=1.0)
         zero = engine.asr(audio=np.zeros(0, dtype=np.float32), context="", language=None, chunk_size_sec=1.0)
         queue_out.put((full.text, zero.text, audio_seen))
 
 
-def _offline_exhaustion(queue_in, queue_out, name, count, wav_path):
+def _offline_exhaustion(queue_in, queue_out, count, wav_path):
     with pytest.MonkeyPatch.context() as patch:
         native = _NativeContext(["exhaust"] * count)
-        engine = _make_engine(patch, name, native, [])
+        engine = _make_engine(patch, native, []).engine
+        audio, _ = sf.read(wav_path, dtype="float32")
         try:
-            if name == "fun":
-                from core.server.engines.fun_asr_gguf.inference.display import DisplayReporter
-                from core.server.engines.fun_asr_gguf.inference.schema import TranscriptionResult
-                from core.server.engines.fun_asr_gguf.inference.transcriber import AudioTranscriber
-
-                # 从离线转录内部的 PCM 入口运行；CI 不安装外层读取使用的 pydub。
-                audio, sample_rate = sf.read(wav_path, dtype="float32")
-                result = TranscriptionResult()
-                AudioTranscriber(engine.pipeline, sample_rate)._process_audio(
-                    audio, result, None, None, False, 60.0, 2.0,
-                    DisplayReporter(verbose=False), 0.0,
-                )
-            else:
-                audio, _ = sf.read(wav_path, dtype="float32")
-                result = engine.engine.asr(audio=audio, context="", language=None, chunk_size_sec=1.0)
+            result = engine.asr(audio=audio, context="", language=None, chunk_size_sec=1.0)
         except RuntimeError as exc:
             queue_out.put(("error", str(exc)))
         else:
@@ -221,28 +179,25 @@ def _merge_final(segment):
 
 
 @pytest.mark.parametrize(
-    "name,attempt,count,message",
+    "kind,attempt,count,message",
     [
-        ("fun", "exhaust", 7, "FunASR GGUF 熔断：7 轮解码均失败"),
-        ("fun", "token", 1, "FunASR GGUF 逐词元解码失败：返回码 -3"),
-        ("qwen", "prefill", 1, "Qwen3 GGUF 预填充失败：返回码 2"),
-        ("qwen", "token", 1, "Qwen3 GGUF 逐词元解码失败：返回码 -3"),
-        ("qwen", "exhaust", 4, "Qwen3 GGUF 熔断：4 轮解码均失败"),
-        ("qwen", "limit", 4, "Qwen3 GGUF 熔断：4 轮解码均失败（生成达到 512 token 上限"),
+        ("mic", "prefill", 1, "Qwen3 GGUF 预填充失败：返回码 2"),
+        ("mic", "token", 1, "Qwen3 GGUF 逐词元解码失败：返回码 -3"),
+        ("mic", "exhaust", 4, "Qwen3 GGUF 熔断：4 轮解码均失败"),
+        ("mic", "limit", 4, "Qwen3 GGUF 熔断：4 轮解码均失败（生成达到 512 token 上限"),
+        ("file", "exhaust", 4, "Qwen3 GGUF 熔断：4 轮解码均失败"),
     ],
-    ids=["fun-exhaust", "fun-token", "qwen-prefill", "qwen-token", "qwen-exhaust", "qwen-limit"],
+    ids=["qwen-prefill", "qwen-token", "qwen-exhaust", "qwen-limit", "qwen-file-late-eof"],
 )
-def test_known_failure_is_not_published_as_final(name, attempt, count, message, monkeypatch):
+def test_known_failure_is_not_published_as_final(kind, attempt, count, message, monkeypatch):
     monkeypatch.setattr(ServerConfig, "format_spell", False)
-    # 文件用 FunASR 原生时间戳；Qwen 用麦克风路径，不引入外挂对齐器。
-    kind = "file" if name == "fun" else "mic"
-    late_eof = name == "fun" and attempt == "exhaust"
+    late_eof = kind == "file"
     attempts = [attempt] * count
     if attempt == "exhaust":
         attempts.append("exhaust")  # 第二个任务单次熔断后成功
     attempts += ["normal", "silence"]
 
-    with _child(_worker, name, attempts) as (queue_in, queue_out):
+    with _child(_worker, attempts) as (queue_in, queue_out):
         queue_in.put(_task("bad", kind, final=not late_eof, offset=1.0 if late_eof else 0.0))
         error = queue_out.get(timeout=10)
         # 卡 3：worker 回传无状态单段 SegmentResult，不再产出全量正文
@@ -300,10 +255,10 @@ def test_qwen_asr_consumes_full_ndarray(non_silent_wav):
         np.testing.assert_array_equal(samples, pcm.astype(np.float32) / 32768)
 
 
-@pytest.mark.parametrize("name,count", [("fun", 7), ("qwen", 4)])
-def test_offline_transcribe_cannot_return_aborted_text(non_silent_wav, name, count):
+def test_offline_transcribe_cannot_return_aborted_text(non_silent_wav):
     path, _ = non_silent_wav
-    with _child(_offline_exhaustion, name, count, str(path)) as (_, queue_out):
+    count = 4
+    with _child(_offline_exhaustion, count, str(path)) as (_, queue_out):
         status, payload = queue_out.get(timeout=10)
         assert status == "error", payload
         assert f"{count} 轮解码均失败" in payload

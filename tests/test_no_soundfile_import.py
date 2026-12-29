@@ -18,7 +18,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 INFERENCE_PACKAGES = (
     "core.server.engines.qwen_asr_gguf.inference",
     "core.server.engines.force_aligner_gguf.inference",
-    "core.server.engines.fun_asr_gguf.inference",
     "core.server.engines.qwen_asr_gguf.asr_engine",
     "core.server.engines.force_aligner_gguf.align_engine",
 )

@@ -269,8 +269,9 @@ def test_bash_syntax_and_powershell_contract():
     assert ".venv" not in content
     allowed_models = re.search(r"\$ModelType -notin @\(([^)]+)\)", content)
     assert allowed_models is not None
-    assert "'sensevoice_sherpa'" in allowed_models[1]
-    assert "'sensevoice'" not in allowed_models[1]
+    assert set(re.findall(r"'([^']+)'", allowed_models[1])) == {
+        "qwen_asr", "sensevoice_sherpa", "paraformer",
+    }
     for llama_contract in (
         "llama_build_info.py", "LLAMA_BUILD", "ggml.dll", "ggml-base.dll",
         "llama.dll", "llama-$llamaBuild-bin-win-vulkan-x64.zip", "cat-file -e",
@@ -318,6 +319,23 @@ def test_update_migrates_sensevoice_model_route(deployment_clone, tmp_path, plat
         "-m", "pip", "install", "-r", f"requirements-server-{installer}.txt",
     ]
     assert (tmp_path / "pm2-model.log").read_text(encoding="utf-8").strip() == "sensevoice_sherpa"
+
+
+@pytest.mark.parametrize("platform", ["Linux", "Darwin"])
+def test_update_rejects_retired_fun_asr_nano_before_checkout(deployment_clone, tmp_path, platform):
+    run_git("checkout", "--detach", "old", cwd=deployment_clone)
+    original_head = run_git("rev-parse", "HEAD", cwd=deployment_clone).stdout
+    bin_dir = prepare_fake_tools(tmp_path)
+    env = update_environment(tmp_path, bin_dir, 6016)
+    env.update(CW_MODEL_TYPE="fun_asr_nano", DEPLOY_TEST_UNAME=platform)
+
+    result = run_update(deployment_clone, env)
+
+    assert result.returncode == 2
+    assert "不支持的 CW_MODEL_TYPE: fun_asr_nano" in result.stderr
+    assert run_git("rev-parse", "HEAD", cwd=deployment_clone).stdout == original_head
+    assert not (tmp_path / "python-argv.log").exists()
+    assert not (tmp_path / "pm2-argv.log").exists()
 
 
 def test_update_script_polls_health_until_sha_matches_or_times_out(deployment_clone, tmp_path):
