@@ -64,7 +64,7 @@ def test_engine_segment_limits_follow_config_without_loading_models(monkeypatch)
     assert shared_segmenter.engine_segment_limit() == 80.0
     monkeypatch.setattr(ServerConfig, "model_type", "qwen_asr_mlx")
     assert shared_segmenter.engine_segment_limit() == 80.0
-    for model_type in ("paraformer", "qwen_asr_vllm", "fun_asr_nano"):
+    for model_type in ("paraformer", "sensevoice_sherpa", "fun_asr_nano"):
         monkeypatch.setattr(ServerConfig, "model_type", model_type)
         assert shared_segmenter.engine_segment_limit() is None
 
