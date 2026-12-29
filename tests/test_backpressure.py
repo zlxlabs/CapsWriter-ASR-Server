@@ -10,6 +10,8 @@ import multiprocessing
 import queue
 import socket
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
@@ -53,8 +55,12 @@ def run_backpressure_worker(queue_in, queue_out, calls, release_event, delay_sec
 
 class LocalServer:
     @classmethod
-    async def start(cls, calls_path, *, release_event=None, delay_seconds=0.0):
+    async def start(cls, calls_path=None, *, release_event=None, delay_seconds=0.0):
         self = cls()
+        self._records_dir = None
+        if calls_path is None:
+            self._records_dir = TemporaryDirectory()
+            calls_path = Path(self._records_dir.name) / 'calls.jsonl'
         self.calls = IpcRecords(calls_path)
         self.queue_in = multiprocessing.Queue(maxsize=1)
         self.queue_out = multiprocessing.Queue()
@@ -98,6 +104,9 @@ class LocalServer:
         await asyncio.wait_for(self.sender, 5)
         self.queue_in.close()
         self.queue_out.close()
+        if self._records_dir is not None:
+            self._records_dir.cleanup()
+            self._records_dir = None
 
 
 @pytest.fixture

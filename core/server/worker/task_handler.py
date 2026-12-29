@@ -1,14 +1,18 @@
 # coding: utf-8
 """Consume dispatched audio segments and return independent recognition results."""
 
-from collections import deque
+from collections import OrderedDict, deque
 from multiprocessing import Queue, parent_process
 import queue
 import time
 
 from config_server import ServerConfig as Config
+from ..state import TaskKey, task_key_from_task
 from . import logger
 from .pipeline import TaskPipeline, make_failed_segment
+
+# 有界失败任务抑制表：防止已失败的非末段任务后续已入队的尾段/EOF 被发成正常终态
+_MAX_FAILED_TASKS = 1024
 
 
 def _parent_exited() -> bool:
@@ -25,6 +29,7 @@ class TaskHandler:
         self.recognizer = None
         self.pipeline = None
         self.buffer = deque()
+        self._failed_tasks: OrderedDict[TaskKey, None] = OrderedDict()
 
     def set_engine(self, recognizer, punc_model=None, aligner=None):
         self.recognizer = recognizer
@@ -82,23 +87,55 @@ class TaskHandler:
                 tasks.append(self.buffer.popleft())
         return tasks
 
+    def _should_skip_failed(self, task) -> bool:
+        """若该任务此前已有非末段失败，跳过已入队的迟到片段；收到 is_final 后释放记录。"""
+        key = task_key_from_task(task)
+        if key not in self._failed_tasks:
+            return False
+        logger.debug(f'跳过已失败任务迟到片段: {task.task_id[:8]}')
+        if task.is_final:
+            self._failed_tasks.pop(key, None)
+        return True
+
+    def _remember_failed(self, task) -> None:
+        """仅记录非末段失败任务，按 LRU 上限淘汰避免单进程内存无限增长。"""
+        key = task_key_from_task(task)
+        if task.is_final:
+            self._failed_tasks.pop(key, None)
+            return
+        self._failed_tasks[key] = None
+        self._failed_tasks.move_to_end(key)
+        while len(self._failed_tasks) > _MAX_FAILED_TASKS:
+            self._failed_tasks.popitem(last=False)
+
     def handle_audio_task(self, task):
+        if self._should_skip_failed(task):
+            return
         try:
             segment = self.pipeline.process_segment(task)
         except Exception as exc:
+            self._remember_failed(task)
             segment = make_failed_segment(task, exc)
         self.queue_out.put(segment)
 
     def handle_audio_batch(self, tasks: list):
+        active_tasks = [task for task in tasks if not self._should_skip_failed(task)]
+        if not active_tasks:
+            return
         try:
-            segments = self.pipeline.process_segments_batch(tasks)
+            segments = self.pipeline.process_segments_batch(active_tasks)
         except Exception as exc:
             logger.error(
-                f'批量推理失败，本批 {len(tasks)} 段全部标记 inference_failed: {exc}',
+                f'批量推理失败，本批 {len(active_tasks)} 段全部标记 inference_failed: {exc}',
                 exc_info=True,
             )
-            segments = [make_failed_segment(task, exc) for task in tasks]
-        for segment in segments:
+            for task in active_tasks:
+                self._remember_failed(task)
+                self.queue_out.put(make_failed_segment(task, exc))
+            return
+        for task, segment in zip(active_tasks, segments):
+            if segment.error_code:
+                self._remember_failed(task)
             self.queue_out.put(segment)
 
     def loop(self):
