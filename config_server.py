@@ -15,11 +15,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # master 主线一份代码同时支持 Win/Linux/Mac 多平台、多部署实例：部署差异（引擎、
 # 端口、GPU 开关）一律通过环境变量切换，无需改动源码，避免代码漂移。可用变量：
 #   --- 部署标识（区分同机多实例）---
-#   CW_MODEL_TYPE             ASR 引擎：qwen_asr(默认)/qwen_asr_mlx/qwen_asr_vllm/fun_asr_nano/sensevoice/paraformer/sensevoice_sherpa
+#   CW_MODEL_TYPE             ASR 引擎：qwen_asr(默认)/qwen_asr_mlx/qwen_asr_vllm/fun_asr_nano/paraformer/sensevoice_sherpa
 #   CW_PORT                   WebSocket 监听端口：6016(默认)
 #   CW_ADDR                   WebSocket 监听地址：0.0.0.0(默认)
 #   CW_LOG_LEVEL              服务端日志级别：DEBUG(默认)/INFO/WARNING/ERROR/CRITICAL
-#   CW_FORMAT_NUM             中文数字转阿拉伯数字：默认关闭；设为 1/true/yes/on 显式开启旧版正则 ITN
+#   CW_FORMAT_NUM             已移除；设为真值只记录迁移警告
 #   CW_NUM_WORKERS            识别子进程数：1(默认单进程)；>1 启用父进程 mic 优先调度池
 #   CW_MAX_INFLIGHT_SEGMENTS  每任务已提交未出结果段数上限：未设置时随 Worker 数自适应
 #                             max(4, min(num_workers*2, 32))，显式设置则按正整数覆盖
@@ -31,7 +31,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 #   CW_HTTP_PORT              HTTP listener 端口：默认不设置（禁用）
 #   CW_HTTP_DATA_DIR          HTTP 持久数据目录（稳定绝对路径）：默认不设置
 #   --- GPU/后端加速 ---
-#   CW_ONNX_PROVIDER          ONNX 后端：CPU(默认)/CUDA/DML/TRT   —— SenseVoice/FunASR/Qwen
+#   CW_ONNX_PROVIDER          ONNX 后端：CPU(默认)/CUDA/DML/TRT   —— FunASR/Qwen
 #   CW_LLM_USE_GPU            GGUF LLM 是否用 GPU：0(默认)/1       —— FunASR/Qwen
 #   CW_VULKAN_FORCE_FP32      Vulkan 强制 FP32：0(默认)/1          —— FunASR
 #   CW_ALIGNER_ONNX_PROVIDER  对齐器 ONNX 后端：CPU(默认)/...      —— ForceAligner
@@ -298,7 +298,7 @@ class ServerConfig:
     punc_num_threads = _env_positive_int('CW_PUNC_THREADS', 4)
 
     # 语音模型选择：'qwen_asr', 'qwen_asr_mlx', 'qwen_asr_vllm', 'fun_asr_nano',
-    #   'sensevoice', 'paraformer', 'sensevoice_sherpa'
+    #   'paraformer', 'sensevoice_sherpa'
     #   'qwen_asr_mlx' 为 Apple MLX 版 Qwen3-ASR，仅 Apple Silicon (arm64 macOS) 可用
     #   'qwen_asr_vllm' 把批解码投递到独立 vLLM OpenAI 兼容 HTTP 侧车，本进程不加载模型
     #   'sensevoice_sherpa' 为 sherpa-onnx C++ 内核高速版 SenseVoice，自带标点/ITN/时间戳
@@ -309,8 +309,7 @@ class ServerConfig:
     # 仅 Apple Silicon）/ 'cuda'（CUDA 原生 PyTorch 对齐器，NVIDIA GPU）
     aligner_backend = _env_aligner_backend('CW_ALIGNER_BACKEND', 'gguf')
 
-    format_num = _env_bool('CW_FORMAT_NUM', False)  # 输出时是否将中文数字转为阿拉伯数字
-    format_spell = True     # 输出时是否调整中英之间的空格
+    format_spell = False    # 输出时是否调整中英之间的空格
 
     hotwords_path = Path(BASE_DIR) / 'hot-server.txt' # 全局热词配置文件路径
 
@@ -399,12 +398,6 @@ class ModelPaths:
     # 标点模型路径
     punc_model_dir = model_dir / 'Punct-CT-Transformer' / 'sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12' / 'model.onnx'
 
-    # SenseVoice 模型路径，自带标点
-    sensevoice_dir = model_dir / 'SenseVoice-Small' / 'Sensevoice-Small-ONNX'
-    sensevoice_encoder = sensevoice_dir / 'SenseVoice-Encoder.fp16.onnx'
-    sensevoice_decoder = sensevoice_dir / 'SenseVoice-CTC.fp16.onnx'
-    sensevoice_tokenizer = sensevoice_dir / 'tokenizer.bpe.model'
-
     # SenseVoice-Sherpa 高速引擎模型路径（官方原版 2024-07-17 int8，自带标点）
     # 注意：切勿使用 2025-09-09 无标点粤语微调版，目录名锁定官方原版以防误用
     sensevoice_sherpa_dir = model_dir / 'SenseVoice-Sherpa' / 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17'
@@ -454,18 +447,6 @@ class ParaformerArgs:
     decoding_method = 'greedy_search'
     provider = 'cpu'            # Paraformer 不支持 GPU 加速，固定 CPU（不随 CW_ONNX_PROVIDER 变化）
     debug = False
-
-
-class SenseVoiceArgs:
-    """SenseVoice 模型参数配置"""
-
-    encoder_path = ModelPaths.sensevoice_encoder.as_posix()
-    decoder_path = ModelPaths.sensevoice_decoder.as_posix()
-    tokenizer_path = ModelPaths.sensevoice_tokenizer.as_posix()
-    itn = True                  # 原生输出阿拉伯数字
-    onnx_provider = _env_str('CW_ONNX_PROVIDER', 'CPU')  # ONNX 推理后端 (CPU/CUDA/DML)，环境变量可覆盖
-    top_k = 8                   # 热词检索的 CTC 空间大小
-    dml_pad_to = 30             # 开启 DirectML 加速时，短音频统一填充到指定长度，有加速效果
 
 
 class SenseVoiceSherpaArgs:

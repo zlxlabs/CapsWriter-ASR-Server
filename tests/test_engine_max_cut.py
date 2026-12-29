@@ -78,7 +78,7 @@ def _snap_config(monkeypatch, model_type):
 # ------------------------------------------------- 1. 取值表
 
 @pytest.mark.parametrize(
-    'model_type', ['qwen_asr', 'paraformer', 'sensevoice']
+    'model_type', ['qwen_asr', 'paraformer', 'qwen_asr_vllm']
 )
 def test_effective_max_cut_follows_global_for_other_engines(monkeypatch, model_type):
     """其余引擎维持全局值：本卡不改它们的任何行为。"""

@@ -3,7 +3,7 @@ from typing import Any, Dict, Type, Optional
 from .base import BaseASREngine, BasePuncEngine, BaseAlignEngine
 from config_server import (
     ServerConfig as Config,
-    ParaformerArgs, SenseVoiceArgs, SenseVoiceSherpaArgs,
+    ParaformerArgs, SenseVoiceSherpaArgs,
     FunASRNanoGGUFArgs, Qwen3ASRGGUFArgs, QwenASRMLXArgs, QwenASRVLLMArgs,
     ModelPaths, ForceAlignerGGUFArgs, ForceAlignerMLXArgs, ForceAlignerCUDAArgs
 )
@@ -18,11 +18,6 @@ class EngineFactory:
     """
 
     # --- ASR 引擎加载器 ---
-
-    @staticmethod
-    def _load_sensevoice():
-        from .sensevoice_onnx.asr_engine import SenseVoiceEngine, SenseVoiceConfig
-        return SenseVoiceEngine, SenseVoiceConfig, SenseVoiceArgs
 
     @staticmethod
     def _load_paraformer():
@@ -57,7 +52,6 @@ class EngineFactory:
         return QwenASRVLLMEngine, VLLMEngineConfig, QwenASRVLLMArgs
 
     _ASR_LOADERS = {
-        'sensevoice': _load_sensevoice,
         'paraformer': _load_paraformer,
         'sensevoice_sherpa': _load_sensevoice_sherpa,
         'fun_asr_nano': _load_fun_asr_nano,

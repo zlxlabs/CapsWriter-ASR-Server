@@ -5,8 +5,8 @@
 Worker 子进程改为无状态单段推理后，跨段状态全部收拢到这里：按
 (TaskKey, seq_no) 缓冲乱序到达的 SegmentResult，严格按 0, 1, 2, ... 顺序
 合并（保留 TaskPipeline 既有 token/text 拼接语义），并在任务级终态门控下，
-仅在 0..final_seq 全部齐备后有界执行一次最终格式化（外置标点 + token 回写
-+ 文件契约等式校验），发布唯一 Result(is_final=True)。
+仅在 0..final_seq 全部齐备后检查文件契约，按需格式化并同步 token，
+发布唯一 Result(is_final=True)。
 
 任意段失败（error_code）、收尾格式化/契约失败、非法或重复 seq_no 都会立即
 封住该任务：清空重排缓存并丢弃后续迟到段，只发布一条错误 Result 交由既有
@@ -216,25 +216,23 @@ class ReorderMerger:
             )
 
     def _finish_final_sync(self, cur: SegmentResult, result: Result) -> None:
-        """任务级最终收尾（只跑在有界执行器线程上）：格式化 + 契约校验。"""
-        raw_text = result.text
-        # text 与 text_accu 相等时只格式化一次，避免双倍标点推理开销；
-        # 二者不同时仍各跑一次，保持独立的回显/字幕语义
-        if result.text == result.text_accu:
-            result.text = result.text_accu = self._formatter.format(result.text)
-        else:
-            result.text = self._formatter.format(result.text)
-            result.text_accu = self._formatter.format(result.text_accu)
-        logger.info(f"片段拼接：{raw_text}")
-        logger.info(f"格式化后：{result.text}")
+        """任务级最终收尾（只跑在有界执行器线程上）：按需格式化并校验契约。"""
+        needs_format = self._formatter.punc_model is not None or Config.format_spell
+        if needs_format:
+            raw_text = result.text
+            # Reuse one formatter call for identical display and subtitle text.
+            if result.text == result.text_accu:
+                result.text = result.text_accu = self._formatter.format(result.text)
+            else:
+                result.text = self._formatter.format(result.text)
+                result.text_accu = self._formatter.format(result.text_accu)
+            logger.info(f"片段拼接：{raw_text}")
+            logger.info(f"格式化后：{result.text}")
 
-        logger.debug(f"格式调整：{raw_text} --> {result.text}")
-
-        # 将格式化引入的标点同步回 token 序列
-        if result.tokens and result.text_accu:
-            result.tokens, result.timestamps = sync_tokens_from_text(
-                result.tokens, result.timestamps, result.text_accu
-            )
+            if result.tokens and result.text_accu:
+                result.tokens, result.timestamps = sync_tokens_from_text(
+                    result.tokens, result.timestamps, result.text_accu
+                )
 
         # 如果依然没有 tokens (麦克风跳过了对齐)，则用 text 回退
         if not result.tokens and result.text:
@@ -257,12 +255,16 @@ class ReorderMerger:
                 f"task={cur.task_id}, tokens={len(result.tokens)}, "
                 f"timestamps={len(result.timestamps)}"
             )
-        if cur.type == 'file' and "".join(result.tokens) != result.text_accu:
-            raise RuntimeError(
-                "最终结果 tokens 拼接与 text_accu 不一致: "
-                f"task={cur.task_id}, token_text={''.join(result.tokens)!r}, "
-                f"text_accu={result.text_accu!r}"
-            )
+        if cur.type == 'file':
+            token_text = ''.join(result.tokens)
+            if not needs_format:
+                result.text_accu = token_text
+            elif token_text != result.text_accu:
+                raise RuntimeError(
+                    "最终结果 tokens 拼接与 text_accu 不一致: "
+                    f"task={cur.task_id}, token_text={token_text!r}, "
+                    f"text_accu={result.text_accu!r}"
+                )
 
         result.is_final = True
 

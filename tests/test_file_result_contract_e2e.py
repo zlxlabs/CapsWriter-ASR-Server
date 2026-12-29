@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import websockets
 
+from config_server import ServerConfig
 from tests.harness.client import collect_terminal, send_audio
 
 
@@ -108,8 +109,9 @@ async def test_file_raw_mismatch_publishes_error_without_successful_final(
     indirect=True,
 )
 async def test_file_missing_final_sync_publishes_error_without_successful_final(
-    fake_asr_server,
+    fake_asr_server, monkeypatch,
 ):
+    monkeypatch.setattr(ServerConfig, "format_spell", True)
     task_id = str(uuid.uuid4())
     samples = np.zeros(1600, dtype=np.float32)
 

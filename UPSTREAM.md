@@ -16,7 +16,7 @@ CapsWriter ASR Server 源自上游 [`HaujetZhao/CapsWriter-Offline`](https://git
 
 ## 已删除的离线音频文件解码入口（不再摘取）
 
-本仓已删除四个引擎（`qwen_asr_gguf`、`force_aligner_gguf`、`sensevoice_onnx`、`fun_asr_gguf`）的离线音频文件解码入口：各引擎 `inference/audio.py` 中的 `load_audio*` / 重采样函数与 `transcribe(audio_file)` 文件路径方法，以及生产依赖清单中的 `soundfile`（Linux 版同时移除 `libsndfile1` apt 注释）。生产链路统一经 `ffmpeg` 子进程解码后以内存 `ndarray` 进入推理（保留各引擎 `decode_stream` / `recognize` / `asr` / `align` 内存入口，及 `sensevoice_onnx` 的 `NumPyMelExtractor`）。上游仅涉及上述已删除文件的提交不再摘取。
+本仓已删除四个引擎（`qwen_asr_gguf`、`force_aligner_gguf`、`sensevoice_onnx`、`fun_asr_gguf`）的离线音频文件解码入口：各引擎 `inference/audio.py` 中的 `load_audio*` / 重采样函数与 `transcribe(audio_file)` 文件路径方法，以及生产依赖清单中的 `soundfile`（Linux 版同时移除 `libsndfile1` apt 注释）。生产链路统一经 `ffmpeg` 子进程解码后以内存 `ndarray` 进入推理；上游仅涉及上述已删除文件的提交不再摘取。手写 ONNX SenseVoice 引擎后来整体移除，由 `sensevoice_sherpa` 替代。
 
 ## llama.cpp 动态库版本
 

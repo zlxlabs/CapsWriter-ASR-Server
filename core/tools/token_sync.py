@@ -1,21 +1,18 @@
 # coding: utf-8
 """
-将格式化后的文本中的标点/热词/ITN 同步回 token 序列
+将格式化引入的文本差异同步回 token 序列。
 
-格式化器（PuncModel + ITN + HotwordReplace）会在 text 中插入标点、改写内容和
-替换热词，但 tokens 列表从未更新，导致 JSON 导出的 tokens 缺标点/不正确。
-
-本模块通过 SequenceMatcher 对比格式化前后的文本差异，
-将差异注入 token 序列，同时处理 ITN、热词替换等场景。
+通过 SequenceMatcher 对比格式化前后的文本，将外置标点、空格等改动
+同步回 token 与时间戳，以便下游直接消费对应的文本和时间。
 
 升级说明（v2）：
 - expand + merge 策略：先将多字符 token 展开为单字符，再执行 SequenceMatcher 对齐，
   避免多字符 token 被局部修改时丢字符（如 "cloud" → "Claude" 中 "l" 被跳过的问题）。
-- _handle_insert 不再只保留标点：所有插入文本（热词、标点等）都用 _tokenize_replacement
+- _handle_insert 不再只保留标点：所有插入文本都用 _tokenize_replacement
   切分后完整保留。
 
 契约：输入 tokens 与 timestamps 必须一一对应；本模块不得通过 zip 截断不等长 raw
-数组。最终文件结果由 pipeline 收尾阶段继续校验拼接正文。
+数组。最终文件结果由 ReorderMerger 收尾阶段继续校验拼接正文。
 """
 
 import difflib
@@ -77,7 +74,7 @@ def sync_tokens_from_text(
     用 SequenceMatcher 对比 ``raw_text``（tokens 拼接）和 ``formatted_text``：
     - 'equal': 输出对应的原始 token（不重复）
     - 'insert': 用 _tokenize_replacement 切分并插入（不限于标点）
-    - 'replace': 找出被替换的原始 token，用格式化后的新文本替换（ITN / 热词兼容）
+    - 'replace': 找出被替换的原始 token，用格式化后的新文本替换
     - 'delete': 跳过被删除的原始 token
 
     升级策略：先展开多字符 token 为单字符（expand），使 SequenceMatcher 的
@@ -87,7 +84,7 @@ def sync_tokens_from_text(
     Args:
         raw_tokens: 原始 token 列表
         raw_timestamps: 对应的时间戳列表
-        formatted_text: 格式化后的文本（含标点 / ITN / 热词）
+        formatted_text: 格式化后的文本
 
     Returns:
         (new_tokens, new_timestamps) 同步后的 token 序列
@@ -194,7 +191,7 @@ def _handle_replace(raw_tokens, raw_timestamps, char_to_tok,
     """
     'replace' — 找出被替换的原始 token，替换为新文本
 
-    ITN 会把 "二" → "2"、"三百" → "300"，跨 token 边界的替换也支持。
+    支持跨 token 边界的替换，也支持将多字 token 的一部分替换为不同长度的文本。
     新文本按字符类型（CJK / ASCII alnum / 其他）自动切分为 token，
     时间戳取被替换的第一个原始 token。
     """

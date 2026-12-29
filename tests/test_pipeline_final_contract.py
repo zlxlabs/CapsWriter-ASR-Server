@@ -79,40 +79,29 @@ class _Stream:
         self.samples = samples
 
 
-class _IdentityFormatter:
-    def format(self, text):
-        return text
-
-
-class _CountingFormatter:
-    """记录 format 调用入参的桩，用于断言最终收尾的标点推理调用次数。"""
+class _CountingPunctuation:
+    """记录真实 TextFormatter 传给外置标点的正文。"""
 
     def __init__(self):
         self.calls = []
 
-    def format(self, text):
+    def punctuate(self, text):
         self.calls.append(text)
         return f"{text}。" if text else text
 
 
 @pytest.fixture(autouse=True)
 def disable_optional_text_rewrites(monkeypatch):
-    monkeypatch.setattr(ServerConfig, "format_num", False)
     monkeypatch.setattr(ServerConfig, "format_spell", False)
 
 
-def _pipeline(recognizer, *, state=None, aligner=None, formatter=None):
+def _pipeline(recognizer, *, state=None, aligner=None, punc_model=None):
     pipeline = TaskPipeline(
         recognizer,
         aligner=aligner,
         state=state or WorkerState(),
     )
-    if formatter is not None:
-        pipeline.formatter = formatter
-    else:
-        pipeline.formatter = _IdentityFormatter()
-    pipeline._test_merger = ReorderMerger()
-    pipeline._test_merger._formatter = pipeline.formatter
+    pipeline._test_merger = ReorderMerger(punc_model)
     return pipeline
 
 
@@ -129,16 +118,8 @@ def _run(pipeline, task):
 def test_short_final_file_uses_existing_session_finalizer_without_inference():
     recognizer = _Recognizer("一二", ["一", "二"], [0.1, 0.2])
 
-    class AddPunctuation:
-        def format(self, text):
-            return f"{text}。" if text else text
-
     state = WorkerState()
-    pipeline = _pipeline(
-        recognizer,
-        state=state,
-        formatter=AddPunctuation(),
-    )
+    pipeline = _pipeline(recognizer, state=state, punc_model=_CountingPunctuation())
 
     _run(pipeline, _task("short", samples=1600, is_final=False))
     result = _run(pipeline, _task("short", samples=1599, is_final=True, seq_no=1))
@@ -193,7 +174,6 @@ def test_zero_overlap_file_keeps_both_segment_results(second_phrase):
     recognizer = _Recognizer("继续", list("继续"), [0.0, 4.95])
     pipeline = TaskPipeline(recognizer)
     pipeline._test_merger = ReorderMerger()
-    pipeline._test_merger._formatter.format = lambda text: text
     for segment, phrase, last_timestamp in zip(
         segments, ("继续", second_phrase), (4.95, 0.04), strict=True,
     ):
@@ -341,6 +321,7 @@ def test_mic_short_tail_and_nonfinal_keep_existing_boundaries():
 
 def test_mic_native_tokens_are_not_rejected_by_file_join_check(monkeypatch):
     recognizer = _Recognizer("hello world", ["hello", "world"], [0.0, 0.05])
+    monkeypatch.setattr(ServerConfig, "format_spell", True)
     monkeypatch.setattr(
         reorder_merger_module,
         "sync_tokens_from_text",
@@ -366,6 +347,7 @@ def test_pipeline_rejects_native_mismatched_raw_arrays_before_merge():
 
 def test_pipeline_rejects_final_sync_that_does_not_match_text_accu(monkeypatch):
     recognizer = _Recognizer("正文", ["正", "文"], [0.1, 0.2])
+    monkeypatch.setattr(ServerConfig, "format_spell", True)
     monkeypatch.setattr(
         reorder_merger_module,
         "sync_tokens_from_text",
@@ -391,14 +373,14 @@ def test_final_formats_text_once_when_equal_to_text_accu():
     # text 与 text_accu 相等时只跑一次 formatter.format，避免双倍标点开销
     recognizer = _Recognizer("一二", ["一", "二"], [0.1, 0.2])
     state = WorkerState()
-    formatter = _CountingFormatter()
-    pipeline = _pipeline(recognizer, state=state, formatter=formatter)
+    punc_model = _CountingPunctuation()
+    pipeline = _pipeline(recognizer, state=state, punc_model=punc_model)
 
     _run(pipeline, _task("once", samples=1600, is_final=False))
     result = _run(pipeline, _task("once", samples=1599, is_final=True, seq_no=1))
 
     assert recognizer.calls == 1
-    assert formatter.calls == ["一二"]
+    assert punc_model.calls == ["一二"]
     assert result.text == result.text_accu == "一二。"
     assert "".join(result.tokens) == result.text_accu
 
@@ -406,10 +388,10 @@ def test_final_formats_text_once_when_equal_to_text_accu():
 def test_final_formats_text_and_accu_separately_when_different():
     # 二者不同时仍各跑一次，保持完全一致的独立语义（防护既有行为不回退）
     recognizer = _Recognizer("普通回显", ["字幕"], [0.37])
-    formatter = _CountingFormatter()
-    result = _run(_pipeline(recognizer, formatter=formatter), _task("twice"))
+    punc_model = _CountingPunctuation()
+    result = _run(_pipeline(recognizer, punc_model=punc_model), _task("twice"))
 
-    assert formatter.calls == ["普通回显", "字幕"]
+    assert punc_model.calls == ["普通回显", "字幕"]
     assert result.text == "普通回显。"
     assert result.text_accu == "字幕。"
     assert "".join(result.tokens) == result.text_accu

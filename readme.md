@@ -23,7 +23,6 @@
 `CW_MODEL_TYPE` 可选：
 
 - `paraformer`
-- `sensevoice`
 - `sensevoice_sherpa`（高速多语种 int8）
 - `fun_asr_nano`
 - `qwen_asr`（GGUF）

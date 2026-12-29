@@ -825,7 +825,6 @@ class _CharAligner:
 
 
 def test_pipeline_batch_keeps_token_timestamp_contract(vllm_server, monkeypatch):
-    monkeypatch.setattr(ServerConfig, "format_num", False)
     monkeypatch.setattr(ServerConfig, "format_spell", False)
     monkeypatch.setattr(ServerConfig, "gpu_boost_enabled", False)
     vllm_server.texts = {0: "你好世界"}

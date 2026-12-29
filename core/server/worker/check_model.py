@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from config_server import ServerConfig as Config
-from config_server import ModelPaths, ModelDownloadLinks
+from config_server import ModelPaths, ModelDownloadLinks, _env_bool
 from core.server.state import console
 from . import logger
 
@@ -24,6 +24,9 @@ def check_model() -> None:
     Raises:
         SystemExit: 当模型类型不支持或模型文件缺失时退出
     """
+    if _env_bool('CW_FORMAT_NUM'):
+        logger.warning('CW_FORMAT_NUM 已忽略：服务端中文数字转换 (ITN) 已移除，请删除此环境变量。')
+
     model_type = Config.model_type.lower()
     logger.debug(f"检查模型文件, 类型: {model_type}")
 
@@ -35,13 +38,6 @@ def check_model() -> None:
             ModelPaths.fun_asr_nano_gguf_ctc,
             ModelPaths.fun_asr_nano_gguf_llm_decode,
             ModelPaths.fun_asr_nano_gguf_token,
-        ]
-    elif model_type == 'sensevoice':
-        model_dir = ModelPaths.sensevoice_dir
-        required_files = [
-            ModelPaths.sensevoice_encoder,
-            ModelPaths.sensevoice_decoder,
-            ModelPaths.sensevoice_tokenizer,
         ]
     elif model_type == 'paraformer':
         # 路径以 ParaformerArgs 为准（CW_PARAFORMER_MODEL/TOKENS 可覆盖），
@@ -111,7 +107,6 @@ def check_model() -> None:
 
     请在 config_server.py 中将 ServerConfig.model_type（或环境变量 CW_MODEL_TYPE）设置为：
     - 'fun_asr_nano'
-    - 'sensevoice'
     - 'paraformer'
     - 'sensevoice_sherpa'
     - 'qwen_asr'

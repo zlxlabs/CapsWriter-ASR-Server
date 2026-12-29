@@ -1,12 +1,12 @@
 # coding: utf-8
-"""标点 / ITN 失败必须上抛，任务以 inference_failed 结束，不以成功结果交付。
+"""标点或空格处理失败必须上抛，任务以 inference_failed 结束，不以成功结果交付。
 
 卡 3 之后职责拆分：worker 只做无状态单段推理（回传 SegmentResult，不做任何
-最终格式化）；标点、ITN、token 回写与文件契约校验全部在父进程 ReorderMerger
+最终格式化）；可选格式化、token 回写与文件契约校验在父进程 ReorderMerger
 的有界执行器（max_workers=1）上收尾。因此：
   * worker 内推理/对齐失败 → 带 error_code 的错误 SegmentResult（真实 spawn
     子进程验证，test_aligner_failfast 复用同一助手）；
-  * 标点/ITN/收尾失败 → 父进程 ReorderMerger 封口任务，发布唯一错误 Result。
+  * 格式化或收尾失败 → 父进程 ReorderMerger 封口任务，发布唯一错误 Result。
 """
 import multiprocessing
 import sys
@@ -90,7 +90,6 @@ class _Stream:
 
 def _emit_final(queue_out, task, setup, args):
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(ServerConfig, "format_num", False)
         patch.setattr(ServerConfig, "format_spell", False)
         patch.setattr(ServerConfig, "gpu_boost_enabled", False)
         calls = []
@@ -199,10 +198,8 @@ async def test_punctuation_failure_fails_task_with_inference_failed(monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode, text", [("empty", ""), ("absent", "明天见"), ("unloaded", "明天见")])
-async def test_punctuation_not_applicable_preserves_text(mode, text, monkeypatch):
+async def test_punctuation_not_applicable_preserves_text(mode, text):
     calls = []
-    monkeypatch.setattr(ServerConfig, "format_num", False)
-    monkeypatch.setattr(ServerConfig, "format_spell", False)
     with pytest.MonkeyPatch.context() as patch:
         punc = _punc_setup(patch, calls, mode)[1]
     results = await _ingest_one(
@@ -222,20 +219,17 @@ async def test_punctuation_not_applicable_preserves_text(mode, text, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_itn_failure_fails_task_with_inference_failed(monkeypatch):
+async def test_spacing_failure_fails_task_with_inference_failed(monkeypatch):
     def boom(text):
-        raise RuntimeError("synthetic ITN failure")
+        raise RuntimeError("synthetic spacing failure")
 
-    monkeypatch.setattr(ServerConfig, "format_num", True)
-    monkeypatch.setattr(ServerConfig, "format_spell", False)
-    monkeypatch.setattr(
-        "core.server.formatter.text_formatter.chinese_to_num", boom
-    )
+    monkeypatch.setattr(ServerConfig, "format_spell", True)
+    monkeypatch.setattr("core.server.formatter.text_formatter.adjust_space", boom)
     results = await _ingest_one(punc=None, segment=_final_segment())
     assert len(results) == 1
     error = results[0]
     assert error.error_code == "inference_failed"
-    assert "synthetic ITN failure" in error.error_message
+    assert "synthetic spacing failure" in error.error_message
     assert error.is_final is False
     assert error.text == ""
 
@@ -243,8 +237,8 @@ async def test_itn_failure_fails_task_with_inference_failed(monkeypatch):
 @pytest.mark.asyncio
 async def test_final_sync_mismatch_fails_file_task_without_successful_final(monkeypatch):
     """文件契约失败（token 拼接 != text_accu）封口任务，绝不发布成功 final。"""
-    monkeypatch.setattr(ServerConfig, "format_num", False)
-    monkeypatch.setattr(ServerConfig, "format_spell", False)
+    monkeypatch.setattr(ServerConfig, "format_spell", True)
+
     from core.server import reorder_merger as reorder_merger_module
 
     monkeypatch.setattr(

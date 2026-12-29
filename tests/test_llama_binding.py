@@ -44,7 +44,6 @@ def _stub_inference_dependencies(monkeypatch):
             "ForcedAlignItem", "ForcedAlignResult", "DecodeResult",
             "AlignerConfig", "ASREngineConfig", "TranscribeResult",
         ),
-        "chinese_itn": ("chinese_to_num",),
         "exporters": (),
     }
     for package_name in ENGINE_PACKAGES:

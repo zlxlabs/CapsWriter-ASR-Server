@@ -42,12 +42,6 @@ from core.server.worker.process_manager import _earliest_submission
 KEY = make_task_key("ws", "task-1", "socket-1")
 
 
-@pytest.fixture(autouse=True)
-def _plain_formatting(monkeypatch):
-    monkeypatch.setattr(ServerConfig, "format_num", False)
-    monkeypatch.setattr(ServerConfig, "format_spell", False)
-
-
 def _segment(
     seq_no: int,
     *,
@@ -93,6 +87,52 @@ async def test_unmatched_english_handoff_keeps_text_and_token_contract():
         merger.close()
     assert final.text == final.text_accu == "end and"
     assert final.tokens == ["end ", "and"]
+    assert len(final.tokens) == len(final.timestamps)
+    assert "".join(final.tokens) == final.text_accu
+
+
+@pytest.mark.asyncio
+async def test_default_file_final_preserves_tokens_without_rewriting(monkeypatch):
+    assert ServerConfig.format_spell is False
+
+    def unexpected(*args):
+        pytest.fail("Default file finalization must not format text or resync tokens")
+
+    merger = ReorderMerger()
+    monkeypatch.setattr(merger._formatter, "format", unexpected)
+    monkeypatch.setattr(reorder_merger_module, "sync_tokens_from_text", unexpected)
+    try:
+        first = _segment(0, text="回显", tokens=["甲", "@@"], offset=0.0)
+        last = _segment(1, text="中文Python", tokens=["乙", "Python。"], is_final=True, offset=1.0)
+        first.type = last.type = "file"
+        (partial,) = await merger.ingest(first)
+        (final,) = await merger.ingest(last)
+    finally:
+        merger.close()
+
+    assert not partial.is_final
+    assert final.is_final and not final.error_code
+    assert final.text == "回显中文Python"
+    assert final.tokens == ["甲", "@@", "乙", "Python。"]
+    assert final.timestamps == pytest.approx([0.0, 0.1, 1.0, 1.1])
+    assert len(final.tokens) == len(final.timestamps)
+    assert "".join(final.tokens) == final.text_accu == "甲@@乙Python。"
+
+
+@pytest.mark.asyncio
+async def test_explicit_spacing_resyncs_file_tokens(monkeypatch):
+    monkeypatch.setattr(ServerConfig, "format_spell", True)
+    segment = _segment(0, text="用Python写", tokens=["用", "Python", "写"], is_final=True)
+    segment.type = "file"
+    merger = ReorderMerger()
+    try:
+        (final,) = await merger.ingest(segment)
+    finally:
+        merger.close()
+
+    assert final.is_final and not final.error_code
+    assert final.text == final.text_accu == "用 Python 写"
+    assert final.tokens == ["用", " ", "Python", " ", "写"]
     assert len(final.tokens) == len(final.timestamps)
     assert "".join(final.tokens) == final.text_accu
 

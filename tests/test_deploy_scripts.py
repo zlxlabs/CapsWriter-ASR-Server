@@ -267,6 +267,10 @@ def test_bash_syntax_and_powershell_contract():
     )
     assert "-m venv" not in content
     assert ".venv" not in content
+    allowed_models = re.search(r"\$ModelType -notin @\(([^)]+)\)", content)
+    assert allowed_models is not None
+    assert "'sensevoice_sherpa'" in allowed_models[1]
+    assert "'sensevoice'" not in allowed_models[1]
     for llama_contract in (
         "llama_build_info.py", "LLAMA_BUILD", "ggml.dll", "ggml-base.dll",
         "llama.dll", "llama-$llamaBuild-bin-win-vulkan-x64.zip", "cat-file -e",
@@ -285,6 +289,35 @@ def test_bash_syntax_and_powershell_contract():
              f"$null = [scriptblock]::Create((Get-Content -Raw '{powershell_script}'))"],
             check=True, capture_output=True, text=True,
         )
+
+
+@pytest.mark.parametrize("platform", ["Linux", "Darwin"])
+def test_update_migrates_sensevoice_model_route(deployment_clone, tmp_path, platform):
+    bin_dir = prepare_fake_tools(tmp_path)
+    git_sha = run_git("-C", deployment_clone, "rev-parse", "--short", "main").stdout.strip()
+    env = update_environment(tmp_path, bin_dir, 6016)
+    env["DEPLOY_TEST_UNAME"] = platform
+    env["CW_MODEL_TYPE"] = "sensevoice"
+
+    rejected = run_update(deployment_clone, env)
+    assert rejected.returncode == 2
+    assert "不支持的 CW_MODEL_TYPE: sensevoice" in rejected.stderr
+    assert not (tmp_path / "python-argv.log").exists()
+    assert not (tmp_path / "pm2-argv.log").exists()
+
+    env["CW_MODEL_TYPE"] = "sensevoice_sherpa"
+    installer = "linux" if platform == "Linux" else "macos"
+    calls = install_fake_curl(tmp_path, bin_dir, env)
+    env["DEPLOY_TEST_CURL_RESPONSES"] = json.dumps([[200, {
+        "status": "ok", "git_sha": git_sha, "model": "sensevoice_sherpa", "worker_alive": True,
+    }]])
+    accepted = run_update(deployment_clone, env)
+    assert accepted.returncode == 0, accepted.stderr
+    assert calls.exists()
+    assert (tmp_path / "python-argv.log").read_text(encoding="utf-8").splitlines() == [
+        "-m", "pip", "install", "-r", f"requirements-server-{installer}.txt",
+    ]
+    assert (tmp_path / "pm2-model.log").read_text(encoding="utf-8").strip() == "sensevoice_sherpa"
 
 
 def test_update_script_polls_health_until_sha_matches_or_times_out(deployment_clone, tmp_path):

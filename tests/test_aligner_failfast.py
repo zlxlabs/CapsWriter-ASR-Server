@@ -154,7 +154,6 @@ class _FakeRecognizer:
 
 def _run_pipeline(monkeypatch, task_type, aligner, capabilities=None):
     monkeypatch.setattr(pipeline_module.Config, "gpu_boost_enabled", False)
-    monkeypatch.setattr(pipeline_module.Config, "format_num", False)
     monkeypatch.setattr(pipeline_module.Config, "format_spell", False)
 
     def decode_audio(task):
