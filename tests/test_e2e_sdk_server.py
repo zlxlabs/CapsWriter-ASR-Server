@@ -61,6 +61,7 @@ async def test_real_sdk_transcribes_90_seconds_with_all_encodings_and_proxy(
     monkeypatch.setattr(ws_recv, "_verify_samples_total", check_exact)
     audio_path = tmp_path / "ninety-seconds.wav"
     samples = np.random.default_rng(249).integers(-1000, 1000, size=90 * 16000, dtype=np.int16)
+    samples[:16000] = 0  # The fake engine derives the start offset from the first sample.
     sf.write(audio_path, samples, 16000)
     backend = await ManagedFakeServerHarness.start(options={"supports_timestamps": True})
     try:

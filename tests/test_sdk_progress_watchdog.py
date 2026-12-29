@@ -220,6 +220,7 @@ class FakeRemoteServer:
                 remote.task_id = frame["task_id"]
                 if self.final_after_frames is not None and len(remote.frames) >= self.final_after_frames:
                     remote.read_gate.clear()
+                    writer.transport.pause_reading()
                     if self.before_early_final is not None:
                         await self.before_early_final()
                     await self._finish(writer)
@@ -862,8 +863,15 @@ class _CloseObserver:
 
     async def wait_for_backpressure(self):
         async with asyncio.timeout(10):
-            while not (self.send_pending and self.ws.paused):
-                await asyncio.sleep(0.01)
+            previous = 0
+            while True:
+                size = self.ws.transport.get_write_buffer_size() if self.send_pending and self.ws.paused else 0
+                # A transient pause while the kernel still accepts bytes does not
+                # exercise close on a genuinely blocked write buffer.
+                if size and size == previous:
+                    return
+                previous = size
+                await asyncio.sleep(0.1)
 
     def connect(self, url, **kwargs):
         original = self._original
