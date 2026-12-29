@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from core.server.http_store import HttpStore, HttpStoreError
-from core.server.state import count_active_tasks
+from core.server.state import count_active_tasks, ensure_server_runtime
 
 needs_aiohttp = pytest.mark.skipif(
     importlib.util.find_spec("aiohttp") is None,
@@ -27,6 +27,7 @@ class _StubApp:
     def __init__(self, loop):
         self.loop = loop
         self.state = SimpleNamespace(tasks={})
+        ensure_server_runtime(self.state)
 
 
 @contextlib.asynccontextmanager

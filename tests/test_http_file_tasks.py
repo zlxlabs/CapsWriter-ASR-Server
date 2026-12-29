@@ -33,7 +33,6 @@ from core.server.connection.ws_recv import ws_recv  # noqa: E402
 from core.server.http_server import HttpServer  # noqa: E402
 from core.server.http_store import HttpStoreError  # noqa: E402
 from core.server.state import (  # noqa: E402
-    CounterUnavailable,
     ServerState,
     begin_task,
     count_active_tasks,
@@ -45,7 +44,7 @@ pytest.importorskip("aiohttp", reason="未安装 aiohttp==3.14.3；HTTP 入口�
 
 
 class _StubApp:
-    """HttpServer 只用到 app.loop 与 app.state（共享预算计数），这里给出真实引用。"""
+    """Minimal application for tests of the HTTP listener without a runner."""
 
     def __init__(self, loop):
         self.loop = loop
@@ -416,78 +415,60 @@ async def test_http_binary_payload_survives_append_recovery_and_commit_replay(tm
 
 
 @pytest.mark.asyncio
-async def test_http_admission_shares_ws_budget(tmp_path):
-    """R7：HTTP 准入与 WS 共用 max_tasks=8 的共享总量，且恒定预留 2 个名额给 WS。
-
-    HTTP 最多只能把共享总量用到 max_tasks - WS_RESERVED_SLOTS（默认 6）：因此
-    5 个 WS 时 HTTP 仍被受理，第 6 个 WS 一出现 HTTP 名额就满，commit 必须
-    429 too_many_jobs（沿用既有口径，不发明新错误码）且不留 Job 行。
-    """
+async def test_http_admission_ignores_ws_occupancy(tmp_path):
+    """Additional WS tasks don't reduce the SQLite budget."""
     from core.server.state import TaskLifecycle
 
     source = _source(tmp_path)
     async with running_server(tmp_path, inference=True) as (server, base_url):
         tasks = server._app.state.tasks
-        # 5 个 WS 活动任务：HTTP 侧仍有 6 - 5 = 1 个名额，必须被受理
         for index in range(5):
             tasks[make_task_key("ws", f"ws-task-{index}", f"socket-{index}")] = (
                 TaskLifecycle()
             )
-        recovery = tmp_path / "resume5.json"
-        handle = await submit_file_http(
-            source, base_url, resume_path=recovery, chunk_bytes=1024
+        first = await submit_file_http(
+            source, base_url, resume_path=tmp_path / "resume5.json", chunk_bytes=1024
         )
-        assert handle.job_id, "5 个 WS + 0 个 HTTP 时 HTTP 名额未满，commit 必须受理"
-
-        # 第 6 个 WS 出现：共享总量 6 = HTTP 名额上限，再收 HTTP 就会挤掉 WS 预留名额
         tasks[make_task_key("ws", "ws-task-5", "socket-5")] = TaskLifecycle()
-        error = await _expect_error(
-            submit_file_http(source, base_url, resume_path=tmp_path / "resume6.json", chunk_bytes=1024),
-            "too_many_jobs",
+        second = await submit_file_http(
+            source, base_url, resume_path=tmp_path / "resume6.json", chunk_bytes=1024
         )
-        assert error.code == "too_many_jobs"
-        # 被拒的 commit 不留 Job 行（受理失败即不建立任务）
-        assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs")) == 1
+        assert first.job_id != second.job_id
+        assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs WHERE state='QUEUED'")) == 2
 
 
 @pytest.mark.asyncio
-async def test_seven_ws_tasks_still_refuse_http_commit(tmp_path):
-    """既有边界不回退：7 个 WS 活动任务时 HTTP commit 必须被拒（共享上限 8 已无 HTTP 名额）。"""
+async def test_full_ws_execution_still_allows_http_commit(tmp_path):
+    """An HTTP job can enter the persistent queue even with every execution slot occupied."""
     from core.server.state import TaskLifecycle
 
     source = _source(tmp_path)
     async with running_server(tmp_path, inference=True) as (server, base_url):
         tasks = server._app.state.tasks
-        for index in range(7):
+        for index in range(ServerConfig.max_tasks):
             tasks[make_task_key("ws", f"ws-task-{index}", f"socket-{index}")] = (
                 TaskLifecycle()
             )
-        await _expect_error(
-            submit_file_http(source, base_url, resume_path=tmp_path / "resume7.json", chunk_bytes=1024),
-            "too_many_jobs",
+        handle = await submit_file_http(
+            source, base_url, resume_path=tmp_path / "queued.json", chunk_bytes=1024,
         )
-        assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs")) == 0
+        assert handle.state == "QUEUED"
+        assert await count_active_tasks(server._app.state) == ServerConfig.max_tasks
+        assert [row["job_id"] for row in _read_db(server.data_dir, "SELECT job_id FROM jobs")] == [
+            handle.job_id
+        ]
 
 
 @pytest.mark.asyncio
-async def test_shared_budget_counts_http_occupancy(tmp_path):
-    """7 WS + 1 已受理 HTTP（内存运行态记录）= 8 时，第 9 个任务必须被拒。
-
-    活动占用落在 state.tasks 非终态记录上（与唯一判定原语同一口径）；
-    被拒必须是 429 too_many_jobs，且不留下 Job 行。
-    """
-    from core.server.state import TaskLifecycle
-
+async def test_http_budget_counts_queued_and_running(tmp_path):
+    """Both persisted states count toward the HTTP budget, even without executing WS tasks."""
     source = _source(tmp_path)
-    recovery = tmp_path / "resume9.json"
+    recovery = tmp_path / "overflow.json"
     async with running_server(tmp_path, inference=True) as (server, base_url):
-        tasks = server._app.state.tasks
-        for index in range(7):
-            tasks[make_task_key("ws", f"ws-task-{index}", f"socket-{index}")] = (
-                TaskLifecycle()
-            )
-        # 已受理 HTTP 的运行态记录：与 WS 一样占共享预算
-        tasks[make_task_key("http", "occupied-http-job")] = TaskLifecycle()
+        handles = await _submit_queued_jobs(tmp_path, base_url, HTTP_BUDGET, "full")
+        assert await server._worker.run(server._store.mark_running, handles[0].job_id)
+        rows = _read_db(server.data_dir, "SELECT state FROM jobs")
+        assert sorted(row["state"] for row in rows) == ["QUEUED"] * (HTTP_BUDGET - 1) + ["RUNNING"]
         error = await _expect_error(
             submit_file_http(source, base_url, resume_path=recovery, chunk_bytes=1024),
             "too_many_jobs",
@@ -503,7 +484,7 @@ async def test_shared_budget_counts_http_occupancy(tmp_path):
             )
         assert commit.status_code == 429, commit.text
         assert commit.json()["code"] == "too_many_jobs"
-        assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs")) == 0
+        assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs")) == HTTP_BUDGET
 
 
 @pytest.mark.asyncio
@@ -1262,24 +1243,22 @@ async def test_slow_chunks_succeed_when_each_gap_is_below_idle(tmp_path, monkeyp
 
 
 # --------------------------------------------------------------------------
-# R7 共享上限：跨 SQLite（排队中的 HTTP Job）与内存 state.tasks 的同一个总量
+# Independent persistence and execution budgets.
 # --------------------------------------------------------------------------
 
-HTTP_BUDGET = ServerConfig.max_tasks - 2  # R7 规格（design.md）：固定为 WS 预留 2 个名额
+HTTP_BUDGET = ServerConfig.max_tasks - 2
 
 
-def test_ws_reserved_slots_constant_matches_spec():
-    """R7 规格把「为 WS 预留 2 个名额」钉在文档上；实现里的常量不得偏离它。"""
-    import core.server.state as state_module
+def test_http_persistence_budget_keeps_configured_limit():
+    from core.server.state import http_job_budget
 
-    assert getattr(state_module, "WS_RESERVED_SLOTS", None) == 2, (
-        "core/server/state.py 必须提供模块级常量 WS_RESERVED_SLOTS = 2（design.md R7 行）"
-    )
+    assert http_job_budget(8) == 6
+    assert http_job_budget(4) == 2
 
 
 @asynccontextmanager
 async def running_server_with_ws(tmp_path: Path, inference: bool = True):
-    """真实 HTTP listener + 真实 ws_recv，共用同一份 state（即跨存储计量的两端）。
+    """真实 HTTP listener + 真实 ws_recv，排队和执行在同一服务进程。
 
     不挂 file runner：commit 之后 Job 永远停在 QUEUED，于是 DB 里有行、内存
     state.tasks 里没有记录——这正是被测的「排队中 HTTP」形态。
@@ -1353,12 +1332,8 @@ async def _submit_queued_jobs(tmp_path: Path, base_url: str, count: int, tag: st
 
 
 @pytest.mark.asyncio
-async def test_queued_http_counts_against_shared_budget(tmp_path):
-    """排队中的 HTTP Job 只存在于 SQLite，也必须计入共享总量并把 HTTP 推到上限。
-
-    判据直接表达不变式：内存侧全空（证明计数不可能来自内存），6 个真实 QUEUED 行
-    之后，第 7 个 commit 必须是 429 too_many_jobs 且不留下 Job 行。
-    """
+async def test_queued_http_counts_against_persistence_budget(tmp_path):
+    """A full queued-only database rejects another commit and inserts no job."""
     async with running_server(tmp_path, inference=True) as (server, base_url):
         state = server._app.state
         assert state.tasks == {}, "未挂 runner 时内存里不应有 HTTP 运行态记录"
@@ -1379,8 +1354,8 @@ async def test_queued_http_counts_against_shared_budget(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ws_reserved_slots_enforced(tmp_path):
-    """0 WS + 6 个排队 HTTP：第 7 个 HTTP 被拒，但 WS 预留的 2 个名额仍能进 2 个任务。"""
+async def test_full_http_queue_still_allows_ws(tmp_path):
+    """The HTTP queue can reject new jobs while the WS listener still admits work."""
     async with running_server_with_ws(tmp_path) as (server, base_url, ws_url, state):
         await _submit_queued_jobs(tmp_path, base_url, HTTP_BUDGET, "queued")
         assert state.tasks == {}
@@ -1396,29 +1371,27 @@ async def test_ws_reserved_slots_enforced(tmp_path):
         accepted = []
         for index in range(2):
             connection, rejection = await _ws_try_start(ws_url, f"ws-{index}")
-            assert rejection is None, f"WS 预留名额内的第 {index + 1} 个任务被拒：{rejection}"
+            assert rejection is None, rejection
             accepted.append(connection)
-        assert await count_active_tasks(state) == HTTP_BUDGET + 2
+        assert await count_active_tasks(state) == len(accepted)
         for connection in accepted:
             await connection.close()
 
 
 @pytest.mark.asyncio
-async def test_ws_admission_sees_db_queued_http(tmp_path):
-    """6 个排队 HTTP + 2 个 WS = 8（共享上限）后，第 3 个 WS 必须被拒 overloaded。
-
-    若 WS 侧看不见 DB 里排队中的 HTTP，总量只算到 2，第 3 个 WS 会被放行。
-    """
+async def test_ws_admission_ignores_db_queued_http(tmp_path):
+    """With the full HTTP queue, all execution slots are still available to WS."""
     async with running_server_with_ws(tmp_path) as (server, base_url, ws_url, state):
         await _submit_queued_jobs(tmp_path, base_url, HTTP_BUDGET, "queued")
         accepted = []
-        for index in range(2):
-            connection, rejection = await _ws_try_start(ws_url, f"ws-{index}")
+        for index, (connection, rejection) in enumerate(await asyncio.gather(*(
+            _ws_try_start(ws_url, f"ws-{index}") for index in range(ServerConfig.max_tasks)
+        ))):
             assert rejection is None, f"第 {index + 1} 个 WS 必须被受理：{rejection}"
             accepted.append(connection)
 
         connection, rejection = await _ws_try_start(ws_url, "ws-overload")
-        assert rejection is not None, "共享总量已达 8，第 3 个 WS 必须被拒"
+        assert rejection is not None, "执行槽位已满，下一个 WS 必须被拒"
         assert rejection["code"] == "overloaded", rejection
         with pytest.raises(websockets.ConnectionClosed):
             await asyncio.wait_for(connection.recv(), 5)
@@ -1429,14 +1402,8 @@ async def test_ws_admission_sees_db_queued_http(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_no_double_count_of_same_http_job(tmp_path):
-    """同一 HTTP Job 同时在 DB（RUNNING）与内存登记时，共享总量里只数一次。
-
-    这是运行中 HTTP 的常态而非瞬态：``mark_running`` 之后、转入终态之前，
-    该 job_id 两处都在。构造方式照抄 ``HttpFileRunner._run_under_gate`` 的真实
-    顺序（DB 转移 → register_http_job → begin_task），两侧都由生产函数产生。
-    若被数成两次，5 个这样的 Job 会让总量变成 10，第 6 个 commit 就会被误拒。
-    """
+async def test_execution_counts_running_http_but_not_queued_http(tmp_path):
+    """Running HTTP jobs count in memory; a new persisted job doesn't add an execution slot."""
     async with running_server_with_ws(tmp_path) as (server, base_url, _ws_url, state):
         handles = await _submit_queued_jobs(tmp_path, base_url, 5, "running")
         for handle in handles:
@@ -1447,18 +1414,17 @@ async def test_no_double_count_of_same_http_job(tmp_path):
         db_ids = await server._worker.run(server._store.active_job_ids)
         assert len(db_ids) == 5, db_ids
 
-        # 第 6 个 HTTP 仍必须被受理：共享总量是 5，不是 10
         handle = await submit_file_http(
             _source(tmp_path, "sixth.wav"), base_url,
             resume_path=tmp_path / "sixth.json", chunk_bytes=1024,
         )
-        assert handle.job_id
-        assert await count_active_tasks(state) == 6
+        assert handle.state == "QUEUED"
+        assert await count_active_tasks(state) == len(handles)
 
 
 @pytest.mark.asyncio
-async def test_five_ws_plus_queued_http_refuses_http(tmp_path):
-    """5 WS + 1 排队 HTTP = 共享总量 6，已达 HTTP 名额上限，第 2 个 HTTP 必须被拒。"""
+async def test_five_ws_plus_queued_http_still_accepts_http(tmp_path):
+    """WS occupancy does not add to the queued HTTP job's persistence charge."""
     async with running_server_with_ws(tmp_path) as (server, base_url, ws_url, state):
         await _submit_queued_jobs(tmp_path, base_url, 1, "queued")
         accepted = []
@@ -1466,74 +1432,17 @@ async def test_five_ws_plus_queued_http_refuses_http(tmp_path):
             connection, rejection = await _ws_try_start(ws_url, f"ws-{index}")
             assert rejection is None, f"第 {index + 1} 个 WS 必须被受理：{rejection}"
             accepted.append(connection)
-        await _expect_error(
-            submit_file_http(
-                _source(tmp_path, "second.wav"), base_url,
-                resume_path=tmp_path / "second.json", chunk_bytes=1024,
-            ),
-            "too_many_jobs",
+        second = await submit_file_http(
+            _source(tmp_path, "second.wav"), base_url,
+            resume_path=tmp_path / "second.json", chunk_bytes=1024,
         )
-        assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs")) == 1
-        assert await count_active_tasks(state) == 6
+        assert second.state == "QUEUED"
+        assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs WHERE state='QUEUED'")) == 2
+        assert await count_active_tasks(state) == len(accepted)
         for connection in accepted:
             await connection.close()
 
 
-# 服务于 test_concurrent_http_commit_respects_budget、test_concurrent_mixed_admission_respects_shared_total
-class _BarrierCounter:
-    """包一层 DB 计数来源，用**屏障**而不是调度概率制造并发窗口。
-
-    屏障放在**读快照之后**：每个请求先把 DB 的 QUEUED+RUNNING 集合读出来，再进屏障
-    等「本批快照全部到齐（无锁并发）」或「本批全部尝试取准入锁（有锁串行）」即放行。
-
-    * 无锁（并发进入临界区）：本批所有请求都在任何 Job 落库之前读完了快照，于是拿到
-      **同一份空快照**，全部判定通过、随后全部落库 → 静默超限。
-    * 有锁：第 8 个请求一调用 ``admission_lock.acquire()`` 立刻触发放行，行为退化成
-      确定性串行——每个请求都读到自己那一轮的真实快照，无需盲等超时。
-    * 未等到任一条件时直接报错（fail-loud），绝不静默超时放行。
-    """
-
-    def __init__(self, inner, batch: int, timeout: float = 5.0):
-        self._inner = inner
-        self._batch = batch
-        self._timeout = timeout
-        self._arrived = 0
-        self._lock_attempts = 0
-        self._all_here = asyncio.Event()
-        self.snapshots: list = []
-
-    def _note_lock_attempt(self) -> None:
-        self._lock_attempts += 1
-        if self._lock_attempts >= self._batch:
-            self._all_here.set()
-
-    def wrap_lock(self) -> asyncio.Lock:
-        note = self._note_lock_attempt
-
-        class _CountingLock(asyncio.Lock):
-            async def acquire(self):
-                note()
-                return await super().acquire()
-
-        return _CountingLock()
-
-    async def __call__(self):
-        snapshot = set(await self._inner())
-        self.snapshots.append(snapshot)
-        self._arrived += 1
-        if self._arrived >= self._batch:
-            self._all_here.set()
-        try:
-            await asyncio.wait_for(self._all_here.wait(), self._timeout)
-        except asyncio.TimeoutError as exc:
-            raise AssertionError(
-                f"并发准入屏障超时：arrived={self._arrived}/{self._batch}, "
-                f"lock_attempts={self._lock_attempts}/{self._batch}"
-            ) from exc
-        return snapshot
-
-
-# 服务于 test_concurrent_http_commit_respects_budget、test_concurrent_mixed_admission_respects_shared_total
 async def _gather_commits(tmp_path: Path, base_url: str, count: int, tag: str):
     """并发发起 count 个各自独立上传的 commit，返回每个请求是否被受理。"""
     sources = [_source(tmp_path, name=f"{tag}-{index}.wav") for index in range(count)]
@@ -1554,96 +1463,46 @@ async def _gather_commits(tmp_path: Path, base_url: str, count: int, tag: str):
 
 
 @pytest.mark.asyncio
-async def test_concurrent_http_commit_respects_budget(tmp_path):
-    """并发 commit 不破上限：8 个请求同时进来，HTTP 侧最多占 HTTP_BUDGET 个名额。
-
-    关键判据是**原子性**，不是行数：行数还有存储侧事务内兜底守着，即使没有准入锁也
-    可能不超（那是 429，不是越限）。真正区分有锁/无锁的是快照序列——有锁时第 k 个被
-    受理的 commit 必须已经看到前 k-1 个的占用，读到的 DB 快照依次是 0,1,2,…；
-    无锁时所有请求都在任何 Job 落库之前读完快照，于是全部读到 0、全部通过判定、
-    随后一起落库。
-
-    屏障保证「所有请求都在第一次落库之前读完快照」，因此这个差异是构造出来的，
-    不是靠调度概率撞出来的。
-    """
+async def test_concurrent_http_commit_respects_budget(tmp_path, monkeypatch):
+    """Every commit sees the budget inside SQLite's write transaction."""
     async with running_server(tmp_path, inference=True) as (server, base_url):
-        state = server._app.state
-        original_lock = state.admission_lock
-        counter = _BarrierCounter(state.http_active_job_counter, batch=8)
-        state.http_active_job_counter = counter
-        state.admission_lock = counter.wrap_lock()
-        try:
-            accepted = await _gather_commits(tmp_path, base_url, 8, "burst")
-        finally:
-            state.admission_lock = original_lock
-        # 必须在测试自己再调 count_active_tasks 之前取快照（那会多记一条）
-        sizes = sorted(len(snapshot) for snapshot in counter.snapshots)
+        snapshots = []
+        store = server._store
+        check_admission = store._check_job_admission
 
+        def observe_admission():
+            assert store.conn.in_transaction
+            snapshots.append(len(store.active_job_ids()))
+            return check_admission()
+
+        monkeypatch.setattr(store, "_check_job_admission", observe_admission)
+        accepted = await _gather_commits(tmp_path, base_url, 8, "burst")
+        assert accepted.count(True) == HTTP_BUDGET, accepted
+        assert accepted.count(False) == 8 - HTTP_BUDGET, accepted
+        assert snapshots == list(range(HTTP_BUDGET)) + [HTTP_BUDGET] * (8 - HTTP_BUDGET)
         rows = _read_db(
             server.data_dir, "SELECT job_id FROM jobs WHERE state IN ('QUEUED','RUNNING')"
         )
-        assert len(rows) <= HTTP_BUDGET, f"HTTP 占用 {len(rows)} 超过预算 {HTTP_BUDGET}"
-        assert accepted.count(False) >= 1, "8 个并发 commit 必须至少有一个拿到 429"
-        assert len(sizes) == 8, sizes
-        assert accepted.count(True) == HTTP_BUDGET, accepted
-        # 原子性判据：快照取值必须覆盖 0..最终行数，即每一次落库都被下一个请求的
-        # 检查看到（无锁时全部请求读到同一个 0，只有 {0} 一个取值）。
-        assert sorted(set(sizes)) == list(range(len(rows) + 1)), (
-            f"准入不是原子的：快照取值 {sorted(set(sizes))} 覆盖不了最终 {len(rows)} 行落库"
-        )
-        assert await count_active_tasks(state) == HTTP_BUDGET
+        assert len(rows) == HTTP_BUDGET
+        assert await count_active_tasks(server._app.state) == 0
 
 
 @pytest.mark.asyncio
-async def test_concurrent_mixed_admission_respects_shared_total(tmp_path):
-    """3 个 WS 占着名额时，8 个并发 commit 不得把共享总量推过 max_tasks。
-
-    故意让 WS 占 3 个：HTTP 名额上限是 6，于是「存储侧兜底单独守 6」不再够用。
-    无锁时本批请求全部读到 DB 空快照（count=3 < 6 全通过判定），存储侧兜底再放进
-    6 个，共享总量变成 3 + 6 = 9，越过 max_tasks=8；有锁时 3 个请求进得去、
-    其余在共享判定处就被拒为 429（而不是被存储兜底静默降级）。
-    """
-    from core.server.state import TaskLifecycle
-
-    async with running_server_with_ws(tmp_path) as (server, base_url, _ws_url, state):
-        ws_slots = 3
-        for index in range(ws_slots):
-            state.tasks[make_task_key("ws", f"ws-task-{index}", f"socket-{index}")] = (
-                TaskLifecycle()
-            )
-        original_lock = state.admission_lock
-        counter = _BarrierCounter(state.http_active_job_counter, batch=8)
-        state.http_active_job_counter = counter
-        state.admission_lock = counter.wrap_lock()
+async def test_concurrent_mixed_admission_respects_independent_budgets(tmp_path):
+    """Neither active WS tasks nor a held execution lock blocks HTTP queue admission."""
+    async with running_server_with_ws(tmp_path) as (server, base_url, ws_url, state):
+        opened = await asyncio.gather(*(_ws_try_start(ws_url, f"ws-{index}") for index in range(3)))
         try:
-            accepted = await _gather_commits(tmp_path, base_url, 8, "mixed")
+            assert all(rejection is None for _, rejection in opened), opened
+            async with state.admission_lock:
+                assert await count_active_tasks(state) == len(opened)
+                accepted = await asyncio.wait_for(_gather_commits(tmp_path, base_url, 8, "mixed"), 15)
+                assert await count_active_tasks(state) == len(opened)
+            assert accepted.count(True) == HTTP_BUDGET
+            assert accepted.count(False) == 8 - HTTP_BUDGET
+            assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs WHERE state='QUEUED'")) == HTTP_BUDGET
         finally:
-            state.admission_lock = original_lock
-        sizes = sorted(len(snapshot) for snapshot in counter.snapshots)
-
-        http_rows = _read_db(
-            server.data_dir, "SELECT job_id FROM jobs WHERE state IN ('QUEUED','RUNNING')"
-        )
-        assert len(http_rows) <= HTTP_BUDGET, f"HTTP 占用 {len(http_rows)} 超过预算 {HTTP_BUDGET}"
-        assert accepted.count(False) >= 1, "8 个并发 commit 必须至少有一个拿到 429"
-        assert len(sizes) == 8, sizes
-        # 共享总量是本条的主判据：WS 3 + HTTP 最多 6，但只有 WS 3 + HTTP 3 才不越过 8
-        total = await count_active_tasks(state)
-        assert total <= ServerConfig.max_tasks, (
-            f"共享总量 {total} 越过 max_tasks {ServerConfig.max_tasks}"
-            f"（WS {ws_slots} + HTTP {len(http_rows)}）"
-        )
-        # 有锁：共享判定最多放行 HTTP_BUDGET - ws_slots 个，其余当场 429。
-        # 无锁：8 个全过共享判定，多出来的被存储兜底静默降级成 429，这里会是 6。
-        assert accepted.count(True) == HTTP_BUDGET - ws_slots, (
-            f"共享判定放行了 {accepted.count(True)} 个，期望 {HTTP_BUDGET - ws_slots} 个"
-        )
-        # 原子性判据（与 test_concurrent_http_commit_respects_budget 同一口径）：
-        # 快照取值必须覆盖 0..最终行数。无锁时全部请求读到同一个 0，只有 {0}。
-        assert sorted(set(sizes)) == list(range(len(http_rows) + 1)), (
-            f"准入不是原子的：快照取值 {sorted(set(sizes))} 覆盖不了最终 "
-            f"{len(http_rows)} 行落库"
-        )
+            await asyncio.gather(*(connection.close() for connection, _ in opened))
 
 
 async def _raw_commit(base_url: str, resume_path: Path):
@@ -1715,67 +1574,19 @@ async def test_new_commit_still_budget_limited(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_stop_does_not_degrade_count_silently(tmp_path):
-    """停机与准入并发时：必须排空在途临界区，且事后只能显式失败、不得静默只数内存。
-
-    构造（不赌调度概率）：把计数来源换成卡在 ``release`` 上的桩，于是 WS 首帧准入持着
-    ``admission_lock`` 停在计数里；此时发起 ``stop()``。
-
-    * 顺序正确时：stop() 走完 runner.cleanup（``self._runner is None``）后必然卡在
-      取准入锁上——取锁是一个让出点，所以这里一定存在可观测的中间态；此时
-      ``self._worker`` 必须仍在（未拆）。
-    * 顺序错误时（旧形态）：``_runner = None`` 之后紧接着的拆 worker 全程不让出，
-      观察到的必然是「worker 已经没了」，于是断言失败。
-
-    事后必须 fail-loud：``http_active_job_counter`` 不得被置回 None（None 的含义是
-    「HTTP 从未启用」，置回 None 会让停机窗口内的准入退化为只数内存，漏掉仍在
-    SQLite 里排队的 Job，静默突破共享上限）。
-    """
+async def test_http_stop_does_not_block_ws_admission(tmp_path):
+    """Closing HTTP no longer needs the execution lock or disables the WS counter."""
     async with running_server_with_ws(tmp_path) as (server, base_url, ws_url, state):
         await _submit_queued_jobs(tmp_path, base_url, HTTP_BUDGET, "stop")
-        # 停机前的真值：6 个排队 Job 全在 SQLite 里，内存是空的。
-        # 若计数静默退化成只数内存，会算成 0——两者差 6，漏数是实质性的。
-        true_total = await count_active_tasks(state)
-        memory_only = len(state.tasks)
-        assert true_total == HTTP_BUDGET and memory_only == 0
+        assert await count_active_tasks(state) == 0
+        async with state.admission_lock:
+            await asyncio.wait_for(server.stop(), 5)
+            assert server._worker is None
 
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        original = state.http_active_job_counter
-
-        async def blocking_counter():
-            entered.set()
-            await release.wait()          # 停在准入临界区里，持锁不放
-            return await original()
-
-        state.http_active_job_counter = blocking_counter
-        ws_task = asyncio.create_task(_ws_try_start(ws_url, "ws-stop"))
+        connection, rejection = await _ws_try_start(ws_url, "ws-stop")
         try:
-            await asyncio.wait_for(entered.wait(), 10)
-            # 此刻 WS 首帧正在临界区里计数（持锁），尚未被受理也尚未被拒
-            assert len(state.tasks) == 0
-
-            stop_task = asyncio.create_task(server.stop())
-            # 等 stop() 走完 runner.cleanup：此后它必然正卡在准入锁上（见 docstring）
-            await _wait_until(lambda: server._runner is None, "stop() 未走完 runner.cleanup")
-            assert server._worker is not None, (
-                "stop() 在准入临界区未排空时就拆了 I/O worker——在途计数会撞上已关闭的 worker"
-            )
+            assert rejection is None, rejection
+            assert await count_active_tasks(state) == 1
+            assert len(_read_db(server.data_dir, "SELECT job_id FROM jobs WHERE state='QUEUED'")) == HTTP_BUDGET
         finally:
-            # 无论断言成败都放行，否则 handler 会永远卡在 release.wait() 上，
-            # 把真正的失败原因盖成 fixture 收尾的 wait_closed 超时
-            release.set()
-
-        connection, rejection = await asyncio.wait_for(ws_task, 10)
-        assert rejection is None, f"{HTTP_BUDGET} 排队 HTTP + 0 WS 时首个 WS 必须被受理：{rejection}"
-        assert len(state.tasks) == 1, "WS 已被受理，内存里应有一条非终态记录"
-        await asyncio.wait_for(stop_task, 15)
-
-        # 事后只能显式失败，绝不静默退化为纯内存口径
-        assert state.http_active_job_counter is not None, (
-            "停机后不得把计数来源置回 None：None 表示「HTTP 从未启用」，"
-            "置回 None 会让停机窗口内的准入静默只数内存、漏掉排队 Job"
-        )
-        with pytest.raises(CounterUnavailable):
-            await count_active_tasks(state)
-        await connection.close()
+            await connection.close()
