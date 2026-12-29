@@ -93,13 +93,13 @@ async def test_proxy_model_filter_routes_ten_tasks_and_keeps_unfiltered_candidat
 def test_factory_routes_active_engines_and_rejects_retired_onnx():
     from core.server.engines.factory import EngineFactory
 
-    assert EngineFactory._ASR_LOADERS == {
-        "qwen_asr": EngineFactory._load_qwen_asr,
-        "qwen_asr_mlx": EngineFactory._load_qwen_asr_mlx,
-        "qwen_asr_vllm": EngineFactory._load_qwen_asr_vllm,
-        "sensevoice_sherpa": EngineFactory._load_sensevoice_sherpa,
-        "paraformer": EngineFactory._load_paraformer,
-        "fun_asr_nano": EngineFactory._load_fun_asr_nano,
+    assert {model: loader.__name__ for model, loader in EngineFactory._ASR_LOADERS.items()} == {
+        "qwen_asr": "_load_qwen_asr",
+        "qwen_asr_mlx": "_load_qwen_asr_mlx",
+        "qwen_asr_vllm": "_load_qwen_asr_vllm",
+        "sensevoice_sherpa": "_load_sensevoice_sherpa",
+        "paraformer": "_load_paraformer",
+        "fun_asr_nano": "_load_fun_asr_nano",
     }
     with pytest.raises(ValueError, match="sensevoice"):
         EngineFactory.create_asr_engine("sensevoice")
