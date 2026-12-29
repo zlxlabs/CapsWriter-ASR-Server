@@ -30,6 +30,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.test_qwen_asr_vllm_engine import _HealthService
+
 import config_server
 from config_server import ForceAlignerMLXArgs, ServerConfig
 from core.server.engines.base import EngineCapabilities
@@ -739,7 +741,7 @@ def _make_update_script_repo(root):
 
 
 def _make_fake_tools(bin_dir):
-    """fake deploy-python / pm2 / uname；不提供 fake curl（health 轮询按超时快速退出）。"""
+    """fake deploy-python / pm2 / uname；健康检查使用真实本地 HTTP 服务。"""
     deploy_python = bin_dir / "deploy-python"
     deploy_python.write_text(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$UPDATE_TEST_PYTHON_ARGS\"\nexit 0\n",
@@ -765,18 +767,20 @@ def _run_update_script(clone, bin_dir, *, aligner_backend):
         "DEPLOY_PYTHON": str(bin_dir / "deploy-python"),
         "CW_MODEL_TYPE": "qwen_asr_mlx",
         "DEPLOY_PROCESS_NAME": "fake-server",
-        "DEPLOY_PORT": "6017",
         "DEPLOY_HEALTH_TIMEOUT": "1",
         "DEPLOY_HEALTH_INTERVAL": "1",
         "UPDATE_TEST_PYTHON_ARGS": str(clone.parent / "python-args.log"),
         "UPDATE_TEST_PM2_ARGS": str(clone.parent / "pm2-args.log"),
         "CW_ALIGNER_BACKEND": aligner_backend,
     })
-    return subprocess.run(
-        ["bash", str(clone / "deploy" / "update.sh"), "main"],
-        cwd=clone, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
-    )
+    sha = _run_git("rev-parse", "--short", "HEAD", cwd=clone).stdout.strip()
+    with _HealthService({"status": "ok", "git_sha": sha}) as health:
+        env["DEPLOY_PORT"] = str(health.port)
+        return subprocess.run(
+            ["bash", str(clone / "deploy" / "update.sh"), "main"],
+            cwd=clone, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
+        )
 
 
 def test_update_script_aligner_backend_whitespace_handling(tmp_path):
