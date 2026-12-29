@@ -24,6 +24,6 @@ WS 与 HTTP 的共享边界止于有界 PCM 段和有限提交。WS 的 socket �
 
 Proxy 为每个任务选择健康且协议兼容的后端，并保持任务期间的连接关联。路由策略、健康检查和限制见 [ASR 负载均衡代理](../guides/ASR负载均衡代理.md) 与 [proxy 路由设计](designs/proxy-concurrent-routing.md)。
 
-### 模型与热词
+### 模型配置
 
-引擎由 `CW_MODEL_TYPE` 选择，模型路径和后端参数集中在 `config_server.py`。部分模型支持读取根目录的 `hot-server.txt`；可用能力见 [模型支持](../reference/models.md)。
+引擎配置入口为 [`config_server.py`](../../config_server.py)；部署时如何选择引擎及准备模型见[模型支持](../reference/models.md)。
