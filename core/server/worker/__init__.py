@@ -7,6 +7,7 @@
 
 import os
 from multiprocessing import Queue
+from .. import logger
 from core.logger import enable_faulthandler, setup_logger
 from .worker import RecognizerWorker
 
