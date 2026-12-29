@@ -825,7 +825,7 @@ async def test_shutdown_waits_for_inflight_cleanup_io(tmp_path, monkeypatch):
 
 # 真实进程边界探针（tests/fixtures/http_fatal_exit_probe.py）在**自有进程**里跑
 # 生产 CapsWriterServer：真实 SocketManager / HttpServer / HttpFileRunner /
-# multiprocessing 识别子进程 / Manager / ffmpeg / SQLite，只有 ASR 引擎与权重
+# multiprocessing 识别子进程 / ffmpeg / SQLite，只有 ASR 引擎与权重
 # 初始化按卡面 stub。探针与本测试的边界是「一个真实进程的退出与资源回收」，
 # 因此下面所有 PID、cgroup、源字节都取自探针进程与 /proc，不在本进程里推断。
 
@@ -1217,9 +1217,18 @@ def _probe_session(run: "ProbeRun", phase: str | None):
     return asyncio.run(scenario())
 
 
+def _require_single_live_worker(report):
+    pid = report['worker_pid']
+    assert isinstance(pid, int) and pid > 1 and pid != report['app_pid'], report
+    assert report['worker_alive'] is True, report
+    assert report['worker_argv'], report
+    assert report['worker_cgroup'] and report['worker_cgroup'] == report['app_cgroup'], report
+    assert report['child_pids'] == [pid], report
+
+
 @pytest.mark.parametrize("launcher", PROBE_LAUNCHERS)
 def test_fatal_cleanup_exits_process_and_reaps_children(tmp_path, launcher):
-    """运行中 cleanup fatal：进程必须真的非零退出，识别子进程/Manager 必须被回收。
+    """运行中 cleanup fatal：进程必须真的非零退出，识别子进程必须被回收。
 
     红（修复前）：具体 unlink PermissionError 之后 HTTP/WS 监听已关，但主进程与
     识别子进程留在自己 unit 的 cgroup 里不退出，监督看不到退出也就无从重启。
@@ -1239,8 +1248,8 @@ def test_fatal_cleanup_exits_process_and_reaps_children(tmp_path, launcher):
         "fatal 之后进程必须以非零状态真正退出，监督才能触发重启；"
         f"实际 exitcode={code}；探针日志：{run.log_tail()}"
     )
-    # 识别子进程与共享 Manager 必须随进程一起消失（不是被 leave 在后台）
-    leftover = asyncio.run(_wait_gone([pre["worker_pid"], pre["manager_pid"]]))
+    _require_single_live_worker(pre)
+    leftover = asyncio.run(_wait_gone(pre['child_pids']))
     assert leftover == [], f"fatal 之后这些子进程仍然存活：{leftover}"
     assert run.cgroup_pids() == [], (
         f"unit cgroup 里仍残留进程：{run.cgroup_pids()}；探针日志：{run.log_tail()}"
@@ -1308,8 +1317,8 @@ def test_normal_sigterm_still_exits_zero(tmp_path, launcher):
     ready, code = _probe_session(run, "ready")
 
     assert code == 0, f"正常 SIGTERM 必须 0 退出，实际 {code}：{run.log_tail()}"
-    assert ready["worker_pid"] and ready["manager_pid"]
-    leftover = asyncio.run(_wait_gone([ready["worker_pid"], ready["manager_pid"]]))
+    _require_single_live_worker(ready)
+    leftover = asyncio.run(_wait_gone(ready['child_pids']))
     assert leftover == [], f"主动 stop 后这些子进程仍然存活：{leftover}"
     assert all(entry.get("phase") != "post_fatal" for entry in run.reports()), run.reports()
 
@@ -1329,23 +1338,8 @@ def test_http_startup_failure_exits_nonzero_without_hanging_worker(tmp_path, lau
     assert "HTTP 存储初始化失败" in startup_log, (
         f"日志里没有真实装配失败记录：{startup_log}"
     )
-    # Manager 回收契约：必须是「真实建过、活过、然后消失」，不能用 None 恒真蒙混。
-    manager_pid = assembly["manager_pid"]
-    assert isinstance(manager_pid, int) and manager_pid > 1, (
-        f"装配点没拿到共享 Manager 的真实 PID：{assembly}"
-    )
-    assert manager_pid not in {assembly["app_pid"], assembly["worker_pid"]}, (
-        f"Manager PID 与 app/worker 撞号，说明没记到独立进程：{assembly}"
-    )
-    assert assembly["manager_process_created"] is True, assembly
-    assert assembly["manager_process_alive"] is True, (
-        f"装配点 Manager 并没有活着：{assembly}"
-    )
-    assert assembly["manager_argv"], f"装配点 /proc 没读出 Manager 的 argv：{assembly}"
-    assert assembly["manager_cgroup"], (
-        f"装配点 /proc 没读出 Manager 的 cgroup：{assembly}"
-    )
-    leftover = asyncio.run(_wait_gone([manager_pid, assembly["worker_pid"]]))
+    _require_single_live_worker(assembly)
+    leftover = asyncio.run(_wait_gone(assembly['child_pids']))
     assert leftover == [], f"启动失败收尾后这些子进程仍然存活：{leftover}"
     assert run.cgroup_pids() == [], (
         f"unit cgroup 里仍残留进程：{run.cgroup_pids()}"
@@ -1365,7 +1359,8 @@ def test_http_disabled_keeps_default_websocket_lifecycle(tmp_path, launcher):
 
     assert ready["http_server_is_none"], "未提供 CW_HTTP_PORT 时不得装配 HTTP listener"
     assert code == 0, f"HTTP disabled 下 SIGTERM 必须 0 退出，实际 {code}：{run.log_tail()}"
-    leftover = asyncio.run(_wait_gone([ready["worker_pid"], ready["manager_pid"]]))
+    _require_single_live_worker(ready)
+    leftover = asyncio.run(_wait_gone(ready['child_pids']))
     assert leftover == [], f"HTTP disabled 收尾后这些子进程仍然存活：{leftover}"
     assert all(entry.get("phase") != "post_fatal" for entry in run.reports()), run.reports()
 

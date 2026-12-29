@@ -31,7 +31,6 @@ from core.server.engines.base import EngineCapabilities
 from core.server.engines.factory import EngineFactory
 from core.server.engines.interpolate_aligner import InterpolateAligner
 from core.server.schema import Task
-from core.server.state import WorkerState
 from core.server.worker import pipeline as pipeline_module
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -242,10 +241,9 @@ def _make_task(samples=TWO_SECONDS):
 def test_pipeline_fill_segment_contract_with_interpolate_aligner(monkeypatch):
     """_fill_segment 交付契约：len(tokens)==len(timestamps) 且逐字拼接等于原文。"""
     text = "过来，宝贝，过来。"
-    monkeypatch.setattr(pipeline_module.Config, "gpu_boost_enabled", False)
     pipeline = pipeline_module.TaskPipeline(
         recognizer=_FakeRecognizer(text), punc_model=None,
-        aligner=InterpolateAligner(), state=WorkerState(),
+        aligner=InterpolateAligner(),
     )
     segment = pipeline.process_segment(_make_task())
     assert segment.raw_text == text

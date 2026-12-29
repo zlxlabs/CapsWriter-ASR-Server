@@ -40,7 +40,6 @@ from config_server import (
 )
 from core.protocol import AudioMessage
 from core.constants import AudioFormat
-from core.tools.my_status import Status
 from .segmenter import get_cut_finder
 from .audio_decoder import AudioDecodeError, AudioDecoder
 from .. import logger
@@ -48,8 +47,6 @@ from .ws_send import queue_error_and_close
 from ..task_ledger import emit_rejected
 
 
-# 麦克风接收状态指示器
-status_mic = Status('正在接收音频', spinner='point')
 MAX_AUDIO_FRAME_BYTES = 64 * 1024 * 1024
 SAMPLES_TOTAL_TOLERANCE = 16000
 
@@ -277,9 +274,7 @@ async def _feed_compressed(cache, data: bytes) -> bool:
 
 
 async def _submit_final_audio(websocket, msg, cache, app, socket_id: str) -> bool:
-    if msg.source == 'mic':
-        status_mic.stop()
-    else:
+    if msg.source == 'file':
         print(f'音频文件接收完毕，时长 {cache.total_duration:.2f}s')
         logger.info(f"音频文件接收完毕，任务ID: {msg.task_id}, 时长: {cache.total_duration:.2f}s")
 
@@ -335,20 +330,12 @@ def _verify_samples_total(msg, record) -> None:
 
 async def message_handler(websocket, msg: AudioMessage, cache: AudioCache, app) -> bool:
     """按任务编码解码，再交给唯一的缓冲/切段执行者。"""
-    global status_mic
     state = app.state
     queue_in = state.queue_in
     key = make_task_key('ws', msg.task_id, str(websocket.id))
     record = state.tasks[key]
     is_start = not cache.started
     cache.started = True
-
-    if is_start and msg.source == 'mic' and Config.gpu_boost_enabled:
-        queue_in.put(Task(
-            type='cmd', task_id='gpu_boost', data=b'', offset=0, overlap=0,
-            socket_id=key[1], is_final=False, time_start=0, time_submit=0,
-            command='gpu_boost', owner_kind='ws',
-        ))
 
     encoding = msg.encoding or 'f32le'
     if cache.decoder is None:
@@ -373,9 +360,7 @@ async def message_handler(websocket, msg: AudioMessage, cache: AudioCache, app) 
         cache.append(data)
         record.samples_total = cache.byte_count // AudioFormat.BYTES_PER_SAMPLE
         if not msg.is_final:
-            if msg.source == 'mic':
-                status_mic.start()
-            elif is_start:
+            if msg.source == 'file' and is_start:
                 console.print('正在接收音频文件...')
                 logger.info(f"开始接收音频文件，任务ID: {msg.task_id}")
             return await _submit_segments(msg, cache, queue_in, key[1], state)
@@ -390,15 +375,11 @@ async def message_handler(websocket, msg: AudioMessage, cache: AudioCache, app) 
     if not await _feed_compressed(cache, data):
         return False
     if not msg.is_final:
-        if msg.source == 'mic':
-            status_mic.start()
-        elif is_start:
+        if msg.source == 'file' and is_start:
             console.print('正在接收音频文件...')
             logger.info(f"开始接收音频文件，任务ID: {msg.task_id}")
         return True
 
-    if msg.source == 'mic':
-        status_mic.stop()
     finish = asyncio.create_task(cache.decoder.finish())
     try:
         done, _ = await asyncio.wait(
@@ -489,8 +470,6 @@ async def ws_recv(websocket, app) -> None:
 
     处理单个客户端连接，接收音频数据并分发处理。
     """
-    global status_mic
-
     # 登记 socket 到连接池
     state = app.state
     sockets = state.sockets
@@ -733,8 +712,6 @@ async def ws_recv(websocket, app) -> None:
     finally:
         # 清理资源
         await _cancel_audio_cache(cache)
-        status_mic.stop()
-        status_mic.on = False
         sockets.pop(socket_id, None)
         if socket_id in sockets_id:
             sockets_id.remove(socket_id)
@@ -757,8 +734,6 @@ async def ws_recv(websocket, app) -> None:
 
         console.print(f'[bold red]客户端已断开: {remote[0]}:{remote[1]}[/bold red]\n')
 
-        # 注意：session 清理由 TaskHandler 在子进程中定期执行
-        # （通过检查 sockets_id 判断客户端是否已断开）
         logger.debug(f"客户端资源已清理: {socket_id}")
 
 

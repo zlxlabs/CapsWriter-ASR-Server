@@ -8,11 +8,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from config_server import ServerConfig
 from core.server.engines.base import EngineCapabilities
 from core.server.engines.factory import EngineFactory
 from core.server.reorder_merger import ReorderMerger
 from core.server.schema import Task
-from core.server.state import WorkerState
 from core.server.worker.model_loader import ModelLoader
 from core.server.worker import model_loader as model_loader_module
 from core.server.worker import pipeline as pipeline_module
@@ -153,8 +153,7 @@ class _FakeRecognizer:
         pass
 
 def _run_pipeline(monkeypatch, task_type, aligner, capabilities=None):
-    monkeypatch.setattr(pipeline_module.Config, "gpu_boost_enabled", False)
-    monkeypatch.setattr(pipeline_module.Config, "format_spell", False)
+    monkeypatch.setattr(ServerConfig, "format_spell", False)
 
     def decode_audio(task):
         return np.ones(32000, dtype=np.float32), 2.0
@@ -165,7 +164,7 @@ def _run_pipeline(monkeypatch, task_type, aligner, capabilities=None):
         language="chinese",
     )
     pipeline = pipeline_module.TaskPipeline(
-        recognizer=_FakeRecognizer(capabilities), aligner=aligner, state=WorkerState()
+        recognizer=_FakeRecognizer(capabilities), aligner=aligner
     )
     segment = pipeline.process_segment(task)
     merger = ReorderMerger()

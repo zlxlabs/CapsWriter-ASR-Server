@@ -12,8 +12,8 @@ CI 环境没有 mlx / mlx-qwen3-asr，因此本文件用「numpy 支撑的假 ml
    EOS / 重复 / token 预算三种提前停、
    超 chunk_size 在进 GPU 前 fail-fast 且批内不留脏状态、单条 / 空流早退、
    加载后与 cleanup 的 mx.clear_cache。
-4. Worker 侧微批调度：批量 file 段合并成一次 decode_streams、mic / cmd 零等待
-   抢占、凑批窗口被 mic / is_final 立刻打断、整批失败与单段失败的不同语义、
+4. Worker 微批：已派发的 file 段合并成一次 decode_streams，保持 IPC 次序；
+   凑批窗口被 mic / is_final 立刻打断，保留整批与单段失败的不同语义；
    多 Worker 池显式 drain_batch=1 不被覆盖。
 5. 护栏：不具备 decode_streams 的引擎行为与改造前完全一致。
 """
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import multiprocessing
 import queue
 import sys
 import threading
@@ -34,6 +35,7 @@ import pytest
 
 import config_server
 from config_server import ServerConfig
+from core.server.dispatcher import TaskDispatcher
 from core.server.engines.base import EngineCapabilities, RecognitionResult
 from core.server.engines.qwen_asr_mlx.asr_engine import (
     EOS_IDS,
@@ -46,9 +48,8 @@ from core.server.engines.qwen_asr_mlx.asr_engine import (
     _build_step_positions,
 )
 from core.server.schema import SegmentResult, Task
-from core.server.state import WorkerState
 from core.server.worker.pipeline import TaskPipeline
-from core.server.worker.task_handler import TaskBuffer, TaskHandler
+from core.server.worker.task_handler import TaskHandler
 
 AUDIO_TOKEN_ID = 151676
 VOCAB_SIZE = 152064
@@ -880,8 +881,6 @@ def _handler(engine=None, queue_in=None, *, drain_batch=None):
     handler = TaskHandler(
         ListQueue([]) if queue_in is None else queue_in,
         SinkQueue(),
-        ["socket-a"],
-        WorkerState(),
         drain_batch=drain_batch,
     )
     if engine is not None:
@@ -889,70 +888,49 @@ def _handler(engine=None, queue_in=None, *, drain_batch=None):
     return handler
 
 
-# ------------------------------------------------------------ TaskBuffer.pop_batch
+# --------------------------------------------------------------- Batch FIFO
 
 
-def test_pop_batch_returns_mic_immediately_with_files_buffered():
-    """缓冲里已有 5 条 file 时插入 1 条 mic：只弹 mic，其余 file 原地不动。"""
-    buffer = TaskBuffer(WorkerState())
+def test_batch_consumes_head_mic_separately_from_following_files():
+    handler = _handler()
+    handler.buffer.append(_task('m0', 'mic'))
     for i in range(5):
-        buffer.enqueue(_task(f"f{i}", "file"))
-    buffer.enqueue(_task("m0", "mic"))
-
-    assert buffer.has_priority_task() is True
-    batch = buffer.pop_batch(8)
-    assert [t.type for t in batch] == ["mic"]
-    assert batch[0].task_id == "m0"
-    assert buffer.pending_count() == 5
-    assert buffer.has_priority_task() is False
+        handler.buffer.append(_task(f'f{i}', 'file'))
+    batch = handler._take_batch(8)
+    assert [t.type for t in batch] == ['mic']
+    assert batch[0].task_id == 'm0'
+    assert [t.task_id for t in handler.buffer] == [f'f{i}' for i in range(5)]
 
 
-def test_pop_batch_returns_cmd_immediately():
-    buffer = TaskBuffer(WorkerState())
-    buffer.enqueue(_task("f0", "file"))
-    buffer.enqueue(_task("c0", "cmd"))
-    batch = buffer.pop_batch(8)
-    assert [t.task_id for t in batch] == ["c0"]
-    assert buffer.pending_count() == 1
+def test_batch_keeps_parent_dispatch_order():
+    handler = _handler()
+    order = [('A', 0), ('B', 0), ('B', 1), ('A', 1), ('A', 2), ('B', 2)]
+    handler.buffer.extend(_task(task_id, 'file', seq_no=seg) for task_id, seg in order)
+    batch = handler._take_batch(4)
+    assert [(t.task_id, t.seq_no) for t in batch] == order[:4]
+    assert [(t.task_id, t.seq_no) for t in handler.buffer] == order[4:]
 
 
-def test_pop_batch_rotates_file_tasks_fairly():
-    buffer = TaskBuffer(WorkerState())
-    for task_id in ("A", "B"):
-        for seg in range(3):
-            buffer.enqueue(_task(task_id, "file", seq_no=seg))
-
-    batch = buffer.pop_batch(4)
-    assert [(t.task_id, t.seq_no) for t in batch] == [
-        ("A", 0), ("B", 0), ("A", 1), ("B", 1),
-    ]
-    assert buffer.pending_count() == 2
+def test_batch_stops_before_a_priority_head():
+    handler = _handler()
+    handler.buffer.extend([_task('A', 'file'), _task('B', 'mic'), _task('C', 'file')])
+    assert [t.type for t in handler._take_batch(8)] == ['file']
+    assert [t.type for t in handler._take_batch(8)] == ['mic']
+    assert [t.type for t in handler._take_batch(8)] == ['file']
 
 
-def test_pop_batch_stops_before_a_priority_head():
-    """某缓冲的新队首变成 cmd 时本批到此为止，cmd 留给下一轮零等待处理。"""
-    buffer = TaskBuffer(WorkerState())
-    buffer.enqueue(_task("A", "file", seq_no=0))
-    buffer.enqueue(_task("A", "cmd", seq_no=1))
-    batch = buffer.pop_batch(8)
-    assert [t.type for t in batch] == ["file"]
-    assert buffer.has_priority_task() is True
+def test_take_batch_with_empty_fifo_returns_empty_list():
+    handler = _handler()
+    assert handler._take_batch(8) == []
+    assert len(handler.buffer) == 0
 
 
-def test_pop_batch_empty_buffer_returns_empty_list():
-    buffer = TaskBuffer(WorkerState())
-    assert buffer.pop_batch(8) == []
-    assert buffer.has_priority_task() is False
-    assert buffer.has_final_task() is False
-    assert buffer.pending_count() == 0
-
-
-def test_has_final_task_scans_whole_buffer():
-    buffer = TaskBuffer(WorkerState())
-    buffer.enqueue(_task("A", "file", seq_no=0))
-    assert buffer.has_final_task() is False
-    buffer.enqueue(_task("A", "file", seq_no=1, is_final=True))
-    assert buffer.has_final_task() is True
+def test_coalesce_does_not_wait_when_final_is_not_first():
+    handler = _handler(queue_in=TimedQueue([]))
+    handler.buffer.extend([_task('A', 'file'), _task('B', 'file', is_final=True)])
+    started = time.monotonic()
+    assert handler._coalesce_for_batch(8, 500) is True
+    assert time.monotonic() - started < 0.05
 
 
 # ------------------------------------------------------ _coalesce_for_batch
@@ -960,7 +938,7 @@ def test_has_final_task_scans_whole_buffer():
 
 def test_coalesce_skips_wait_when_disabled_or_already_full():
     handler = _handler(BatchFakeEngine(max_batch_size=8, batch_wait_ms=0))
-    handler.buffer.enqueue(_task("A", "file"))
+    handler.buffer.append(_task("A", "file"))
     started = time.monotonic()
     assert handler._coalesce_for_batch(8, 0) is True
     assert handler._coalesce_for_batch(1, 500) is True
@@ -969,13 +947,13 @@ def test_coalesce_skips_wait_when_disabled_or_already_full():
 
 def test_coalesce_does_not_wait_when_priority_or_final_present():
     handler = _handler(BatchFakeEngine(max_batch_size=8, batch_wait_ms=500))
-    handler.buffer.enqueue(_task("m0", "mic"))
+    handler.buffer.append(_task("m0", "mic"))
     started = time.monotonic()
     assert handler._coalesce_for_batch(8, 500) is True
     assert time.monotonic() - started < 0.05
 
     handler2 = _handler(BatchFakeEngine(max_batch_size=8, batch_wait_ms=500))
-    handler2.buffer.enqueue(_task("A", "file", is_final=True))
+    handler2.buffer.append(_task("A", "file", is_final=True))
     started = time.monotonic()
     assert handler2._coalesce_for_batch(8, 500) is True
     assert time.monotonic() - started < 0.05
@@ -987,12 +965,12 @@ def test_coalesce_breaks_immediately_when_mic_arrives():
         BatchFakeEngine(max_batch_size=8, batch_wait_ms=500),
         queue_in=TimedQueue([(0.05, _task("m0", "mic"))]),
     )
-    handler.buffer.enqueue(_task("A", "file"))
+    handler.buffer.append(_task("A", "file"))
     started = time.monotonic()
     assert handler._coalesce_for_batch(8, 500) is True
     elapsed = time.monotonic() - started
     assert elapsed < 0.3, f"mic 到达后未及时中断凑批：{elapsed:.3f}s"
-    assert handler.buffer.has_priority_task() is True
+    assert handler.buffer[-1].type == 'mic'
 
 
 def test_coalesce_breaks_immediately_when_final_segment_arrives():
@@ -1000,12 +978,12 @@ def test_coalesce_breaks_immediately_when_final_segment_arrives():
         BatchFakeEngine(max_batch_size=8, batch_wait_ms=500),
         queue_in=TimedQueue([(0.05, _task("B", "file", is_final=True))]),
     )
-    handler.buffer.enqueue(_task("A", "file"))
+    handler.buffer.append(_task("A", "file"))
     started = time.monotonic()
     assert handler._coalesce_for_batch(8, 500) is True
     elapsed = time.monotonic() - started
     assert elapsed < 0.3, f"is_final 到达后未及时中断凑批：{elapsed:.3f}s"
-    assert handler.buffer.has_final_task() is True
+    assert handler.buffer[-1].is_final is True
 
 
 def test_coalesce_fills_up_to_target_batch():
@@ -1017,11 +995,11 @@ def test_coalesce_fills_up_to_target_batch():
             (0.50, _task("A", "file", seq_no=3)),
         ]),
     )
-    handler.buffer.enqueue(_task("A", "file", seq_no=0))
+    handler.buffer.append(_task("A", "file", seq_no=0))
     started = time.monotonic()
     assert handler._coalesce_for_batch(3, 500) is True
     elapsed = time.monotonic() - started
-    assert handler.buffer.pending_count() == 3
+    assert [task.seq_no for task in handler.buffer] == [0, 1, 2]
     assert elapsed < 0.3, f"凑满后未及时返回：{elapsed:.3f}s"
 
 
@@ -1030,7 +1008,7 @@ def test_coalesce_gives_up_after_bounded_window():
         BatchFakeEngine(max_batch_size=8, batch_wait_ms=120),
         queue_in=TimedQueue([]),
     )
-    handler.buffer.enqueue(_task("A", "file"))
+    handler.buffer.append(_task("A", "file"))
     started = time.monotonic()
     assert handler._coalesce_for_batch(8, 120) is True
     elapsed = time.monotonic() - started
@@ -1042,24 +1020,8 @@ def test_coalesce_returns_false_on_exit_sentinel():
         BatchFakeEngine(max_batch_size=8, batch_wait_ms=500),
         queue_in=TimedQueue([(0.02, None)]),
     )
-    handler.buffer.enqueue(_task("A", "file"))
+    handler.buffer.append(_task("A", "file"))
     assert handler._coalesce_for_batch(8, 500) is False
-
-
-def test_coalesce_skips_inactive_owner_and_failed_tasks():
-    handler = _handler(
-        BatchFakeEngine(max_batch_size=8, batch_wait_ms=200),
-        queue_in=TimedQueue([
-            (0.01, _task("gone", "file", socket_id="socket-gone")),
-            (0.02, _task("dead", "file")),
-            (0.03, _task("alive", "file", seq_no=1)),
-        ]),
-    )
-    handler.failed_tasks.add(("ws", "socket-a", "dead"))
-    handler.buffer.enqueue(_task("alive", "file", seq_no=0))
-    assert handler._coalesce_for_batch(8, 200) is True
-    task_ids = [t.task_id for buf in handler.buffer._buffers.values() for t in buf]
-    assert task_ids == ["alive", "alive"]
 
 
 # --------------------------------------------------- handle_audio_batch / pipeline
@@ -1141,8 +1103,6 @@ def test_batch_failure_marks_every_task_failed():
     assert all(s.error_code == "inference_failed" for s in segments)
     assert all("gpu batch boom" in s.error_message for s in segments)
     assert {s.task_id for s in segments} == {"A", "B"}
-    assert ("ws", "socket-a", "A") in handler.failed_tasks
-    assert ("ws", "socket-a", "B") in handler.failed_tasks
 
 
 def test_single_segment_align_failure_does_not_kill_the_batch():
@@ -1161,14 +1121,13 @@ def test_single_segment_align_failure_does_not_kill_the_batch():
     assert segments[0].raw_text == "批文本0"
     assert segments[2].raw_text == "批文本2"
     assert segments[2].tokens == list("批文本2")
-    assert ("ws", "socket-a", "A") in handler.failed_tasks
 
 
 def test_process_segments_batch_matches_process_segment_semantics():
     """批路径与单段路径对同一输入给出同构的 SegmentResult 字段。"""
     engine = BatchFakeEngine(max_batch_size=8, single_text="批文本0")
     aligner = _FakeAligner()
-    pipeline = TaskPipeline(engine, None, aligner, WorkerState())
+    pipeline = TaskPipeline(engine, None, aligner)
 
     task = _task("A", "file", seq_no=0, offset=1.5)
     single = pipeline.process_segment(task)
@@ -1209,10 +1168,10 @@ def test_default_drain_batch_unchanged_for_engine_without_batch_support(monkeypa
 
 
 def test_loop_batches_file_segments_end_to_end():
-    """真实 loop()：多条 file 段经 pop_batch 合成一次 decode_streams。"""
+    """真实 loop()：多条已派发 file 段合成一次 decode_streams。"""
     engine = BatchFakeEngine(max_batch_size=8, batch_wait_ms=0)
     q_in: queue.Queue = queue.Queue()
-    handler = TaskHandler(q_in, SinkQueue(), ["socket-a"], WorkerState())
+    handler = TaskHandler(q_in, SinkQueue())
     handler.set_engine(engine)
     handler.pipeline.aligner = _FakeAligner()
 
@@ -1233,13 +1192,37 @@ def test_loop_batches_file_segments_end_to_end():
     assert [s.seq_no for s in handler.queue_out.items] == [0, 1, 2]
 
 
+def test_worker_coalesces_segments_from_bounded_dispatch_ipc():
+    engine = BatchFakeEngine(max_batch_size=3, batch_wait_ms=500)
+    tasks_in = multiprocessing.Queue(maxsize=3)
+    handler = _handler(engine, queue_in=tasks_in)
+    handler.pipeline.aligner = _FakeAligner()
+    dispatcher = TaskDispatcher(tasks_in)
+    thread = threading.Thread(target=handler.loop, daemon=True)
+    try:
+        thread.start()
+        for seq in range(3):
+            dispatcher.put(_task('A', 'file', seq_no=seq))
+        deadline = time.monotonic() + 5
+        while len(handler.queue_out.items) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert [s.seq_no for s in handler.queue_out.items] == [0, 1, 2]
+        assert [call['count'] for call in engine.batch_calls] == [3]
+        assert not engine.single_calls
+    finally:
+        dispatcher.close(num_sentinels=1)
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        tasks_in.close()
+
+
 def test_loop_keeps_single_segment_path_for_engine_without_decode_streams():
     """护栏：不提供 decode_streams 的既有引擎仍逐条走 handle_audio_task。"""
     from tests.harness.fake_engine import ProgrammableFakeEngine
 
     engine = ProgrammableFakeEngine()
     q_in: queue.Queue = queue.Queue()
-    handler = TaskHandler(q_in, SinkQueue(), ["socket-a"], WorkerState())
+    handler = TaskHandler(q_in, SinkQueue())
     handler.set_engine(engine)
     handler.pipeline.aligner = _FakeAligner()
 

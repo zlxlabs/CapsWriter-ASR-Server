@@ -16,6 +16,7 @@ from core.proxy.proxy_server import ProxyServer
 from core.server.connection import ws_recv
 from tests.harness import server as server_harness
 from tests.harness.server import ManagedFakeServerHarness, run_managed_fake_server
+from tests.harness.worker import IpcRecords
 from tests.test_server_e2e_baseline import assert_gapless, decode_spans
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -29,12 +30,12 @@ def _serve_with_frame_observations(counts, verified, *args):
     verify = ws_recv._verify_samples_total
 
     async def track_frame(ws, msg, cache, app):
-        counts[msg.task_id] = counts.get(msg.task_id, 0) + 1
+        counts.append(msg.task_id)
         return await handle(ws, msg, cache, app)
 
     def check_exact(msg, record):
         verify(msg, record)
-        verified[msg.task_id] = (msg.samples_total, record.samples_total)
+        verified.append([msg.task_id, [msg.samples_total, record.samples_total]])
 
     ws_recv.message_handler = track_frame
     ws_recv._verify_samples_total = check_exact
@@ -42,15 +43,15 @@ def _serve_with_frame_observations(counts, verified, *args):
 
 
 @pytest.fixture
-def server_frame_observations(monkeypatch):
+def server_frame_observations(monkeypatch, tmp_path):
     ctx = multiprocessing.get_context("spawn")
     monkeypatch.setattr(server_harness, "multiprocessing", ctx)
-    with ctx.Manager() as manager:
-        counts, verified = manager.dict(), manager.dict()
-        monkeypatch.setattr(server_harness, "run_managed_fake_server", partial(
-            _serve_with_frame_observations, counts, verified,
-        ))
-        yield counts, verified
+    counts = IpcRecords(tmp_path / 'counts.jsonl')
+    verified = IpcRecords(tmp_path / 'verified.jsonl')
+    monkeypatch.setattr(server_harness, "run_managed_fake_server", partial(
+        _serve_with_frame_observations, counts, verified,
+    ))
+    return counts, verified
 
 
 @pytest.mark.asyncio
@@ -78,8 +79,8 @@ async def test_real_sdk_transcribes_90_seconds_with_all_encodings_and_proxy(
             )
             assert isinstance(transcript, Transcript)
             if encoding in {"flac", "s16le"}:
-                assert counts[transcript.task_id] > 1
-            assert verified[transcript.task_id] == (len(samples), len(samples))
+                assert list(counts).count(transcript.task_id) > 1
+            assert dict(verified)[transcript.task_id] == [len(samples), len(samples)]
             assert_gapless(decode_spans(transcript.text), 90_000, backend.calls)
 
         proxy = ProxyServer(

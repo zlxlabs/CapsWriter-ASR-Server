@@ -43,7 +43,6 @@ from core.server.engines.force_aligner_mlx.align_engine import (
     reconcile_aligned_items,
 )
 from core.server.schema import Task
-from core.server.state import WorkerState
 from core.server.worker import pipeline as pipeline_module
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -663,10 +662,8 @@ def _make_task(samples=32000):
 
 
 def _run_file_segment(monkeypatch, aligner, text):
-    monkeypatch.setattr(pipeline_module.Config, "gpu_boost_enabled", False)
     pipeline = pipeline_module.TaskPipeline(
         recognizer=_FakeRecognizer(text), punc_model=None, aligner=aligner,
-        state=WorkerState(),
     )
     return pipeline.process_segment(_make_task())
 

@@ -26,6 +26,7 @@ import time
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
+from tempfile import mkdtemp
 from types import SimpleNamespace
 
 import httpx
@@ -43,11 +44,12 @@ from capswriter_asr import (  # noqa: E402
 )
 
 from config_server import ServerConfig  # noqa: E402
+from core.server.dispatcher import TaskDispatcher  # noqa: E402
 from core.server.http_server import HttpServer  # noqa: E402
 from core.server.state import ServerState, make_task_key  # noqa: E402
 from core.server.connection.ws_send import fail_active_tasks, ws_send  # noqa: E402
 from core.server.worker.process_manager import ProcessManager  # noqa: E402
-from tests.harness.worker import result_payload, run_recording_worker  # noqa: E402
+from tests.harness.worker import IpcRecords, result_payload, run_recording_worker  # noqa: E402
 
 pytest.importorskip("aiohttp", reason="未安装 aiohttp==3.14.3；HTTP 入口默认关闭")
 
@@ -171,7 +173,7 @@ def ffmpeg_peak_concurrency(log: Path) -> int:
 
 
 class RunnerHarness:
-    def __init__(self, *, http_server, state, base_url, port, worker, received, calls, manager):
+    def __init__(self, *, http_server, state, base_url, port, worker, received, calls):
         self.http_server = http_server
         self.state = state
         self.base_url = base_url
@@ -179,7 +181,6 @@ class RunnerHarness:
         self.worker = worker
         self.received = received
         self.calls = calls
-        self.manager = manager
         self.data_dir = http_server.data_dir
 
     def tasks(self, job_id: str) -> list[dict]:
@@ -209,24 +210,20 @@ async def running_runner_server(tmp_path: Path, *, options=None):
     loop = asyncio.get_running_loop()
     previous_cut_snap = ServerConfig.seg_cut_snap
     ServerConfig.seg_cut_snap = False
-    manager = multiprocessing.Manager()
-    queue_in = multiprocessing.Queue()
+    queue_in = multiprocessing.Queue(maxsize=1)
     queue_out = multiprocessing.Queue()
-    state = ServerState(queue_in=queue_in, queue_out=queue_out)
-    state.sockets_id = manager.list()
-    state.active_http_jobs = manager.list()
-    received = manager.list()
-    calls = manager.list()
+    state = ServerState(queue_out=queue_out)
+    records = Path(mkdtemp(dir=tmp_path))
+    received = IpcRecords(records / 'received.jsonl')
+    calls = IpcRecords(records / 'calls.jsonl')
     app = SimpleNamespace(state=state, loop=loop)
     worker = multiprocessing.Process(
         target=run_recording_worker,
-        args=(
-            queue_in, queue_out, state.sockets_id, state.active_http_jobs,
-            dict(options or FAKE_ENGINE), calls, received,
-        ),
+        args=(queue_in, queue_out, dict(options or FAKE_ENGINE), calls, received),
         daemon=True,
     )
     worker.start()
+    state.queue_in = TaskDispatcher(queue_in, state=state)
     state.recognize_process = worker
     process_manager = ProcessManager(app)
     process_manager._process = worker
@@ -263,7 +260,7 @@ async def running_runner_server(tmp_path: Path, *, options=None):
     monitor = asyncio.create_task(process_manager.monitor())
     harness = RunnerHarness(
         http_server=http_server, state=state, base_url=f"http://127.0.0.1:{port}",
-        port=port, worker=worker, received=received, calls=calls, manager=manager,
+        port=port, worker=worker, received=received, calls=calls,
     )
     try:
         yield harness
@@ -272,7 +269,7 @@ async def running_runner_server(tmp_path: Path, *, options=None):
             task.cancel()
         await asyncio.gather(sender, monitor, return_exceptions=True)
         await http_server.stop()
-        queue_in.put(None)
+        state.queue_in.close(num_sentinels=1)
         await asyncio.to_thread(worker.join, 5)
         assert not worker.is_alive(), "识别子进程在 teardown 的 5 秒 join 后仍存活"
         queue_out.put(None)
@@ -280,7 +277,6 @@ async def running_runner_server(tmp_path: Path, *, options=None):
             queue.close()
             queue._thread.join(timeout=5)
             assert not queue._thread.is_alive(), f"{queue} feeder 线程 5 秒内未退出"
-        manager.shutdown()
         ServerConfig.seg_cut_snap = previous_cut_snap
 
 
@@ -343,6 +339,36 @@ async def raw_job(harness, recovery: Path) -> dict:
 
 
 # ---------------------------------------------------------------- 跨边界主路径
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('num_workers', [1, 2])
+async def test_spawn_pool_serves_ws_and_http_without_active_owner_proxies(tmp_path, num_workers):
+    from tests.harness.client import transcribe
+    from tests.harness.server import ManagedHttpServerHarness
+
+    source = make_container(tmp_path, 'pool.mp3', seconds=1)
+    recovery = tmp_path / 'resume.json'
+    harness = await ManagedHttpServerHarness.start(
+        data_dir=tmp_path / 'httpdata', options=FAKE_ENGINE,
+        enable_ws=True, num_workers=num_workers, worker_start_method='spawn',
+    )
+    try:
+        job = await submit(harness, source, recovery)
+        messages = await transcribe(
+            harness.ws_url, np.zeros(16000, dtype=np.float32), task_id='ws-pool', seg_duration=5,
+        )
+        assert messages[-1]['text_accu'] == '正文'
+        assert (await wait_terminal(harness, recovery)).state == 'DONE'
+        transcript = await get_file_result_http(harness.base_url, resume_path=recovery)
+        assert transcript.raw['task_id'] == job.job_id
+        assert transcript.text_accu == '正文'
+        actual = {(entry['task_id'], entry['owner_kind'], bool(entry['socket_id']))
+                  for entry in harness.received if entry['event'] == 'task'}
+        assert actual == {('ws-pool', 'ws', True), (job.job_id, 'http', False)}
+        assert await harness.stop() == 0
+    finally:
+        await harness.cleanup()
 
 
 @pytest.mark.asyncio
@@ -1222,7 +1248,9 @@ async def test_worker_crash_persists_failed(tmp_path):
         job_id = handle.job_id
         assert (await wait_state(harness, recovery, "RUNNING")).state == "RUNNING"
         observations = []
+        deadline = asyncio.get_running_loop().time() + 30
         while True:
+            assert asyncio.get_running_loop().time() < deadline, 'Service did not exit after worker crash'
             # 先采样、后判活：FAILED 的提交严格先于进程死亡，最后一份样本
             # 必然落在提交之后（若先判活，死亡检测的毫秒级延迟会漏掉
             # 「提交 → 死亡」之间的窄窗口，把真绿误判成红）
@@ -1235,7 +1263,6 @@ async def test_worker_crash_persists_failed(tmp_path):
                 break
             await asyncio.sleep(0.01)
         await harness.wait_for_exit(30)
-        # Manager 代理在 cleanup 之后不可访问，崩溃证据必须在 cleanup 前取出
         crash_call_count = len(harness.calls)
     finally:
         await harness.cleanup()

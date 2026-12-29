@@ -27,7 +27,8 @@ from core.server.connection.ws_recv import ws_recv
 from core.server.connection.ws_send import ws_send
 from core.server.http_file_runner import FileSourceDecoder
 from tests.harness.client import collect_terminal
-from tests.harness.server import ObservedTaskQueue
+from core.server.dispatcher import TaskDispatcher
+from core.server.state import ServerState
 from tests.harness.worker import run_fake_worker
 
 
@@ -368,22 +369,17 @@ async def _scenario_ws(encoding, payload, samples_total, final_only, rounds):
     ws_recv_module.Config.seg_cut_snap = False
     ws_recv_module.Config.upload_idle_seconds = 120.0
     os.environ["CW_MAX_TASK_SECONDS"] = "5"
-    manager = multiprocessing.Manager()
-    sockets_id = manager.list()
-    calls = manager.list()
-    observed = manager.list()
-    queue_in = multiprocessing.Queue()
+    queue_in = multiprocessing.Queue(maxsize=1)
     queue_out = multiprocessing.Queue()
     worker = multiprocessing.Process(
         target=run_fake_worker,
-        args=(queue_in, queue_out, sockets_id, {}, calls),
+        args=(queue_in, queue_out, {}, []),
         daemon=True,
     )
     worker.start()
-    app = SimpleNamespace(state=SimpleNamespace(
-        queue_in=ObservedTaskQueue(queue_in, observed),
-        queue_out=queue_out, sockets={}, sockets_id=sockets_id,
-    ))
+    state = ServerState(queue_out=queue_out)
+    state.queue_in = TaskDispatcher(queue_in, state=state)
+    app = SimpleNamespace(state=state)
     server = await websockets.serve(
         functools.partial(ws_recv, app=app),
         "127.0.0.1", 0, max_size=None, ping_interval=None,
@@ -404,7 +400,9 @@ async def _scenario_ws(encoding, payload, samples_total, final_only, rounds):
         worker.join(5)
         if not sender.done():
             sender.cancel()
-        manager.shutdown()
+        state.queue_in.close()
+        queue_in.cancel_join_thread()
+        queue_in.close()
 
 
 @pytest.mark.parametrize("encoding", ["flac", "ogg_opus"])

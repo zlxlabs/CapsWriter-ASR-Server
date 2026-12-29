@@ -9,7 +9,6 @@ from core.server.connection.segmenter import CutFinder
 from core.server.engines.base import EngineCapabilities
 from core.server.schema import Task
 from core.server.segmenter import PcmSegmenter
-from core.server.state import WorkerState
 from core.server.reorder_merger import ReorderMerger
 from core.server.worker.pipeline import TaskPipeline
 
@@ -96,7 +95,7 @@ async def test_global_timestamps_and_result_duration_stay_within_pcm_duration():
     segments.append(segmenter.final_segment(OVERLAP))
 
     recognizer = _FakeRecognizer()
-    pipeline = TaskPipeline(recognizer, state=WorkerState())
+    pipeline = TaskPipeline(recognizer)
     merger = ReorderMerger()
     merger._formatter.format = lambda text: text
     for seq_no, segment in enumerate(segments):

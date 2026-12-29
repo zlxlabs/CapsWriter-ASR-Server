@@ -10,7 +10,7 @@ import sys
 import os
 import queue
 import time
-from multiprocessing import Process, Manager, Queue
+from multiprocessing import Process, Queue
 from typing import TYPE_CHECKING
 from ..state import console
 from ..state import PHASE_LABELS, PROGRESS_LABELS
@@ -107,7 +107,7 @@ class ProcessManager:
         self._processes: list = []
         self._worker_queue_in = None
         self._dispatcher = None
-        self._manager = None
+
         self.app = app
         self.is_alive = False
         self.models_ready = False
@@ -117,9 +117,7 @@ class ProcessManager:
         """
         启动识别子进程池并等待全部模型加载完成
 
-        num_workers == 1 保持既有单进程直连行为；num_workers > 1 时装配
-        TaskDispatcher 为 state.queue_in（mic 优先 + 轮转 + 派发前过滤），
-        Worker 经共享的 maxsize=1 有界队列以 drain_batch=1 逐段取任务。
+        state.queue_in 对单 Worker 和多 Worker 都是父进程派发器；子进程只接收已派发的段。
 
         Returns:
             Process: 首个识别子进程对象（兼容既有调用方）
@@ -133,8 +131,7 @@ class ProcessManager:
         # 1. 前置检查
         check_model()
 
-        # 2. 初始化共享资源
-        # 使用 Manager 管理共享列表，用于追踪活动连接
+        # 2. 初始化队列与进程池
         state = self.app.state
         num_workers = int(Config.num_workers)
         if num_workers < 1:
@@ -142,46 +139,29 @@ class ProcessManager:
                 f"CW_NUM_WORKERS 必须是正整数，当前值: {Config.num_workers}"
             )
 
-        self._manager = Manager()
-        state.sockets_id = self._manager.list()
-        state.active_http_jobs = self._manager.list()
-
-        # 获取标准输入文件描述符，用于 Windows 下的信号传递补丁
         stdin_fn = sys.stdin.fileno()
-
-        # 3. 创建并启动进程池；多 Worker 时父进程统一调度
-        drain_batch = None
-        worker_queue_in = state.queue_in
-        if num_workers > 1:
-            worker_queue_in = Queue(maxsize=1)
-            self._dispatcher = TaskDispatcher(
-                worker_queue_in,
-                state=state,
-                sockets_id=state.sockets_id,
-                active_http_jobs=state.active_http_jobs,
-            )
-            # 调用方（ws_recv / http_file_runner）零改动：duck-type .put(task)
-            state.queue_in = self._dispatcher
-            drain_batch = 1
+        # Keep non-batching workers responsive; a single batch engine needs room
+        # for ready segments even when its configured coalescing wait is zero.
+        batches = num_workers == 1 and Config.model_type.lower() in {
+            'qwen_asr_mlx', 'qwen_asr_vllm',
+        }
+        worker_queue_in = Queue(maxsize=max(1, Config.drain_batch) if batches else 1)
 
         self._worker_queue_in = worker_queue_in
         self._processes = [
             Process(
                 target=start_worker,
-                args=(worker_queue_in,
-                      state.queue_out,
-                      state.sockets_id,
-                      stdin_fn,
-                      state.active_http_jobs),
-                # 单 Worker 保持原 5 参数调用签名（既有探针 stub 不收 drain_batch）；
-                # 仅多 Worker 池才传 kwargs，drain_batch=1 单段取用
-                **({'kwargs': {'drain_batch': drain_batch}} if drain_batch is not None else {}),
+                args=(worker_queue_in, state.queue_out, stdin_fn),
+                kwargs={'drain_batch': 1} if num_workers > 1 else {},
                 daemon=True
             )
             for _ in range(num_workers)
         ]
         for process in self._processes:
             process.start()
+
+        self._dispatcher = TaskDispatcher(worker_queue_in, state=state)
+        state.queue_in = self._dispatcher
 
         # 存入状态以便其他模块引用（recognize_process 保留兼容单进程消费者）
         state.recognize_processes = self._processes
@@ -259,7 +239,7 @@ class ProcessManager:
         """处理启动期 Worker 意外退出：终止其余子进程、清理派发与共享资源。
 
         全局 fail-fast：绝不自动重启或降级；抛出前回收已启动的子进程、
-        派发线程与共享 Manager，避免进程泄漏。
+        派发线程与进程队列，避免进程泄漏。
         """
         dead = self._dead_processes()
         exit_code = dead[0].exitcode if dead else None
@@ -275,9 +255,6 @@ class ProcessManager:
             self._dispatcher.close()
             self._dispatcher = None
         self._close_worker_queue()
-        if self._manager is not None:
-            self._manager.shutdown()
-            self._manager = None
 
         raise SystemExit(1)
 
@@ -396,6 +373,3 @@ class ProcessManager:
                 f"WORKER_STOP_TIMEOUT: 强制终止后仍存活的识别子进程: {still_alive}"
             )
         self._close_worker_queue()
-        if self._manager is not None:
-            self._manager.shutdown()
-            self._manager = None

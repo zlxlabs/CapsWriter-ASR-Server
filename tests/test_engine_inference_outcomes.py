@@ -100,14 +100,13 @@ def _make_engine(patch, native, audio_seen):
 def _worker(queue_in, queue_out, attempts):
     from config_server import ServerConfig
     from core.server.engines.interpolate_aligner import InterpolateAligner
-    from core.server.state import WorkerState
     from core.server.worker.task_handler import TaskHandler
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ServerConfig, "format_spell", False)
         native = _NativeContext(attempts)
         engine = _make_engine(patch, native, [])
-        handler = TaskHandler(queue_in, queue_out, ["socket"], WorkerState())
+        handler = TaskHandler(queue_in, queue_out)
         handler.set_engine(engine, aligner=InterpolateAligner())
         handler.loop()
         assert not native.attempts, f"未执行的原生解码轮次：{native.attempts}"

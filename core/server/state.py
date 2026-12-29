@@ -2,7 +2,7 @@
 """
 服务端状态管理模块
 
-提供 ServerState (主进程) 和 WorkerState (子进程) 类。
+服务端主进程运行状态。
 """
 
 from __future__ import annotations
@@ -10,13 +10,12 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from multiprocessing import Queue, Process
-from multiprocessing.managers import ListProxy
 from typing import TYPE_CHECKING, Dict, Optional
 
 import websockets
 from rich.console import Console
 
-from core.server.schema import Result, RecognitionSession
+from core.server.schema import Result
 from core.tools.build_info import get_git_sha
 
 
@@ -138,7 +137,7 @@ class ServerState:
     
     存储服务端主进程运行时的共享状态：
     - sockets: WebSocket 连接字典，以 socket_id 为键
-    - sockets_id: 跨进程的 socket ID 列表（由 Manager 创建）
+    - sockets_id: 父进程内的活跃 socket ID 列表
     - queue_in: 任务输入队列（主进程 -> 识别进程）
     - queue_out: 结果输出队列（识别进程 -> 主进程）
     - recognize_process: 识别子进程句柄
@@ -148,8 +147,7 @@ class ServerState:
     # WebSocket 连接池
     sockets: Dict[str, websockets.WebSocketServerProtocol] = field(default_factory=dict)
     
-    # 跨进程共享的 socket ID 列表（需要用 Manager().list() 初始化）
-    sockets_id: Optional[ListProxy] = None
+    sockets_id: list[str] = field(default_factory=list)
     
     # 消息队列
     queue_in: Queue = field(default_factory=Queue)
@@ -176,8 +174,8 @@ class ServerState:
     punc_model: object = None
     # 父进程有序重排合并器（ws_send 启动时按需创建；测试骨架可预置）
     reorder_merger: object = None
-    # HTTP runner 注册的稳定 job_id；由 Manager().list() 跨进程共享。
-    active_http_jobs: Optional[ListProxy] = None
+    # HTTP runner 注册的稳定 job_id；只由父进程访问。
+    active_http_jobs: list[str] = field(default_factory=list)
     # E3 注入持久结果消费者；E1 不实现其存储语义。
     http_result_sink: object = None
     # Serialize execution admission, not HTTP upload commits.
@@ -186,69 +184,6 @@ class ServerState:
     task_slot_released: asyncio.Event = field(default_factory=asyncio.Event)
 
 
-
-@dataclass
-class WorkerState:
-    """
-    识别子进程运行状态
-    
-    存储识别 Worker 进程运行时的状态：
-    - sessions: 活跃识别会话，以 task_id 为键
-    """
-    # 识别会话集
-    sessions: Dict[TaskKey, RecognitionSession] = field(init=False)
-
-    def __post_init__(self):
-        self.sessions = {}
-    
-    # GPU 加速状态
-    gpu_boosted: bool = False       # 当前是否已执行 GPU 加速
-    gpu_last_active: float = 0.0    # 上次任务活跃时间，用于超时取消加速
-
-    def get_session(
-        self,
-        task_id: str,
-        socket_id: str = '',
-        source: str = '',
-        owner_kind: str = 'ws',
-    ) -> RecognitionSession:
-        """获取或创建识别会话"""
-        key = make_task_key(owner_kind, task_id, socket_id)
-        if key not in self.sessions:
-            result = Result(
-                task_id=task_id,
-                socket_id=socket_id,
-                type=source,
-                owner_kind=owner_kind,
-            )
-            self.sessions[key] = RecognitionSession(task_id=task_id, result=result)
-        return self.sessions[key]
-    
-    def cleanup_sessions(
-        self,
-        sockets_id: ListProxy,
-        active_http_jobs: Optional[ListProxy] = None,
-    ) -> int:
-        """按 owner 清理已断开 WS 与不再活跃的 HTTP session。"""
-        stale_ids = []
-        for key, session in list(self.sessions.items()):
-            owner_kind = session.result.owner_kind
-            if owner_kind == 'ws':
-                stale = session.result.socket_id not in sockets_id
-            elif owner_kind == 'http':
-                if active_http_jobs is None:
-                    raise RuntimeError('HTTP 活跃任务集合不可用')
-                stale = session.result.task_id not in active_http_jobs
-            else:
-                raise ValueError(f'未知任务归属类型: {owner_kind!r}')
-            if stale:
-                stale_ids.append(key)
-        for key in stale_ids:
-            self.sessions.pop(key, None)
-        if stale_ids:
-            from . import logger
-            logger.debug(f"清理了 {len(stale_ids)} 个已断开连接的 session")
-        return len(stale_ids)
 
 
 def ensure_server_runtime(state) -> None:

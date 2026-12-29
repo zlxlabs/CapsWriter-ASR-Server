@@ -14,10 +14,8 @@
 
 import time
 from typing import List
-from core.server.state import WorkerState
 from core.server.schema import SegmentResult, Task
 from core.server.formatter import TextFormatter
-from config_server import ServerConfig as Config
 from core.server.engines.base import EngineCapabilities
 from core.server.merger import process_tokens_safely
 from .audio import decode_segment_samples
@@ -49,8 +47,7 @@ def _assign_batch_infer(segments: List[SegmentResult], pending: List[tuple],
 def make_failed_segment(task: Task, exc: BaseException) -> SegmentResult:
     """构造单段推理失败的 SegmentResult（error_code='inference_failed'）。
 
-    批路径里单段失败不能让同批其他段陪葬，因此失败在这里转成结果对象而不是
-    异常上抛；TaskHandler 读到 error_code 后负责登记 failed_tasks 与清缓冲。
+    批路径里单段失败不能让同批其他段陪葬；父进程收到错误段后负责终结任务。
     """
     return SegmentResult(
         task_id=task.task_id,
@@ -74,12 +71,11 @@ class TaskPipeline:
     基于任务源（mic/file）和引擎能力（Capabilities）自适应调整流水线深度。
     """
 
-    def __init__(self, recognizer, punc_model=None, aligner=None, state: WorkerState = None):
+    def __init__(self, recognizer, punc_model=None, aligner=None):
         self.recognizer = recognizer
         self.punc_model = punc_model
         self.aligner = aligner
         self.formatter = TextFormatter(punc_model)
-        self.state = state or WorkerState()
 
     def _fill_segment(self, segment: SegmentResult, task: Task,
                       samples, stream) -> None:
@@ -129,15 +125,10 @@ class TaskPipeline:
         无状态单段推理：只做本段音频预处理 + 单段推理（+ 必要时文件对齐），
         回传携带本段自身 tokens/timestamps 独立拷贝的 SegmentResult。
 
-        绝不读写 self.state.sessions：跨段累计与最终格式化由父进程
-        ReorderMerger 完成（本方法可在任意 worker 进程中对任意段独立执行）。
+        跨段累计与最终格式化由父进程 ReorderMerger 完成。
         异常原样上抛，由 TaskHandler 统一转成带 error_code 的错误段。
         """
         logger.info(f"任务 {task.task_id[:8]}, 语言={task.language}, 类型={task.type}")
-
-        # GPU 加速活跃时间更新（只要有任务进来就刷新）
-        if Config.gpu_boost_enabled and self.state.gpu_boosted:
-            self.state.gpu_last_active = time.time()
 
         # 1. 预处理音频并获取采样点与本段时长增量
         samples, duration_delta = decode_segment_samples(task)
@@ -182,10 +173,6 @@ class TaskPipeline:
         换成 error_code='inference_failed' 的结果，同批其余段照常交付；
         decode_streams 本身抛异常则原样上抛，由 TaskHandler 整批标失败。
         """
-        # GPU 加速活跃时间更新（只要有任务进来就刷新）
-        if Config.gpu_boost_enabled and self.state.gpu_boosted:
-            self.state.gpu_last_active = time.time()
-
         segments: List[SegmentResult] = []
         pending: List[tuple] = []  # (下标, task, samples)
         for index, task in enumerate(tasks):

@@ -281,8 +281,6 @@ def _env_float_in_range(key: str, default: float, *, minimum: float, maximum: fl
 class ServerConfig:
     addr = _env_str('CW_ADDR', '0.0.0.0')   # 监听地址，环境变量可覆盖
     port = _env_str('CW_PORT', '6016')       # 监听端口，环境变量可覆盖（同机多实例靠它区分）
-    # 多 Worker 进程池：>1 时由 ProcessManager 装配父进程 TaskDispatcher；
-    # 单 Worker 保持既有直连 state.queue_in 行为，零破坏
     num_workers = _env_positive_int('CW_NUM_WORKERS', 1)
     # 每任务在途段上限：未显式设置时随 Worker 数有界放大（1→4，零破坏），
     # 显式设置时必须是正整数，非法值 fail-fast
@@ -333,12 +331,6 @@ class ServerConfig:
     seg_max_cut_qwen_asr_mlx = 30.0
     seg_vad_threshold = 0.15    # VAD 人声概率低于该值视为静音帧（嘈杂多人声下 0.2~0.4 仍可能是弱语音，须收紧）
     seg_min_quiet = 0.4         # 可信断点要求的静音持续时长下限（秒），与 ffmpeg silencedetect 惯例一致
-
-    # GPU 预加速配置（有识别任务时，提前调高显存频率，降低延迟，需管理员权限运行）
-    gpu_boost_enabled = False                   # 总开关，默认关闭
-    gpu_boost_cmd = 'nvidia-smi -lmc 9000'      # GPU 预加速命令，锁定显存频率到9000MHz（根据实际 GPU 调整）
-    gpu_unboost_cmd = 'nvidia-smi -rmc'         # GPU 取消预加速命令，恢复显存到默认频率
-    gpu_unboost_timeout = 1                     # 空闲多少秒后取消加速
 
     # 集成显卡兼容性补丁
     # os.environ["GGML_VK_DISABLE_COOPMAT"] = "1"   # AMD集显无法加载 GGUF 模型时尝试

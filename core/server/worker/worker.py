@@ -11,12 +11,10 @@ import sys
 import signal
 import atexit
 from multiprocessing import Queue
-from multiprocessing.managers import ListProxy
 from platform import system
 
 from .model_loader import ModelLoader
 from .task_handler import TaskHandler
-from ..state import WorkerState
 from core.logger import enable_faulthandler
 from . import logger
 
@@ -31,26 +29,15 @@ class RecognizerWorker:
         self,
         queue_in: Queue,
         queue_out: Queue,
-        sockets_id: ListProxy,
+        sockets_id=None,
         stdin_fn: int = None,
-        active_http_jobs: ListProxy = None,
+        active_http_jobs=None,
         drain_batch: int | None = None,
     ):
-        # 1. 初始化核心状态
-        self.state = WorkerState()
-        
-        # 2. 初始化核心组件 (注入 state)
+        # Retain the public constructor shape; only the dispatcher uses owner lists.
         self.loader = ModelLoader()
-        self.handler = TaskHandler(
-            queue_in,
-            queue_out,
-            sockets_id,
-            self.state,
-            active_http_jobs,
-            drain_batch,
-        )
-        
-        # 3. 状态追踪
+        self.handler = TaskHandler(queue_in, queue_out, drain_batch)
+
         self.stdin_fn = stdin_fn
         self._is_running = False
 

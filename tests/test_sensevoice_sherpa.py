@@ -641,7 +641,6 @@ def test_pipeline_two_segment_file_contract(monkeypatch):
     """真实引擎 + 真实 TaskPipeline：文件双段拼接到 is_final=True 契约成立。"""
     from config_server import ServerConfig
     from core.server.schema import Task
-    from core.server.state import WorkerState
     from core.server.worker.pipeline import TaskPipeline
 
     zh = REAL_FIXTURES['zh']
@@ -652,7 +651,7 @@ def test_pipeline_two_segment_file_contract(monkeypatch):
     engine = _make_engine(monkeypatch, [first_half, second_half])
     monkeypatch.setattr(ServerConfig, 'format_spell', False)
 
-    pipeline = TaskPipeline(engine, state=WorkerState())
+    pipeline = TaskPipeline(engine)
     merger = ReorderMerger()
 
     asyncio.run(merger.ingest(pipeline.process_segment(Task(
@@ -674,12 +673,11 @@ def test_pipeline_empty_file_skips_inference(monkeypatch):
     """空音频（0 样本）不进解码直接返回空终态结果。"""
     from config_server import ServerConfig
     from core.server.schema import Task
-    from core.server.state import WorkerState
     from core.server.worker.pipeline import TaskPipeline
 
     engine = _make_engine(monkeypatch, [])
     monkeypatch.setattr(ServerConfig, 'format_spell', False)
-    pipeline = TaskPipeline(engine, state=WorkerState())
+    pipeline = TaskPipeline(engine)
     merger = ReorderMerger()
 
     result = asyncio.run(merger.ingest(pipeline.process_segment(Task(

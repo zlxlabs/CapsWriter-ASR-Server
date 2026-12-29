@@ -30,12 +30,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def _run_parent_probe_worker(queue_in, parent_alive):
     from core.server.worker import task_handler as task_handler_module
     from core.server.worker.task_handler import TaskHandler
-    from core.server.state import WorkerState
 
     task_handler_module.parent_process = lambda: SimpleNamespace(
         is_alive=lambda: parent_alive
     )
-    TaskHandler(queue_in, SimpleNamespace(), [], WorkerState()).loop()
+    TaskHandler(queue_in, multiprocessing.Queue()).loop()
 
 
 def test_idle_worker_stays_alive_while_parent_is_alive_and_exits_when_dead():

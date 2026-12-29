@@ -42,7 +42,6 @@ from core.server.engines.qwen_asr_vllm.asr_engine import (
 from core.server.reorder_merger import ReorderMerger
 from core.server.schema import Task
 from core.server.segmenter import engine_segment_limit
-from core.server.state import WorkerState
 from core.server.worker.pipeline import TaskPipeline
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -826,11 +825,10 @@ class _CharAligner:
 
 def test_pipeline_batch_keeps_token_timestamp_contract(vllm_server, monkeypatch):
     monkeypatch.setattr(ServerConfig, "format_spell", False)
-    monkeypatch.setattr(ServerConfig, "gpu_boost_enabled", False)
     vllm_server.texts = {0: "你好世界"}
     with open_engine(vllm_server, api_key="") as engine:
         pipeline = TaskPipeline(
-            recognizer=engine, punc_model=None, aligner=_CharAligner(), state=WorkerState(),
+            recognizer=engine, punc_model=None, aligner=_CharAligner(),
         )
         task = Task(
             type="file",

@@ -18,7 +18,7 @@ class Task:
     封装发送到识别进程的任务数据，包含音频数据和元信息。
 
     Attributes:
-        type: 任务类型 ('mic' 麦克风, 'file' 文件, 'cmd' 命令)
+        type: 任务类型 ('mic' 麦克风, 'file' 文件)
         data: 原始音频数据 (float32, 16kHz, mono)
         offset: 当前片段在整段音频中的时间偏移（秒）
         overlap: 片段重叠时间（秒），用于去重
@@ -43,7 +43,6 @@ class Task:
     context: str = ''
     language: str = 'auto'
     samplerate: int = 16000
-    command: str = ''           # 特殊命令，如 'gpu_boost' / 'gpu_unboost'
     owner_kind: str = 'ws'
     seq_no: int = 0
 
@@ -139,14 +138,3 @@ class SegmentResult:
     error_message: str = ''
     owner_kind: str = 'ws'
     infer_s: Optional[float] = None
-
-@dataclass
-class RecognitionSession:
-    """
-    识别会话
-    
-    封装单个 task_id 的所有中间识别状态。
-    """
-    task_id: str
-    result: Result
-    # 未来可在此扩展会话级状态，如 N-best 假设、中间特征缓存等

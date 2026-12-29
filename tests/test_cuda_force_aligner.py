@@ -44,7 +44,6 @@ from core.server.engines.force_aligner_mlx.align_engine import (
     reconcile_aligned_items as mlx_reconcile,
 )
 from core.server.schema import Task
-from core.server.state import WorkerState
 from core.server.worker import pipeline as pipeline_module
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -612,10 +611,8 @@ def test_pipeline_batch_contract_with_cuda_aligner(monkeypatch, fake_cuda_env):
         SimpleNamespace(text="宝贝", start_time=0.6, end_time=1.0),
         SimpleNamespace(text="过来", start_time=1.1, end_time=1.5),
     ]]
-    monkeypatch.setattr(pipeline_module.Config, "gpu_boost_enabled", False)
     pipeline = pipeline_module.TaskPipeline(
         recognizer=_FakeRecognizer([text, text]), punc_model=None, aligner=engine,
-        state=WorkerState(),
     )
     segments = pipeline.process_segments_batch(
         [_make_task("cuda-batch-0"), _make_task("cuda-batch-1")]

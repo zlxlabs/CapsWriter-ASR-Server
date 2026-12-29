@@ -14,7 +14,6 @@ from core.server import reorder_merger as reorder_merger_module
 from core.server.reorder_merger import ReorderMerger
 from core.server.schema import Task
 from core.server.segmenter import PcmSegmenter
-from core.server.state import WorkerState
 from core.server.worker import pipeline as pipeline_module
 from core.server.worker.pipeline import TaskPipeline
 
@@ -95,12 +94,8 @@ def disable_optional_text_rewrites(monkeypatch):
     monkeypatch.setattr(ServerConfig, "format_spell", False)
 
 
-def _pipeline(recognizer, *, state=None, aligner=None, punc_model=None):
-    pipeline = TaskPipeline(
-        recognizer,
-        aligner=aligner,
-        state=state or WorkerState(),
-    )
+def _pipeline(recognizer, *, aligner=None, punc_model=None):
+    pipeline = TaskPipeline(recognizer, aligner=aligner)
     pipeline._test_merger = ReorderMerger(punc_model)
     return pipeline
 
@@ -118,8 +113,7 @@ def _run(pipeline, task):
 def test_short_final_file_uses_existing_session_finalizer_without_inference():
     recognizer = _Recognizer("一二", ["一", "二"], [0.1, 0.2])
 
-    state = WorkerState()
-    pipeline = _pipeline(recognizer, state=state, punc_model=_CountingPunctuation())
+    pipeline = _pipeline(recognizer, punc_model=_CountingPunctuation())
 
     _run(pipeline, _task("short", samples=1600, is_final=False))
     result = _run(pipeline, _task("short", samples=1599, is_final=True, seq_no=1))
@@ -134,8 +128,7 @@ def test_short_final_file_uses_existing_session_finalizer_without_inference():
 
 def test_empty_eof_finalizes_existing_session_and_keeps_empty_file_legal():
     recognizer = _Recognizer("一", ["一"], [0.1])
-    state = WorkerState()
-    pipeline = _pipeline(recognizer, state=state)
+    pipeline = _pipeline(recognizer)
 
     _run(pipeline, _task("eof", samples=1600, is_final=False))
     result = _run(pipeline, _task("eof", samples=0, is_final=True, seq_no=1))
@@ -300,8 +293,7 @@ def test_mic_no_token_fallback_excludes_ordinary_spaces():
 
 def test_mic_short_tail_and_nonfinal_keep_existing_boundaries():
     recognizer = _Recognizer("hello world", [], [])
-    state = WorkerState()
-    pipeline = _pipeline(recognizer, state=state)
+    pipeline = _pipeline(recognizer)
 
     nonfinal = _run(pipeline, _task(
         "mic-bound", task_type="mic", samples=1600, is_final=False
@@ -372,9 +364,8 @@ def test_http_owner_uses_the_same_final_contract():
 def test_final_formats_text_once_when_equal_to_text_accu():
     # text 与 text_accu 相等时只跑一次 formatter.format，避免双倍标点开销
     recognizer = _Recognizer("一二", ["一", "二"], [0.1, 0.2])
-    state = WorkerState()
     punc_model = _CountingPunctuation()
-    pipeline = _pipeline(recognizer, state=state, punc_model=punc_model)
+    pipeline = _pipeline(recognizer, punc_model=punc_model)
 
     _run(pipeline, _task("once", samples=1600, is_final=False))
     result = _run(pipeline, _task("once", samples=1599, is_final=True, seq_no=1))

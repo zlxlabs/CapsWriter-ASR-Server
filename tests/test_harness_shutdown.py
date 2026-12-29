@@ -124,8 +124,7 @@ async def _force_cleanup(server):
         await asyncio.to_thread(server.process.join, 5)
     for pid in pids:
         _kill(pid)
-    server.info_queue.close()
-    server.manager.shutdown()
+    server.close_ipc()
 
 
 # ------------------------------------------------------------------ 音频上行
@@ -376,10 +375,10 @@ async def test_reclaim_failure_still_runs_the_original_cleanup_channels():
         assert server.process.exitcode is not None, (
             "reclaim 上抛时服务主进程仍须被 join 回收"
         )
-        assert server.manager._process.is_alive() is False, (
-            "reclaim 上抛时 Manager shutdown 通道仍须执行，"
-            f"实际 Manager 进程仍存活 exitcode={server.manager._process.exitcode}"
-        )
+        with pytest.raises(ProcessLookupError):
+            os.kill(server.worker_pid, 0)
+        assert all(q._closed for q in (server.info_queue, server.queue_in, server.queue_out))
+        assert not Path(server.records.name).exists(), 'IPC observation directory was not reclaimed'
     finally:
         await _force_cleanup(server)
 

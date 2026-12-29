@@ -4,7 +4,7 @@
 覆盖面：
 1. CW_NUM_WORKERS / CW_MAX_INFLIGHT_SEGMENTS 配置解析与非法值 fail-fast
    （隔离 exec 加载，严禁 reload(config_server)）；
-2. TaskDispatcher：mic 优先插队、跨任务公平轮转、命令优先、失活/终态任务段
+2. TaskDispatcher：mic 优先插队、跨任务公平轮转、失活/终态任务段
    派发前丢弃、close() 下游满时有界返回不死锁；
 3. 真实 3-Worker 进程池端到端：并行加速 + ReorderMerger 有序合并 + 文件契约、
    满载 file 期间 mic 插队、启动期死亡 fail-fast、运行期 SIGKILL 触发
@@ -25,6 +25,7 @@ import struct
 import threading
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -35,12 +36,13 @@ import config_server
 from config_server import ServerConfig
 from core.server.dispatcher import TaskDispatcher
 from core.server.schema import Task
-from core.server.state import WorkerState, make_task_key
+from core.server.state import ServerState, make_task_key
 from core.server.worker import start_worker
 from core.server.worker.process_manager import ProcessManager
 from core.server.worker.task_handler import TaskHandler
 from core.server.worker.worker import RecognizerWorker
 from tests.harness.fake_engine import ProgrammableFakeEngine
+from tests.harness.worker import IpcRecords
 
 ORIGINAL_SERVER_CONFIG = config_server.ServerConfig
 
@@ -107,24 +109,19 @@ def test_max_inflight_rejects_invalid(monkeypatch, bad):
 
 
 class GatedQueue:
-    """put 阻塞到测试放行为止（超时即 Full）；已放行的任务可读取。
-
-    派发线程被门挡住时会把队首任务取走等待投递：测试据此构造确定性的
-    「在途 + 缓冲」布局再开门，断言不依赖线程调度时序。
-    """
+    """Expose a failed dispatch attempt before the test opens the queue."""
 
     def __init__(self):
         self.gate = threading.Event()
+        self.attempted = threading.Event()
         self._items = []
         self._lock = threading.Lock()
 
-    def put(self, item, timeout=None):
-        deadline = time.monotonic() + (timeout if timeout is not None else 0)
-        while not self.gate.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+    def put(self, item, block=True, timeout=None):
+        if not self.gate.is_set():
+            self.attempted.set()
+            if not block or not self.gate.wait(timeout):
                 raise queue.Full()
-            time.sleep(0.002)
         with self._lock:
             self._items.append(item)
 
@@ -168,8 +165,7 @@ def test_dispatcher_mic_jumps_queued_file_segments():
     dispatcher = TaskDispatcher(downstream)
     try:
         dispatcher.put(make_pool_task("mic-a", "mic"))
-        # 等派发线程把 mic-a 取走（门关着卡在投递上），建立确定的在途布局
-        assert _wait_until(lambda: not dispatcher._buffers)
+        assert downstream.attempted.wait(1)
         dispatcher.put(make_pool_task("file-b1"))
         dispatcher.put(make_pool_task("file-b2"))
         dispatcher.put(make_pool_task("mic-c", "mic"))
@@ -187,7 +183,7 @@ def test_dispatcher_file_tasks_round_robin():
     dispatcher = TaskDispatcher(downstream)
     try:
         dispatcher.put(make_pool_task("ta1"))
-        assert _wait_until(lambda: not dispatcher._buffers)
+        assert downstream.attempted.wait(1)
         for label in ("tb1", "tc1", "ta2", "tb2", "tc2"):
             dispatcher.put(make_pool_task(label))
         downstream.gate.set()
@@ -198,33 +194,22 @@ def test_dispatcher_file_tasks_round_robin():
         dispatcher.close()
 
 
-def test_dispatcher_commands_dispatched_before_buffered_audio():
-    downstream = GatedQueue()
-    dispatcher = TaskDispatcher(downstream)
-    try:
-        dispatcher.put(make_pool_task("ta1"))
-        assert _wait_until(lambda: not dispatcher._buffers)
-        dispatcher.put(make_pool_task("gpu0", "cmd"))
-        dispatcher.put(make_pool_task("tb1"))
-        downstream.gate.set()
-        assert _wait_until(lambda: len(downstream.snapshot()) == 3)
-        order = [t.data.decode() for t in downstream.drain()]
-        # ta1 已在途；命令队列优先于其后缓冲的音频段
-        assert order == ["ta1", "gpu0", "tb1"]
-    finally:
-        dispatcher.close()
-
-
 def test_dispatcher_drops_terminal_and_deactivated_segments():
     state = SimpleNamespace(tasks={
-        make_task_key('ws', 'socket-task-done', 'task-done'):
+        make_task_key('ws', 'task-done', 'socket-task-done'):
             SimpleNamespace(status='DONE'),
+        make_task_key('ws', 'task-live', 'socket-task-live'):
+            SimpleNamespace(status='RECEIVING'),
+        make_task_key('ws', 'task-gone', 'socket-gone'):
+            SimpleNamespace(status='RECEIVING'),
+        make_task_key('http', 'job-gone'):
+            SimpleNamespace(status='RECEIVING'),
     })
     downstream = GatedQueue()
     dispatcher = TaskDispatcher(
         downstream,
         state=state,
-        sockets_id=["socket-task-live"],
+        sockets_id=["socket-task-live", "socket-task-done"],
         active_http_jobs=["job-live"],
     )
     try:
@@ -233,8 +218,7 @@ def test_dispatcher_drops_terminal_and_deactivated_segments():
         dispatcher.put(make_pool_task(
             "job-gone", owner_kind="http", socket_id=""))
         dispatcher.put(make_pool_task("task-live", socket_id="socket-task-live"))
-        # 三个失活/终态任务段全部派发前丢弃；活跃段被取走在途，缓冲清空
-        assert _wait_until(lambda: not dispatcher._buffers)
+        assert downstream.attempted.wait(1)
         downstream.gate.set()
         assert _wait_until(lambda: len(downstream.snapshot()) == 1)
         drained = [t.data.decode() for t in downstream.drain()]
@@ -248,8 +232,7 @@ def test_dispatcher_close_bounded_when_downstream_full():
     downstream.put("占位")  # 填满下游，制造派发线程永远投不进去的现场
     dispatcher = TaskDispatcher(
         downstream,
-        state=SimpleNamespace(tasks={}),
-        sockets_id=["socket-ta"],
+        sockets_id=["socket-ta1", "socket-ta2"],
         active_http_jobs=[],
     )
     try:
@@ -308,19 +291,16 @@ def test_task_handler_drain_batch_override_and_default(monkeypatch):
         make_pool_task(f"ta{i}", socket_id="socket-ta1") for i in range(1, 4)
     ]
     handler = TaskHandler(
-        ListQueue(tasks), SimpleNamespace(), ["socket-ta1"], WorkerState(),
-        drain_batch=1,
+        ListQueue(tasks), SimpleNamespace(), drain_batch=1,
     )
     assert handler.drain_queue() is True
-    assert sum(len(buf) for buf in handler.buffer._buffers.values()) == 1
+    assert len(handler.buffer) == 1
 
     monkeypatch.setattr(ServerConfig, "drain_batch", 2)
-    handler_default = TaskHandler(
-        ListQueue(tasks), SimpleNamespace(), ["socket-ta1"], WorkerState()
-    )
+    handler_default = TaskHandler(ListQueue(tasks), SimpleNamespace())
     assert handler_default.drain_batch == 2  # None 沿用 Config.drain_batch
     assert handler_default.drain_queue() is True
-    assert sum(len(buf) for buf in handler_default.buffer._buffers.values()) == 2
+    assert len(handler_default.buffer) == 2
 
 
 def test_drain_batch_is_backward_compatible_trailing_optional():
@@ -331,13 +311,8 @@ def test_drain_batch_is_backward_compatible_trailing_optional():
         assert param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
 
 
-def test_single_worker_start_keeps_legacy_five_arg_signature(monkeypatch):
-    """num_workers == 1 时按原 5 参数签名调用 start_worker。
-
-    回归护栏：既有探针 stub（tests/fixtures/http_fatal_exit_probe.py）不收
-    drain_batch，start() 恒传 kwargs={'drain_batch': None} 会令单 Worker 启动
-    即 TypeError 退出（PR #164 CI test_http_cleanup 8 例全红的根因）。
-    """
+def test_worker_start_payload_contains_only_queues_stdin_and_optional_drain(monkeypatch):
+    """Stub and real start_worker consume the same queue-only spawn payload."""
     import sys
 
     from core.server.worker import process_manager as pm_module
@@ -356,29 +331,15 @@ def test_single_worker_start_keeps_legacy_five_arg_signature(monkeypatch):
         def is_alive(self):
             return False
 
-    class StubManager:
-        def list(self):
-            return []
-
-        def shutdown(self):
-            return None
-
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: 0))
     monkeypatch.setattr(ServerConfig, "num_workers", 1)
     monkeypatch.setattr(pm_module, "Process", RecordingProcess)
-    monkeypatch.setattr(pm_module, "Manager", StubManager)
+    monkeypatch.setattr(ServerConfig, 'model_type', 'qwen_asr_mlx')
+    monkeypatch.setattr(ServerConfig, 'drain_batch', 9)
     monkeypatch.setattr(pm_module, "check_model", lambda: None)
 
     def make_state():
-        return SimpleNamespace(
-            queue_in=object(),
-            queue_out=object(),
-            sockets_id=None,
-            active_http_jobs=None,
-            recognize_process=None,
-            recognize_processes=[],
-            punc_model=None,
-        )
+        return ServerState(queue_in=object(), queue_out=object())
 
     manager = ProcessManager(SimpleNamespace(state=make_state()))
     manager._wait_for_models = lambda: None
@@ -388,7 +349,10 @@ def test_single_worker_start_keeps_legacy_five_arg_signature(monkeypatch):
     target, args, kwargs = recorded[0]
     assert target is start_worker
     assert kwargs == {}, f"单 Worker 不得传 drain_batch: {kwargs}"
-    assert len(args) == 5
+    assert args == (manager._worker_queue_in, manager.app.state.queue_out, 0)
+    assert isinstance(manager.app.state.queue_in, TaskDispatcher)
+    assert args[0]._maxsize == 9
+    manager.stop()
 
     # 多 Worker 路径必须仍显式传 drain_batch=1（单段取用不变式）
     monkeypatch.setattr(ServerConfig, "num_workers", 2)
@@ -404,6 +368,10 @@ def test_single_worker_start_keeps_legacy_five_arg_signature(monkeypatch):
     target, args, kwargs = recorded[0]
     assert target is start_worker
     assert kwargs == {"drain_batch": 1}
+    assert args == (pool._worker_queue_in, pool.app.state.queue_out, 0)
+    assert isinstance(pool.app.state.queue_in, TaskDispatcher)
+    assert args[0]._maxsize == 1
+    pool.stop()
 
 
 # --------------------------------------------- 真实多 Worker 进程池端到端
@@ -469,7 +437,7 @@ class PoolDelayEngine(ProgrammableFakeEngine):
 
 
 def pool_fake_start_worker(
-    queue_in, queue_out, sockets_id, stdin_fn, active_http_jobs,
+    queue_in, queue_out, stdin_fn,
     drain_batch=None, *, calls, options, startup_crash_index=None, startup_counter=None,
 ):
     """与生产 start_worker 同签名的 fake 入口（不接管 stdin、不加载真实模型）。"""
@@ -479,12 +447,15 @@ def pool_fake_start_worker(
             startup_counter.value += 1
         if index == startup_crash_index:
             os._exit(9)
-    handler = TaskHandler(
-        queue_in, queue_out, sockets_id, WorkerState(), active_http_jobs, drain_batch
-    )
-    handler.set_engine(PoolDelayEngine(calls=calls, **options))
-    queue_out.put({"loaded": True, "aligner": "loaded", "needs_punc": False})
-    handler.loop()
+    from core.server import worker as worker_package
+
+    def initialize(worker):
+        worker.handler.set_engine(PoolDelayEngine(calls=calls, **options))
+        worker.handler.queue_out.put({'loaded': True, 'aligner': 'loaded', 'needs_punc': False})
+
+    worker_package.RecognizerWorker.initialize = initialize
+    worker_package.setup_logger = lambda *args, **kwargs: None
+    start_worker(queue_in, queue_out, stdin_fn, drain_batch)
 
 
 class _FakeWebsocket:
@@ -515,7 +486,10 @@ def run_pool_server(info_queue, control_queue, calls, observed, *,
     # fork/spawn 继承的配置以本卡参数为准（仅本子进程内，不触碰测试进程）
     from config_server import ServerConfig
     ServerConfig.num_workers = num_workers
-    startup_counter = multiprocessing.Value("i", 0)
+    ctx = multiprocessing.get_context('spawn')
+    pm_module.Process = ctx.Process
+    pm_module.Queue = ctx.Queue
+    startup_counter = ctx.Value('i', 0)
     pm_module.start_worker = functools.partial(
         pool_fake_start_worker,
         calls=calls,
@@ -525,9 +499,7 @@ def run_pool_server(info_queue, control_queue, calls, observed, *,
     )
     pm_module.check_model = lambda: None  # fake 池没有真实模型可查
 
-    manager = multiprocessing.Manager()
-    state = ServerState()
-    state.queue_out = multiprocessing.Queue()
+    state = ServerState(queue_out=ctx.Queue())
     app = SimpleNamespace(state=state)
     process_manager = ProcessManager(app)
     # health_process_request 从 app 读 process_manager（生产 app 同形）
@@ -548,8 +520,7 @@ def run_pool_server(info_queue, control_queue, calls, observed, *,
             key = make_task_key("ws", task.task_id, task.socket_id)
             if key not in state.tasks:
                 begin_task(state, key, max_inflight_segments=64)
-            # 模拟 ws_recv 的连接注册：不登记则父进程调度器与 Worker 都会
-            # 按「owner 已失活」把该任务的段全部丢弃
+            # Simulate the registration made by ws_recv before segment submission.
             if task.socket_id not in state.sockets_id:
                 state.sockets_id.append(task.socket_id)
             register_segment_submission(state, key, time.monotonic(), seq_no=task.seq_no)
@@ -611,6 +582,10 @@ def run_pool_server(info_queue, control_queue, calls, observed, *,
                 continue
             if kind == "submit":
                 await submit_tasks(payload)
+            elif kind == 'probe_frame':
+                await submit_tasks(payload)
+                assert await asyncio.to_thread(process_manager._worker_queue_in._reader.poll, 5)
+                info_queue.put(('frame_started', None, None))
             elif kind == "shutdown":
                 stopping = True
         for task in [*relays, sender, monitor]:
@@ -621,7 +596,6 @@ def run_pool_server(info_queue, control_queue, calls, observed, *,
             await health_server.wait_closed()
         process_manager.stop()
         alive_after = [p.pid for p in process_manager._pool_processes() if p.is_alive()]
-        manager.shutdown()
         info_queue.put(("stopped", alive_after, None))
         # 主循环的 to_thread(control_queue.get) 已退出，之后不再向默认执行器提交；
         # wait=False + cancel_futures 只清队内未启动任务，收尾不阻塞退出。
@@ -637,6 +611,12 @@ def _pool_server_entry(**kwargs):
 
 
 def _pid_alive(pid: int) -> bool:
+    if Path('/proc').is_dir():
+        try:
+            status = Path(f'/proc/{pid}/stat').read_text()
+        except FileNotFoundError:
+            return False
+        return status.rsplit(') ', 1)[1].split()[0] != 'Z'
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -672,12 +652,12 @@ class PoolHandle:
         self.health_port = None
         self._info = None
         self._control = None
-        self._manager = None
+        self._records = None
 
     async def start(self):
-        self._manager = multiprocessing.Manager()
-        self.calls = self._manager.list()
-        self.observed = self._manager.list()
+        self._records = TemporaryDirectory()
+        self.calls = IpcRecords(Path(self._records.name) / 'calls.jsonl')
+        self.observed = IpcRecords(Path(self._records.name) / 'observed.jsonl')
         self._info = multiprocessing.Queue()
         self._control = multiprocessing.Queue()
         self.process = multiprocessing.Process(
@@ -693,7 +673,6 @@ class PoolHandle:
                 startup_crash_index=self.startup_crash_index,
                 enable_health=self.enable_health,
             ),
-            # 非 daemon：子进程要自拉 Manager 与 Worker；孤儿防护靠 setsid+killpg
         )
         self.process.start()
 
@@ -786,9 +765,8 @@ class PoolHandle:
             for q in (self._info, self._control):
                 if q is not None:
                     q.close()
-            if self._manager is not None:
-                self._manager.shutdown()
-                self._manager = None
+            if self._records is not None:
+                self._records.cleanup()
 
 
 POOL_ENGINE_KWARGS = dict(options=POOL_ENGINE_OPTIONS)
@@ -844,8 +822,8 @@ async def test_mic_jumps_queued_file_segments_under_full_pool():
         # mic 与末段 file 段都在调度器缓冲排队；file 末段先投、mic 后投，
         # 若 mic 优先失效则缓冲中的 file 段会先于 mic 被派发
         handle.submit([
-            make_pool_segment("task-mic", 0, total=1, source="mic"),
             make_pool_segment("task-file", 6, total=7, units=2),
+            make_pool_segment("task-mic", 0, total=1, source="mic"),
         ])
 
         deadline = time.monotonic() + 15
@@ -855,10 +833,8 @@ async def test_mic_jumps_queued_file_segments_under_full_pool():
             await asyncio.sleep(0.02)
         calls = handle.decode_calls()
         assert {c["task_id"] for c in calls[:3]} == {"task-file"}
-        # 在途段 {3,4}（有界队列内 + 调度器在途）被两个 Worker 几乎同时抢走，
-        # 跨进程 calls 记录先后可能是 [3,4] 也可能是 [4,3]，不钉其顺序；
-        # 必须钉死的是：mic(0) 严格压过 M 到达时仍在缓冲的 file 段 5/6。
-        # 若退化为纯 FIFO，5 会落入前三、0 会落到后二，断言必然变红
+        # At most one pre-admitted file segment was in IPC when mic arrived.
+        # Workers may report calls out of order; the unit test pins actual queue order.
         seqs = [c["start_sample"] // 1600 for c in calls[3:]]
         assert set(seqs[:3]) == {0, 3, 4}, f"mic 或在途段落入缓冲 file 段之后: {seqs}"
         assert set(seqs[3:]) == {5, 6}, f"缓冲 file 段被 mic 提前: {seqs}"
@@ -940,6 +916,41 @@ async def test_worker_sigkill_triggers_health_503_and_global_fail_fast():
         ]
         assert errors and errors[0]["task_id"] == "file-kill"
         handle.assert_no_survivors()
+    finally:
+        await handle.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('workers,partial_frame', [(1, False), (3, False), (1, True)])
+async def test_parent_sigkill_workers_exit_without_a_manager(workers, partial_frame):
+    handle = PoolHandle(num_workers=workers, enable_health=False)
+    try:
+        await handle.start()
+        assert await handle.wait_ready() == 'ready'
+        server_pid = handle.process.pid
+        children = set(map(int, Path(f'/proc/{server_pid}/task/{server_pid}/children').read_text().split()))
+        assert set(handle.worker_pids) <= children
+        for pid in children - set(handle.worker_pids):
+            assert b'import main' in Path(f'/proc/{pid}/cmdline').read_bytes()
+            assert b'multiprocessing.resource_tracker' in Path(f'/proc/{pid}/cmdline').read_bytes()
+        if partial_frame:
+            worker_pid = handle.worker_pids[0]
+            os.kill(worker_pid, signal.SIGSTOP)
+            assert await asyncio.to_thread(_wait_until, lambda: 'T' == Path(
+                f'/proc/{worker_pid}/stat'
+            ).read_text().rsplit(') ', 1)[1].split()[0])
+            # Wait for bytes from the actual Queue feeder while the reader is stopped.
+            # The payload is larger than a pipe buffer, so the frame cannot be complete.
+            tasks = [make_pool_segment('partial', 0, total=1, units=1024)]
+            handle._control.put(('probe_frame', tasks))
+            assert (await asyncio.to_thread(handle._info.get, True, 10))[0] == 'frame_started'
+        handle.process.kill()
+        await asyncio.to_thread(handle.process.join, 5)
+        assert handle.process.exitcode == -signal.SIGKILL
+        if partial_frame:
+            os.kill(worker_pid, signal.SIGCONT)
+        assert await asyncio.to_thread(_wait_until, lambda: not any(map(_pid_alive, children)), 5)
+        assert not handle.decode_calls()
     finally:
         await handle.cleanup()
 
