@@ -355,7 +355,9 @@ async def test_spawn_pool_serves_ws_and_http_without_active_owner_proxies(tmp_pa
     )
     try:
         job = await submit(harness, source, recovery)
-        messages = await transcribe(harness.ws_url, np.zeros(16000, dtype=np.float32), task_id='ws-pool')
+        messages = await transcribe(
+            harness.ws_url, np.zeros(16000, dtype=np.float32), task_id='ws-pool', seg_duration=5,
+        )
         assert messages[-1]['text_accu'] == '正文'
         assert (await wait_terminal(harness, recovery)).state == 'DONE'
         transcript = await get_file_result_http(harness.base_url, resume_path=recovery)
