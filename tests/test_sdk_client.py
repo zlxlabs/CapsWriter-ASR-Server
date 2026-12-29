@@ -28,51 +28,54 @@ sys.path.insert(0, str(REPO_ROOT / "sdk"))
 
 import capswriter_asr.client as sdk_client
 from capswriter_asr import AsrError, Transcript, transcribe_file
-from capswriter_asr.client import _count_decoded_samples as _real_count_decoded_samples
-from capswriter_asr.client import _transcode
 from capswriter_asr.outputs import _fmt_timestamp, write_srt
 
 
 @pytest_asyncio.fixture(autouse=True)
 async def assert_async_processes_are_reaped(monkeypatch):
-    original = asyncio.create_subprocess_exec
+    loop = asyncio.get_running_loop()
+    original = loop.subprocess_exec
     processes = []
 
     async def tracked(*args, **kwargs):
-        process = await original(*args, **kwargs)
-        processes.append(process)
-        return process
+        transport, protocol = await original(*args, **kwargs)
+        processes.append(transport)
+        return transport, protocol
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked)
-    yield
-    assert all(process.returncode is not None for process in processes), [
-        process.pid for process in processes if process.returncode is None
+    monkeypatch.setattr(loop, "subprocess_exec", tracked)
+    yield processes
+    assert all(process.get_returncode() is not None for process in processes), [
+        process.get_pid() for process in processes if process.get_returncode() is None
     ]
 
 
 @pytest.fixture(autouse=True)
 def fake_media_tools(tmp_path, monkeypatch):
-    """CI runner 不保证安装 ffmpeg；脚本保留真实 argv/stdout 子进程边界。
-
-    只 stub ffmpeg：SDK 已不依赖 ffprobe，改从自己发出的字节流解码累计样本数。
-    """
+    """Use real subprocess pipes without depending on installed media tools."""
     tool_dir = tmp_path / "media-tools"
     tool_dir.mkdir()
     args_log = tmp_path / "ffmpeg-argv.txt"
     ffmpeg = tool_dir / "ffmpeg"
     ffmpeg.write_text(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPSWRITER_TEST_FFMPEG_ARGV\"\n"
-        "printf 'synthetic-flac-stream0'\n",
+        f"#!{sys.executable}\n"
+        "import os, sys, wave\n"
+        "args = sys.argv[1:]\n"
+        "source = args[args.index('-i') + 1]\n"
+        "with open(os.environ['CAPSWRITER_TEST_FFMPEG_ARGV'], 'a') as log:\n"
+        "    print('\\n'.join(args), file=log)\n"
+        "if source == 'pipe:0':\n"
+        "    sys.stdin.buffer.read()\n"
+        "    size = os.environ.get('CAPSWRITER_TEST_ENCODED_BYTES')\n"
+        "    out = bytes(int(size)) if size else b'synthetic-flac-stream0'\n"
+        "else:\n"
+        "    with wave.open(source) as wav:\n"
+        "        out = bytes(wav.getnframes() * (4 if args[-2] == 'f32le' else 2))\n"
+        "sys.stdout.buffer.write(out)\n",
         encoding="utf-8",
     )
     ffmpeg.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tool_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("CAPSWRITER_TEST_FFMPEG_ARGV", str(args_log))
-
-    async def fake_decoded_samples(*_args):
-        return 16000
-
-    monkeypatch.setattr(sdk_client, "_count_decoded_samples", fake_decoded_samples)
     return args_log
 
 
@@ -251,55 +254,45 @@ async def accept_and_finish(ws, state):
 @pytest.mark.asyncio
 async def test_flac_upload_matches_transcode_and_v2_frames(fake_media_tools, tmp_path):
     audio_path = make_audio(tmp_path / "source.wav", 5)
-    expected = await _transcode(audio_path, "flac")
-    assert fake_media_tools.read_text(encoding="utf-8").splitlines() == [
-        "-nostdin",
-        "-i",
-        str(audio_path),
-        "-map",
-        "0:a:0",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "-f",
-        "flac",
-        "pipe:1",
-    ]
     async with fake_v2_server(accept_and_finish) as (url, state):
         transcript = await transcribe_file(audio_path, url)
+    common = ["-nostdin", "-hide_banner", "-loglevel", "error", "-xerror"]
+    assert fake_media_tools.read_text(encoding="utf-8").splitlines() == [
+        *common, "-i", str(audio_path), "-map", "0:a:0",
+        "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1",
+        *common, "-f", "s16le", "-ar", "16000", "-ac", "1",
+        "-i", "pipe:0", "-f", "flac", "pipe:1",
+    ]
     assert isinstance(transcript, Transcript)
-    assert b"".join(base64.b64decode(frame["data"]) for frame in state["frames"]) == expected
+    assert b"".join(base64.b64decode(frame["data"]) for frame in state["frames"]) == b"synthetic-flac-stream0"
     assert state["frames"]
     task_ids = {frame["task_id"] for frame in state["frames"]}
     assert len(task_ids) == 1
     assert all(frame["encoding"] == "flac" for frame in state["frames"])
     assert all(len(base64.b64decode(frame["data"])) <= 256 * 1024 for frame in state["frames"])
     assert state["frames"][-1]["is_final"] is True
-    assert state["frames"][-1]["samples_total"] == 16000
+    assert state["frames"][-1]["samples_total"] == 5 * 16000
     assert all("samples_total" not in frame for frame in state["frames"][:-1])
     assert transcript.raw["type"] == "result"
 
 
 @pytest.mark.asyncio
-async def test_raw_f32le_frames_are_at_most_sixty_seconds(tmp_path, monkeypatch):
-    audio_path = make_audio(tmp_path / "source.wav")
-    pcm = b"\0" * (61 * 16000 * 4 + 4)
-    monkeypatch.setattr(sdk_client, "_transcode", lambda *_: asyncio.sleep(0, result=pcm))
+async def test_raw_f32le_frames_are_at_most_sixty_seconds(tmp_path):
+    samples = 61 * 16000 + 1
+    audio_path = make_audio(tmp_path / "source.wav", samples / 16000)
     async with fake_v2_server(accept_and_finish) as (url, state):
         await transcribe_file(audio_path, url, encoding="f32le")
     chunks = [base64.b64decode(frame["data"]) for frame in state["frames"]]
     assert len(chunks) == 2
     assert all(len(chunk) // 4 <= 60 * 16000 for chunk in chunks)
     assert [frame["is_final"] for frame in state["frames"]] == [False, True]
-    assert state["frames"][-1]["samples_total"] == len(pcm) // 4
+    assert state["frames"][-1]["samples_total"] == samples
 
 
 @pytest.mark.asyncio
 async def test_progress_is_received_before_upload_finishes(tmp_path, monkeypatch):
     audio_path = make_audio(tmp_path / "source.wav")
-    pcm = b"\0" * (3 * 256 * 1024)
-    monkeypatch.setattr(sdk_client, "_transcode", lambda *_: asyncio.sleep(0, result=pcm))
+    monkeypatch.setenv("CAPSWRITER_TEST_ENCODED_BYTES", str(3 * 256 * 1024))
     sent = {"final_send_returned": False}
     progress_seen = asyncio.Event()
     original_connect = websockets.connect
@@ -650,8 +643,7 @@ async def test_receive_idle_budget_does_not_fire_while_uploads_keep_succeeding(
     「上传阶段已在监视」；上传完成后上行一停，就按 idle 失败。
     """
     audio_path = make_audio(tmp_path / "source.wav")
-    pcm = b"\0" * (5 * 256 * 1024)
-    monkeypatch.setattr(sdk_client, "_transcode", lambda *_: asyncio.sleep(0, result=pcm))
+    monkeypatch.setenv("CAPSWRITER_TEST_ENCODED_BYTES", str(5 * 256 * 1024))
     original_connect = websockets.connect
     idle_timeout = 1.0
     send_delay = 0.5
@@ -1214,7 +1206,7 @@ async def test_send_failure_surfaces_as_connection_lost(tmp_path, monkeypatch):
 async def test_transcode_failure_uses_decode_failed(monkeypatch, tmp_path):
     monkeypatch.setattr(sdk_client.shutil, "which", lambda _name: None)
     with pytest.raises(AsrError) as caught:
-        await _transcode(tmp_path / "source.wav", "flac")
+        await sdk_client._stream_audio(tmp_path / "source.wav", "flac", None)
     assert caught.value.code == "decode_failed"
 
 
@@ -1251,24 +1243,95 @@ def test_legacy_srt_segmentation_and_timestamp_rounding(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_count_decoded_samples_allows_decoder_exit_before_stdin_close(
-    tmp_path, monkeypatch
-):
-    """回归锁死：解码子进程不读 stdin 即退出 0 时，样本计数不得误报 decode_failed。
+async def test_encoder_exit_before_consuming_pcm_uses_decode_failed(tmp_path):
+    """Unlike the old recount consumer, the encoder must not discard submitted PCM."""
+    source = make_audio(tmp_path / "source.wav", 60)
+    ffmpeg = tmp_path / "media-tools" / "ffmpeg"
+    ffmpeg.write_text(
+        "#!/bin/sh\n"
+        "case \" $* \" in\n"
+        "  *' -i pipe:0 '*) printf 'synthetic-flac-stream0'; exit 0;;\n"
+        "  *) exec dd if=/dev/zero bs=65536 count=30 2>/dev/null;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    async with fake_v2_server(accept_and_finish) as (url, state):
+        with pytest.raises(AsrError, match="ffmpeg") as caught:
+            await transcribe_file(source, url, deadline_total=5)
+    assert caught.value.code == "decode_failed"
+    assert not state["final_received"]
 
-    经真实 asyncio 子进程路径复现 CI 偶发「无法读取 ffmpeg 解码输出:
-    Connection lost」：输入大于管道缓冲，feed 的 drain 必然在子进程退出后返回，
-    修复前稳定红。
-    """
-    tool_dir = tmp_path / "decoder-exit-tools"
-    tool_dir.mkdir()
-    ffmpeg = tool_dir / "ffmpeg"
-    ffmpeg.write_text("#!/bin/sh\nprintf 'synthetic-flac-stream0'\n", encoding="utf-8")
-    ffmpeg.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tool_dir}{os.pathsep}{os.environ['PATH']}")
-    large_audio = b"synthetic-flac-stream0" * (1024 * 1024 // 22 + 1)
-    samples = await _real_count_decoded_samples(large_audio, "flac")
-    assert samples == 11
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["success", "cancel", "disconnect", "idle", "decoder", "encoder"])
+async def test_streams_before_eof_and_reaps_both_children(
+    end, tmp_path, monkeypatch, assert_async_processes_are_reaped,
+):
+    source = make_audio(tmp_path / "source.wav")
+    release = tmp_path / "release"
+    monkeypatch.setenv("CAPSWRITER_RELEASE", str(release))
+    monkeypatch.setenv("CAPSWRITER_END", end)
+    ffmpeg = tmp_path / "media-tools" / "ffmpeg"
+    ffmpeg.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, time\n"
+        "encoder = 'pipe:0' in sys.argv\n"
+        "if encoder: assert len(sys.stdin.buffer.read(2)) == 2\n"
+        "sys.stdout.buffer.write(b'x' * (262145 if encoder else 2))\n"
+        "sys.stdout.buffer.flush()\n"
+        "while not os.path.exists(os.environ['CAPSWRITER_RELEASE']): time.sleep(.01)\n"
+        "end = os.environ['CAPSWRITER_END']\n"
+        "if end == ('encoder' if encoder else 'decoder'): sys.exit(end + ' failed')\n"
+        "if encoder:\n"
+        "    sys.stdin.buffer.read()\n"
+        "else:\n"
+        "    sys.stdout.buffer.write(b'xx')\n"
+        "if end != 'success': time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    first = asyncio.Event()
+
+    async def handle(ws, state):
+        state["frames"].append(json.loads(await ws.recv()))
+        first.set()
+        if end == "disconnect":
+            await ws.close()
+        else:
+            await accept_and_finish(ws, state)
+
+    async with fake_v2_server(handle) as (url, state):
+        caller = asyncio.create_task(transcribe_file(source, url, idle_timeout=2, deadline_total=8))
+        try:
+            async with asyncio.timeout(5):
+                await first.wait()
+            procs = assert_async_processes_are_reaped
+            assert len(procs) == 2 and all(p.get_returncode() is None for p in procs)
+            frame = state["frames"][0]
+            assert frame["is_final"] is False and "samples_total" not in frame
+            assert base64.b64decode(frame["data"]) == b"x" * 262144
+            if end in {"success", "decoder", "encoder"}:
+                release.touch()
+            if end == "success":
+                assert isinstance(await caller, Transcript)
+                assert state["frames"][1]["samples_total"] == 2
+                assert base64.b64decode(state["frames"][1]["data"]) == b"x"
+            elif end == "cancel":
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+            else:
+                code = {"idle": "timeout", "disconnect": "connection_lost"}.get(end, "decode_failed")
+                with pytest.raises(AsrError) as caught:
+                    await caller
+                assert caught.value.code == code
+                if end in {"decoder", "encoder"}:
+                    assert f"{end} failed" in caught.value.message
+            assert all(p.get_returncode() is not None for p in procs)
+            assert state["final_received"] is (end == "success")
+        finally:
+            if not caller.done():
+                caller.cancel()
+            await asyncio.gather(caller, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,7 @@
 """SDK 实际压缩字节流与样本数声明的回归测试。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -17,7 +18,8 @@ import soundfile as sf
 import websockets
 from websockets.datastructures import Headers
 
-from sdk.capswriter_asr import Transcript, transcribe_file
+from core.server.connection.audio_decoder import AudioDecoder
+from sdk.capswriter_asr import AsrError, Transcript, transcribe_file
 from sdk.capswriter_asr import client as sdk_client
 
 
@@ -182,6 +184,21 @@ async def _capture_server():
         yield f"ws://127.0.0.1:{port}", state
 
 
+async def _server_decoded_samples(frames, encoding):
+    async with AudioDecoder(encoding) as decoder:
+        async def feed():
+            for frame in frames:
+                await decoder.feed(base64.b64decode(frame["data"]))
+            await decoder.finish()
+
+        async def consume():
+            async for _ in decoder.pcm_chunks():
+                pass
+
+        await asyncio.gather(feed(), consume())
+        return decoder.samples_emitted
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fixture_name", ["shortened", "mismatched"])
 @pytest.mark.parametrize("encoding", ["flac", "ogg_opus"])
@@ -202,6 +219,8 @@ async def test_compressed_samples_total_matches_actual_sent_stream(
     assert not state["errors"]
     assert state["frames"][-1]["is_final"] is True
     assert state["frames"][-1]["samples_total"] == expected_samples
+    assert await _server_decoded_samples(state["frames"], encoding) == expected_samples
+    assert all(not frame["is_final"] and "samples_total" not in frame for frame in state["frames"][:-1])
     assert all(frame["encoding"] == encoding for frame in state["frames"])
 
 
@@ -226,47 +245,37 @@ async def test_raw_samples_total_matches_sent_bytes(
     assert isinstance(transcript, Transcript)
     assert sent_payload_bytes > 0
     assert state["frames"][-1]["samples_total"] == sent_payload_bytes // sample_width
+    assert await _server_decoded_samples(state["frames"], encoding) == sent_payload_bytes // sample_width
 
 
 @pytest.mark.asyncio
-async def test_deadline_uses_decoded_sample_count(monkeypatch, tmp_path):
-    source = tmp_path / "source.wav"
-    sf.write(source, np.zeros(16000, dtype=np.float32), 16000, subtype="FLOAT")
-    deadlines = []
+async def test_deadline_uses_decoded_sample_count(monkeypatch, mismatched_tracks_mp4):
+    measured = []
+    original = sdk_client._auto_budget
 
-    async def no_health_check(*_args):
-        return None
+    def record_budget(duration):
+        measured.append((original(duration), duration))
+        return original(duration)
 
-    async def fake_transcode(*_args):
-        return b"compressed"
-
-    async def fake_count(*_args):
-        return 600 * 16000
-
-    async def finish(*_args, **_kwargs):
-        return Transcript(text="ok", tokens=[], timestamps=[], duration=0, raw={})
-
-    monkeypatch.setattr(sdk_client, "_check_server", no_health_check)
-    monkeypatch.setattr(sdk_client, "_transcode", fake_transcode)
-    monkeypatch.setattr(sdk_client, "_count_decoded_samples", fake_count)
-    monkeypatch.setattr(sdk_client, "_transcribe_connected", finish)
-
-    original_set_deadline = sdk_client._operation
-
-    def record_deadline(seconds, *, duration=None):
-        deadlines.append((seconds, duration))
-
-    async def operation_with_observation(*args, **kwargs):
-        kwargs["set_deadline"] = record_deadline
-        return await original_set_deadline(*args, **kwargs)
-
-    monkeypatch.setattr(sdk_client, "_operation", operation_with_observation)
-    transcript = await transcribe_file(source, "ws://127.0.0.1:1", encoding="flac")
-
+    monkeypatch.setattr(sdk_client, "_auto_budget", record_budget)
+    async with _capture_server() as (url, state):
+        transcript = await transcribe_file(mismatched_tracks_mp4, url, encoding="flac")
     assert transcript.text == "ok"
-    # 预算由解码出的 600 秒算出（_auto_budget(600) = 600*4+120 = 2520），不是源 WAV
-    # 容器的 1 秒（那会得到 124）；第二项是随预算一起回传的音频时长。
-    assert deadlines == [(2520.0, 600.0)]
+    duration = _decoded_sample_count(mismatched_tracks_mp4) / 16000
+    assert duration < 61  # The video track, and thus the container, lasts 300 seconds.
+    assert state["frames"][-1]["samples_total"] == duration * 16000
+    assert measured == [(duration * 4 + 120, duration)]
+
+
+@pytest.mark.asyncio
+async def test_short_opus_samples_include_resampler_safe_padding(tmp_path):
+    source = tmp_path / "tiny.wav"
+    sf.write(source, np.zeros(24, dtype=np.int16), 16000)
+    async with _capture_server() as (url, state):
+        transcript = await transcribe_file(source, url, encoding="ogg_opus")
+    assert isinstance(transcript, Transcript)
+    assert state["frames"][-1]["samples_total"] == 320
+    assert await _server_decoded_samples(state["frames"], "ogg_opus") == 320
 
 
 @pytest.mark.asyncio

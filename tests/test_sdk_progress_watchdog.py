@@ -335,12 +335,13 @@ def short_s16le_audio(tmp_path) -> Path:
     return path
 
 
-def _parse_stall_counts(message: str) -> tuple[int, int, int]:
-    """从停滞消息里解出「已发送 N/M 帧」与「收到中间结果 K 条」。"""
-    frames = re.search(r"已发送 (\d+)/(\d+) 帧", message)
+def _parse_stall_counts(message: str) -> tuple[int, int | None, int]:
+    """Read the sent count and the total, which is unknown before EOF."""
+    frames = re.search(r"已发送 (\d+)/(\d+|未知) 帧", message)
     results = re.search(r"收到中间结果 (\d+) 条", message)
     assert frames and results, f"停滞消息缺少计数事实：{message}"
-    return int(frames.group(1)), int(frames.group(2)), int(results.group(1))
+    total = None if frames.group(2) == "未知" else int(frames.group(2))
+    return int(frames.group(1)), total, int(results.group(1))
 
 
 def _pending_sdk_tasks() -> list[str]:
@@ -385,9 +386,9 @@ async def test_blocked_upload_with_silent_server_fails_on_idle_before_upload_don
 
     assert isinstance(error, AsrError) and error.code == "timeout", error
     sent, total, results = _parse_stall_counts(error.message)
-    assert total == FRAME_TOTAL, f"总帧数应等于真实上传帧数：{error.message}"
-    assert sent < total, (
-        f"被测前提不成立：上传其实已经发完（{sent}/{total}），本用例没有造出背压"
+    assert total is None, f"流式上传在转码 EOF 前不应猜总帧数：{error.message}"
+    assert 0 < sent < FRAME_TOTAL, (
+        f"被测前提不成立：已发帧数没有落在上传途中（{sent}/{FRAME_TOTAL}）"
     )
     assert results == 0
     assert error.message.startswith("上传连续"), error.message
@@ -904,10 +905,16 @@ async def _wait_for_frames(remote: FakeRemote, count: int, *, timeout: float) ->
     return remote.frames_read >= count
 
 
-def test_scenario_constants_match_the_real_frame_layout():
-    """场景常量必须与真实上传帧布局一致，否则矩阵测的不是被测条件。"""
-    from sdk.capswriter_asr.client import _audio_frame_count
+@pytest.mark.asyncio
+async def test_scenario_constants_match_the_real_frame_layout(long_s16le_audio):
+    """Verify the actual frame layout of the backpressure fixture."""
+    sizes = []
 
-    assert _audio_frame_count(16000 * 2 * AUDIO_SECONDS, "s16le") == FRAME_TOTAL
+    async def collect(chunk):
+        sizes.append(len(chunk))
+
+    final, samples = await sdk_client._stream_audio(long_s16le_audio, "s16le", collect)
+    assert [*sizes, len(final)] == [FRAME_SECONDS * 16000 * 2] * FRAME_TOTAL
+    assert samples == 16000 * AUDIO_SECONDS
     assert FRAME_TOTAL >= 6, "帧数太少，回环 socket 可能把整份负载吞下，背压前提不成立"
     assert inspect.iscoroutinefunction(transcribe_file)

@@ -4,8 +4,7 @@
 实测三种写法的 flac 产物字节数完全相同（无 METADATA_BLOCK_PICTURE 块），
 所以「产物体积一致」是恒真断言；耗时倍率则随机器与样本大小剧烈波动，不适合做 CI 判据。
 
-本文件不使用 tests/test_sdk_client.py 里的 fake_media_tools autouse fixture，
-不装任何 ffmpeg 假可执行文件，也不 monkeypatch _count_decoded_samples。
+This module records actual subprocess arguments and uses real ffmpeg output.
 """
 from __future__ import annotations
 
@@ -15,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from sdk.capswriter_asr import AsrError
 from sdk.capswriter_asr import client as sdk_client
@@ -80,25 +80,33 @@ def av_mp4(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _make_av_mp4(tmp_path_factory.mktemp("transcode-track") / "with-video.mp4")
 
 
-@pytest.fixture
-def captured_ffmpeg_argv(monkeypatch):
-    """包装真实 create_subprocess_exec，记录 SDK 实际发出的每条 argv。
-
-    包装而非替换：子进程仍然是真 ffmpeg，被测的是 SDK 传给它的参数。
-    """
+@pytest_asyncio.fixture
+async def captured_ffmpeg_argv(monkeypatch):
+    """Record argv while running the real subprocesses."""
     calls: list[list[str]] = []
-    original = asyncio.create_subprocess_exec
+    loop = asyncio.get_running_loop()
+    original = loop.subprocess_exec
 
-    async def spy(*args, **kwargs):
+    async def spy(protocol_factory, *args, **kwargs):
         calls.append(list(args))
-        return await original(*args, **kwargs)
+        return await original(protocol_factory, *args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    monkeypatch.setattr(loop, "subprocess_exec", spy)
     return calls
 
 
+async def _transcode_bytes(path, encoding):
+    frames = []
+
+    async def collect(chunk):
+        frames.append(chunk)
+
+    tail, _ = await sdk_client._stream_audio(path, encoding, collect)
+    return b"".join([*frames, tail])
+
+
 def _argv_for_source(calls: list[list[str]], path: Path) -> list[str]:
-    """挑出「输入是本测试样本文件」的那条 argv（排除 pipe:0 的样本计数调用）。"""
+    """挑出「输入是本测试样本文件」的那条 argv（排除 pipe:0 的 PCM 编码调用）。"""
     for argv in calls:
         if "-i" in argv and str(path) in argv:
             return argv
@@ -110,7 +118,7 @@ async def test_transcode_argv_maps_only_first_audio_track(captured_ffmpeg_argv, 
     source = av_mp4
     assert not captured_ffmpeg_argv, "样本生成阶段不应触发 SDK 的转码子进程"
 
-    audio = await sdk_client._transcode(source, "flac")
+    audio = await _transcode_bytes(source, "flac")
 
     argv = _argv_for_source(captured_ffmpeg_argv, source)
     assert "-map" in argv and _TRACK_SPEC in argv, f"argv 缺少音轨选择: {argv}"
@@ -137,10 +145,17 @@ async def test_transcode_argv_maps_first_track_for_every_encoding(
 ):
     source = av_mp4
 
-    await sdk_client._transcode(source, encoding)
+    await _transcode_bytes(source, encoding)
 
     argv = _argv_for_source(captured_ffmpeg_argv, source)
     assert argv[argv.index("-map") + 1] == _TRACK_SPEC, f"{encoding} 未显式选第一条音轨: {argv}"
+    if encoding in {"flac", "ogg_opus"}:
+        assert len(captured_ffmpeg_argv) == 2
+        encoder = captured_ffmpeg_argv[1]
+        assert encoder[encoder.index("-f") + 1] == "s16le"
+        assert encoder[encoder.index("-i") + 1] == "pipe:0"
+    else:
+        assert captured_ffmpeg_argv == [argv]
 
 
 @pytest.mark.asyncio
@@ -151,7 +166,7 @@ async def test_video_only_file_fails_fast_with_decode_failed(
     source = _make_video_only_mp4(tmp_path / "video-only.mp4")
 
     with pytest.raises(AsrError) as excinfo:
-        await sdk_client._transcode(source, "flac")
+        await _transcode_bytes(source, "flac")
 
     assert excinfo.value.code == "decode_failed"
     argv = _argv_for_source(captured_ffmpeg_argv, source)
@@ -177,10 +192,11 @@ async def test_multi_track_file_transcribes_first_audio_track(
         "-b:a", "128k",
         "-map", "0:a",
         "-map", "1:a",
+        "-ac:a:1", "2",
         str(source),
     )
 
-    audio = await sdk_client._transcode(source, "s16le")
+    audio = await _transcode_bytes(source, "s16le")
 
     argv = _argv_for_source(captured_ffmpeg_argv, source)
     assert argv[argv.index("-map") + 1] == _TRACK_SPEC
