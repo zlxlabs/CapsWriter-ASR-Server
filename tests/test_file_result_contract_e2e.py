@@ -104,16 +104,18 @@ async def test_file_mixed_cuts_publish_exact_duration_and_deduplicate_only_hard_
         seg_duration=5.0, seg_overlap=2.0, chunk_seconds=22.5,
     )
 
-    assert [(t.offset, t.overlap, t.trailing_overlap, t.is_final) for t in tasks] == [
-        (0.0, 0.0, 0.0, False), (6.0, 0.0, 2.0, False),
-        (11.0, 2.0, 0.0, False), (17.0, 0.0, 0.0, True),
-    ]
+    assert [len(t.data) // 4 for t in tasks] == [96000, 112000, 96000, 88000]
     assert [t.data for t in tasks] == [
         samples[:6 * sample_rate].tobytes(),
         samples[6 * sample_rate:13 * sample_rate].tobytes(),
         samples[11 * sample_rate:17 * sample_rate].tobytes(),
         samples[17 * sample_rate:].tobytes(),
     ]
+    assert [(t.offset, t.overlap, t.trailing_overlap, t.is_final) for t in tasks] == [
+        (0.0, 0.0, 0.0, False), (6.0, 0.0, 2.0, False),
+        (11.0, 2.0, 0.0, False), (17.0, 0.0, 0.0, True),
+    ]
+    assert [message["duration"] for message in messages[:-1]] == [6.0, 11.0, 17.0]
     final = messages[-1]
     assert final["duration"] == len(samples) / sample_rate
     assert final["text"] == final["text_accu"] == "继续" * 7
