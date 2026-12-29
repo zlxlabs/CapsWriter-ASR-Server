@@ -540,6 +540,7 @@ class HttpServer:
                 "sha256": row["sha256"],
             }
             await asyncio.to_thread(self._store._verify_source, snapshot)
+
         def commit_or_replay():
             # A single worker operation determines whether this request created the job.
             replayed = self._store.committed_job(upload_id, token)

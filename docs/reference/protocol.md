@@ -273,4 +273,4 @@ curl "$BASE/v1/jobs/$JOB_ID" -H "Authorization: Bearer $TOKEN"
 curl "$BASE/v1/jobs/$JOB_ID/result" -H "Authorization: Bearer $TOKEN"
 ```
 
-服务端持久化语义：单目录 OS 独占锁、SQLite（WAL + `synchronous=FULL` + `foreign_keys=ON` + `busy_timeout=0`）、提交顺序固定为「字节 → fsync → offset 记录 → ACK」，SQLite busy 不重试也不假装 ACK。重启只把旧 `QUEUED`/`RUNNING` 标为 `FAILED`（`server_restarted`），已确认前缀与已完成结果不动。HTTP 持久队列限制见 [`HttpStore`](../../core/server/http_store.py)，与 `CW_MAX_TASKS` 对运行中任务的限制分开计算。
+服务端持久化语义：单目录 OS 独占锁、SQLite（WAL + `synchronous=FULL` + `foreign_keys=ON` + `busy_timeout=0`）、提交顺序固定为「字节 → fsync → offset 记录 → ACK」，SQLite busy 不重试也不假装 ACK。重启只把旧 `QUEUED`/`RUNNING` 标为 `FAILED`（`server_restarted`），已确认前缀与已完成结果不动。HTTP 队列与磁盘限制见 [`HttpStore`](../../core/server/http_store.py)，与 `CW_MAX_TASKS` 对运行中任务的限制分开计算。

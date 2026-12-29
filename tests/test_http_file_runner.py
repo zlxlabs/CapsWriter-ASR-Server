@@ -437,7 +437,7 @@ async def test_real_container_upload_then_other_connection_takes_done_result(
         assert argv[1:] == [
             "-nostdin", "-hide_banner", "-loglevel", "error", "-i",
             str(harness.data_dir / "sources" / f"{handle.upload_id}.bin"),
-            "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1",
+            "-map", "0:a:0", "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1",
         ]
 
         # 5. 没有临时 PCM 文件，源引用与活跃 owner 都已释放
