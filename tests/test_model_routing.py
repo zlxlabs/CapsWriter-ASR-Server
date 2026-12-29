@@ -141,7 +141,8 @@ async def test_sdk_rejects_direct_server_model_before_websocket(monkeypatch, tmp
         websocket_calls.append(True)
         raise AssertionError("模型校验失败后不得建立 WebSocket")
 
-    monkeypatch.setattr(sdk_client, "_transcode", lambda *_args: awaitable_calls.append(True))
+    monkeypatch.setattr(sdk_client, "_stream_audio", lambda *_args: awaitable_calls.append(True))
+
     async def fake_get_health(_url):
         return (200, json.dumps({
             "protocol_version": 2,
@@ -162,12 +163,12 @@ async def test_sdk_rejects_direct_server_model_before_websocket(monkeypatch, tmp
 
 def test_sdk_model_is_optional_on_each_encoded_frame():
     without_model = json.loads(sdk_client._audio_frame(
-        b"", task_id="one", time_start=0, is_final=True, samples_total=0,
+        b"", task_id="one", time_start=0, samples_total=0,
         encoding="flac", seg_duration=15, seg_overlap=2,
         language=None, context=None, model=None,
     ))
     with_model = json.loads(sdk_client._audio_frame(
-        b"", task_id="two", time_start=0, is_final=False, samples_total=0,
+        b"", task_id="two", time_start=0, samples_total=None,
         encoding="flac", seg_duration=15, seg_overlap=2,
         language=None, context=None, model="qwen_asr_mlx",
     ))

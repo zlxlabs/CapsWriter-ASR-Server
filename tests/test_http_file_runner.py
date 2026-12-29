@@ -437,7 +437,7 @@ async def test_real_container_upload_then_other_connection_takes_done_result(
         assert argv[1:] == [
             "-nostdin", "-hide_banner", "-loglevel", "error", "-i",
             str(harness.data_dir / "sources" / f"{handle.upload_id}.bin"),
-            "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1",
+            "-map", "0:a:0", "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1",
         ]
 
         # 5. 没有临时 PCM 文件，源引用与活跃 owner 都已释放
@@ -1070,11 +1070,21 @@ async def _wait_path(path: Path, timeout: float = 20.0):
 
 
 async def _probe_release_order_segment_timeout(tmp_path, monkeypatch):
-    """segment_timeout 路径：真实独立服务子进程，验证落库前不释放 owner。"""
+    """segment_timeout 路径：真实独立服务子进程，验证落库前不释放 owner 且迟到结果不抢写 DONE。"""
     from tests.harness.server import ManagedHttpServerHarness
 
     install_recording_ffmpeg(tmp_path, monkeypatch)  # 建 shim 目录；子进程经 PATH 使用
-    stalled = dict(FAKE_ENGINE, delay_on_call=1, delay_seconds=4.0)
+    engine_entered = multiprocessing.Event()
+    engine_release = multiprocessing.Event()
+    engine_completed = multiprocessing.Event()
+    stalled = dict(
+        FAKE_ENGINE,
+        barrier_on_call=1,
+        barrier_entered=engine_entered,
+        barrier_release=engine_release,
+        barrier_completed=engine_completed,
+        barrier_timeout=60,
+    )
     source_a = make_container(tmp_path, "probe_a.mp3")
     source_b = make_container(tmp_path, "probe_b.mp3")
     marker = tmp_path / "persist-block.release"
@@ -1102,8 +1112,29 @@ async def _probe_release_order_segment_timeout(tmp_path, monkeypatch):
         )
         job_a = handle_a.job_id
         assert (await wait_state(harness, recovery_a, "RUNNING")).state == "RUNNING"
-        # 监控协程命中段超时 → 违规路径触发 → 卡在被阻塞的 FAILED 持久写
+        # 等 worker 进到第 1 次引擎调用，并且段超时触发 fail_job 卡在持久写之前。
+        assert await asyncio.to_thread(engine_entered.wait, 15)
         await _wait_path(entered, 20)
+
+        # 在 fail_job 仍卡住持久化写入期间，显式放行 worker 产出迟到的 final 结果，
+        # 锁死 HttpResultSink 绝不能抢先提交 DONE 覆盖超时终态。
+        engine_release.set()
+        assert await asyncio.to_thread(engine_completed.wait, 15)
+        loop = asyncio.get_running_loop()
+        final_deadline = loop.time() + 15
+        while True:
+            if any(
+                entry.get("event") == "segment"
+                and entry.get("task_id") == job_a
+                and entry.get("is_final") is True
+                for entry in harness.received
+            ):
+                break
+            if loop.time() >= final_deadline:
+                raise AssertionError(
+                    f"worker 未在持久写卡住窗口内产出 Job A 的迟到 final 段：{list(harness.calls)!r}"
+                )
+            await asyncio.sleep(0.02)
 
         async def sample() -> dict:
             row = harness.read_db(
@@ -1122,7 +1153,6 @@ async def _probe_release_order_segment_timeout(tmp_path, monkeypatch):
                 and s["decode_starts"] == 1
             )
 
-        loop = asyncio.get_running_loop()
         deadline = loop.time() + 10
         good_since = None
         violation = None
@@ -1137,15 +1167,18 @@ async def _probe_release_order_segment_timeout(tmp_path, monkeypatch):
                 break
             await asyncio.sleep(0.05)
         assert violation is None, (
-            f"R4 不变式被违反（owner/闸门先于持久化释放）：{violation}"
+            f"R4 不变式被违反（owner/闸门先于持久化释放，或迟到结果抢写 DONE）：{violation}"
         )
 
-        # 放行：先可靠落库再释放 owner，后续 Job 应获准执行且服务继续存活。
+        # 放行：先可靠落库 FAILED[inference_timeout] 再释放 owner，后续 Job 才获准执行。
         marker.write_text("release")
+        failed = await wait_terminal(harness, recovery_a, timeout=10)
+        assert (failed.state, failed.error_code) == ("FAILED", "inference_timeout")
         assert (await wait_terminal(harness, recovery_b, timeout=30)).state == "DONE"
         assert harness.process.is_alive(), "HTTP 段超时关闭了主服务"
     finally:
-        marker.write_text("release")  # 幂等：探针中途变红也要让子进程完成落库
+        marker.write_text("release")
+        engine_release.set()
         await harness.stop()
         await harness.cleanup()
 
@@ -1570,6 +1603,7 @@ async def test_http_result_size_check_serializes_only_small_metadata_per_segment
     class Runner:
         def __init__(self):
             self.failures = []
+            self._failing_jobs = set()
 
         async def fail_job(self, job_id, code, message):
             self.failures.append((job_id, code, message))
@@ -1612,6 +1646,7 @@ async def test_http_result_over_64_mib_keeps_result_too_large_error():
     class Runner:
         def __init__(self):
             self.failures = []
+            self._failing_jobs = set()
 
         async def fail_job(self, job_id, code, message):
             self.failures.append((job_id, code, message))
@@ -1628,3 +1663,61 @@ async def test_http_result_over_64_mib_keeps_result_too_large_error():
     assert runner.failures == [
         ("large-job", "result_too_large", "识别结果超过持久化上限")
     ]
+
+
+@pytest.mark.asyncio
+async def test_mark_running_runs_outside_admission_lock_and_rolls_back(tmp_path, monkeypatch):
+    """mark_running I/O 不得持有 admission_lock；返回 False 或抛错时回滚内存占位。"""
+    from core.server import http_file_runner as runner_module
+    from core.server.state import ServerState, make_task_key
+
+    monkeypatch.setattr(ServerConfig, "max_tasks", 2)
+    monkeypatch.setattr(runner_module, "ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    outcomes = [False, RuntimeError("sqlite busy")]
+
+    class FakeHttp:
+        async def job_source(self, job_id):
+            return {"path": tmp_path / f"{job_id}.wav", "options": {}, "time_submit": 1.0}
+
+        async def mark_running(self, job_id):
+            entered.set()
+            await release.wait()
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+    state = ServerState()
+    state.active_http_jobs = []
+    runner = runner_module.HttpFileRunner(state, FakeHttp())
+
+    # 1) mark_running 返回 False：等待期间不占 admission_lock，返回后回滚占位并唤醒等待者
+    task = asyncio.create_task(runner._run_under_gate("job-false"))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    await asyncio.wait_for(state.admission_lock.acquire(), timeout=0.5)
+    state.admission_lock.release()
+    assert make_task_key("http", "job-false") in state.tasks
+    state.task_slot_released.clear()
+    release.set()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert state.tasks == {}
+    assert state.active_http_jobs == []
+    assert state.task_slot_released.is_set()
+
+    # 2) mark_running 抛异常：同样回滚占位并把错误继续上抛
+    entered.clear()
+    release.clear()
+    state.task_slot_released.clear()
+    task = asyncio.create_task(runner._run_under_gate("job-err"))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    await asyncio.wait_for(state.admission_lock.acquire(), timeout=0.5)
+    state.admission_lock.release()
+    release.set()
+    with pytest.raises(RuntimeError, match="sqlite busy"):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert state.tasks == {}
+    assert state.active_http_jobs == []
+    assert state.task_slot_released.is_set()

@@ -41,6 +41,7 @@ from core.server.segmenter import PcmSegmenter
 from core.server.state import (
     TaskKey,
     begin_task,
+    count_active_tasks,
     ensure_server_runtime,
     make_task_key,
     note_audio_received,
@@ -108,7 +109,7 @@ class FileSourceDecoder:
             raise JobFailure("unsupported_encoding", "本机 PATH 中没有 ffmpeg")
         return [
             binary, "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-i", str(self.path),
+            "-i", str(self.path), "-map", "0:a:0",
             "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1",
         ]
 
@@ -308,9 +309,13 @@ class HttpResultSink:
     async def __call__(self, result: Result) -> None:
         key = make_task_key("http", result.task_id)
         record = self.state.tasks.get(key)
-        if record is None or record.status in {"DONE", "FAILED"}:
+        if (
+            record is None
+            or record.status in {"DONE", "FAILED"}
+            or result.task_id in self.runner._failing_jobs
+        ):
             self._size_estimators.pop(result.task_id, None)
-            # 迟到结果：已终态或已释放，绝不覆盖已提交的 DONE/FAILED
+            # 迟到结果：已终态、已释放或正在落库 FAILED，绝不覆盖终态
             logger.debug(f"丢弃终态或无主 HTTP 迟到结果 task={result.task_id}")
             return
         if result.error_code:
@@ -442,6 +447,9 @@ class HttpFileRunner:
         self.state = state
         self.http = http
         self._jobs: dict[str, asyncio.Task] = {}
+        # 已进入 fail_job 落库流程但尚未释放 owner/运行态的 job_id：
+        # 落库等待期间到达的迟到结果必须丢弃，绝不抢先写 DONE。
+        self._failing_jobs: set[str] = set()
         # 单一全局运行闸门：HTTP 主动运行最多 1 个 Job，未拿到闸门的 Job 保持
         # QUEUED，不解码、不占解码器与在途段；闸门在终态可靠落库之后才释放。
         self._run_gate = asyncio.Semaphore(1)
@@ -531,6 +539,7 @@ class HttpFileRunner:
         ensure_server_runtime(self.state)
         logger.error(f"HTTP 文件任务失败 job={job_id} code={code}：{message}")
         key = make_task_key("http", job_id)
+        self._failing_jobs.add(job_id)
         try:
             committed = await asyncio.wait_for(
                 self.http.fail_job(job_id, code), timeout=HTTP_FINALIZE_TIMEOUT
@@ -548,6 +557,7 @@ class HttpFileRunner:
         # 等待者并释放 owner/闸门，迟到失败不翻转已提交的 DONE/FAILED。
         transition_terminal(self.state, key, "FAILED", code=code)
         release_terminal_task(self.state, key)
+        self._failing_jobs.discard(job_id)
         if not committed:
             logger.info(f"HTTP 文件任务已终态，未覆盖失败状态 job={job_id}")
         return committed
@@ -580,6 +590,22 @@ class HttpFileRunner:
         )
         return segmenter
 
+    def _rollback_reservation(self, key: TaskKey, job_id: str, record) -> None:
+        """mark_running 未成功时回滚锁内占位；若 fail_job 已接管则留给它收尾。"""
+        if job_id in self._failing_jobs:
+            return
+        state = self.state
+        current = state.tasks.get(key)
+        if current is record and self._active(record):
+            state.tasks.pop(key, None)
+            state.pending_segments.pop(key, None)
+            merger = getattr(state, "reorder_merger", None)
+            if merger is not None:
+                merger.drop_task(key)
+            if state.active_http_jobs is not None and job_id in state.active_http_jobs:
+                state.active_http_jobs.remove(job_id)
+            state.task_slot_released.set()
+
     async def _run_under_gate(self, job_id: str) -> None:
         state = self.state
         descriptor = await self.http.job_source(job_id)
@@ -587,15 +613,35 @@ class HttpFileRunner:
         nominal, overlap = self._validate_options(options)
         time_start = float(descriptor["time_submit"])
         key = make_task_key("http", job_id)
-        # 取得运行资格后先把 QUEUED 持久化成 RUNNING：识别期间从另一连接查到的
-        # 必须来自 SQLite，而不是内存态；已终态的 Job 不再解码。
-        if not await self.http.mark_running(job_id):
+        ensure_server_runtime(state)
+        while True:
+            record = None
+            async with state.admission_lock:
+                if await count_active_tasks(state) < Config.max_tasks:
+                    register_http_job(state, job_id)
+                    begin_task(state, key, Config.max_inflight_segments)
+                    record = state.tasks[key]
+                else:
+                    state.task_slot_released.clear()
+            if record is not None:
+                break
+            await state.task_slot_released.wait()
+        try:
+            marked = await self.http.mark_running(job_id)
+        except BaseException:
+            self._rollback_reservation(key, job_id, record)
+            raise
+        if not marked:
             logger.info(f"HTTP 文件任务已终态，不再开始解码 job={job_id}")
+            self._rollback_reservation(key, job_id, record)
             return
-        # 先可靠登记活跃 owner，再投第一段：worker 侧才不会把段当无主丢弃
-        register_http_job(state, job_id)
-        begin_task(state, key, Config.max_inflight_segments)
-        record = state.tasks[key]
+        if (
+            job_id in self._failing_jobs
+            or state.tasks.get(key) is not record
+            or not self._active(record)
+        ):
+            logger.info(f"HTTP 文件任务在标记运行后已进入终态 job={job_id}")
+            return
         context = options.get("context") or ""
         language = options.get("language") or "auto"
         segmenter = self._new_segmenter()
