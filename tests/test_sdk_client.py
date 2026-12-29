@@ -61,15 +61,17 @@ def fake_media_tools(tmp_path, monkeypatch):
         "import os, sys, wave\n"
         "args = sys.argv[1:]\n"
         "source = args[args.index('-i') + 1]\n"
-        "if source == 'pipe:0': sys.stdin.buffer.read()\n"
-        "with open(os.environ['CAPSWRITER_TEST_FFMPEG_ARGV'], 'a') as log:\n"
+        "role = 'encoder' if source == 'pipe:0' else 'source'\n"
+        "with open(os.environ['CAPSWRITER_TEST_FFMPEG_ARGV'] + '.' + role, 'a') as log:\n"
         "    print('\\n'.join(args), file=log)\n"
         "if source == 'pipe:0':\n"
+        "    sys.stdin.buffer.read()\n"
         "    size = os.environ.get('CAPSWRITER_TEST_ENCODED_BYTES')\n"
         "    out = bytes(int(size)) if size else b'synthetic-flac-stream0'\n"
         "else:\n"
         "    with wave.open(source) as wav:\n"
-        "        out = bytes(wav.getnframes() * (4 if args[-2] == 'f32le' else 2))\n"
+        "        width = {'f32le': 4, 's24le': 3, 's16le': 2}[args[-2]]\n"
+        "        out = bytes(wav.getnframes() * width)\n"
         "sys.stdout.buffer.write(out)\n",
         encoding="utf-8",
     )
@@ -257,10 +259,12 @@ async def test_flac_upload_matches_transcode_and_v2_frames(fake_media_tools, tmp
     async with fake_v2_server(accept_and_finish) as (url, state):
         transcript = await transcribe_file(audio_path, url)
     common = ["-nostdin", "-hide_banner", "-loglevel", "error", "-xerror"]
-    assert fake_media_tools.read_text(encoding="utf-8").splitlines() == [
+    assert fake_media_tools.with_suffix(".txt.source").read_text().splitlines() == [
         *common, "-i", str(audio_path), "-map", "0:a:0",
-        "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1",
-        *common, "-f", "s16le", "-ar", "16000", "-ac", "1",
+        "-ar", "16000", "-ac", "1", "-f", "s24le", "pipe:1",
+    ]
+    assert fake_media_tools.with_suffix(".txt.encoder").read_text().splitlines() == [
+        *common, "-f", "s24le", "-ar", "16000", "-ac", "1",
         "-i", "pipe:0", "-f", "flac", "pipe:1",
     ]
     assert isinstance(transcript, Transcript)
@@ -283,9 +287,9 @@ async def test_raw_f32le_frames_are_at_most_sixty_seconds(tmp_path):
     async with fake_v2_server(accept_and_finish) as (url, state):
         await transcribe_file(audio_path, url, encoding="f32le")
     chunks = [base64.b64decode(frame["data"]) for frame in state["frames"]]
-    assert len(chunks) == 2
-    assert all(len(chunk) // 4 <= 60 * 16000 for chunk in chunks)
-    assert [frame["is_final"] for frame in state["frames"]] == [False, True]
+    assert sum(map(len, chunks)) == samples * 4
+    assert all(len(chunk) % 4 == 0 and len(chunk) // 4 <= 60 * 16000 for chunk in chunks)
+    assert [frame["is_final"] for frame in state["frames"]] == [False] * (len(chunks) - 1) + [True]
     assert state["frames"][-1]["samples_total"] == samples
 
 
@@ -376,7 +380,7 @@ async def test_final_result_returns_without_server_close(
 ):
     """issue #65 回归：final 已到达就必须返回，不等服务端关连接、不留悬挂任务。
 
-    复现形态对齐生产：短音频 → 单帧 is_final；服务端回完 final 后**保持连接打开**
+    复现形态对齐生产：服务端收到音频末帧并回发 final 后**保持连接打开**
     （仓库里的 accept_and_finish 会立刻关连接，恰好避开了这个竞态）。
     legacy_wait_for_semantics 把 CPython ≤3.11（= 生产 python:3.11-slim）的
     wait_for 吞取消语义装回去，使 3.12 的 CI 也能覆盖这条失效边界。
@@ -434,9 +438,9 @@ async def test_final_result_returns_without_server_close(
     assert transcript.text == "保持连接的 final。"
     assert state["final_received"]
     # 跨序列化契约：fake server 只按真实收到的帧回 final。
-    assert [frame["is_final"] for frame in state["frames"]] == [True]
+    assert [frame["is_final"] for frame in state["frames"]] == [False] * (len(state["frames"]) - 1) + [True]
     assert len({frame["task_id"] for frame in state["frames"]}) == 1
-    assert state["frames"][0]["samples_total"] == 16000
+    assert state["frames"][-1]["samples_total"] == 16000
     assert transcript.task_id == state["frames"][0]["task_id"]
 
 
@@ -476,7 +480,8 @@ async def test_final_result_returns_without_server_close_no_shim(
     assert returned, f"对照用例也不返回；outcome={outcome}"
     assert "error" not in outcome, outcome.get("error")
     assert leaked == [], f"SDK 内部任务未被回收：{leaked}"
-    assert state["frames"][0]["is_final"] is True
+    assert not [frame for frame in state["frames"][:-1] if frame["is_final"]]
+    assert state["frames"][-1]["is_final"] is True
 
 
 @pytest.mark.asyncio
@@ -532,6 +537,8 @@ async def test_upload_failure_is_not_masked_by_final_when_both_tasks_done(
 
         async def send(self, message):
             await self.ws.send(message)
+            if not json.loads(message)["is_final"]:
+                return
             await receive_ready.wait()
             await upload_gate
             raise OSError("connection reset by peer")
@@ -604,8 +611,8 @@ async def test_upload_failure_is_not_masked_by_final_when_both_tasks_done(
     assert "connection reset by peer" in caught_error.message
     assert state["connections"] == 1
     assert state["final_received"]
-    assert len(state["frames"]) == 1
-    frame = state["frames"][0]
+    assert not [frame for frame in state["frames"][:-1] if frame["is_final"]]
+    frame = state["frames"][-1]
     assert frame["is_final"] is True
     assert state["response_task_id"] == frame["task_id"]
     assert observed_same_done == [True], "send 异常与合法 final 未同轮进入 asyncio.wait done"
@@ -627,7 +634,8 @@ async def test_idle_timeout_still_fires_after_upload(tmp_path, fake_media_tools)
             await transcribe_file(audio_path, url, idle_timeout=1, deadline_total=30)
     assert caught.value.code == "timeout"
     assert caught.value.message.startswith("等待结果连续 1 秒没有进展")
-    assert "已发送 1/1 帧" in caught.value.message
+    count = len(state["frames"])
+    assert f"已发送 {count}/{count} 帧" in caught.value.message
     assert "收到中间结果 0 条" in caught.value.message
     assert time.monotonic() - started < 5
     assert state["frames"][-1]["is_final"] is True
@@ -643,7 +651,8 @@ async def test_receive_idle_budget_does_not_fire_while_uploads_keep_succeeding(
     「上传阶段已在监视」；上传完成后上行一停，就按 idle 失败。
     """
     audio_path = make_audio(tmp_path / "source.wav")
-    monkeypatch.setenv("CAPSWRITER_TEST_ENCODED_BYTES", str(5 * 256 * 1024))
+    monkeypatch.setattr(sdk_client, "_CHUNK_BYTES", 1024)
+    monkeypatch.setenv("CAPSWRITER_TEST_ENCODED_BYTES", str(5 * 1024))
     original_connect = websockets.connect
     idle_timeout = 1.0
     send_delay = 0.5
@@ -743,22 +752,22 @@ async def test_receive_idle_budget_does_not_fire_while_uploads_keep_succeeding(
     assert caller_alive_during_upload, "idle 预算在上传期间终止了调用"
     assert no_receive_during_upload, "上传期间 SDK 收到了服务端消息"
     assert getter_created_during_upload, "上传期间没有创建 idle Queue.get"
-    assert frames_before_final == [False, False, False, False]
+    assert len(frames_before_final) >= 4 and not any(frames_before_final)
     assert caller_finished, "上传完成后 idle 未在有界时间内结束调用"
     assert isinstance(error, AsrError) and error.code == "timeout", error
     # 上传完成后上行彻底停下：只能在「等待结果」阶段按 idle 失败，不能回退到
     # 「上传结束后等待服务端消息超时」这种把上传当成已完成前提的措辞。
     assert error.message.startswith("等待结果连续"), error.message
-    assert "已发送 5/5 帧" in error.message, error.message
+    expected_count = len(frames_before_final) + 1
+    assert f"已发送 {expected_count}/{expected_count} 帧" in error.message, error.message
     assert getter_observed_after_upload
     assert getter_tasks and all(task.done() for task in getter_tasks), getter_tasks
     assert final_send_returned_at is not None and first_send_at is not None
     upload_duration = final_send_returned_at - first_send_at
     assert upload_duration > idle_timeout * 1.8
-    assert len(send_durations) == 5
-    # 逐帧 send 时限已删除：这里的每帧耗时仍短于 idle，但不再是判据。
+    assert len(send_durations) == expected_count
     assert received_messages == []
-    assert [frame["is_final"] for frame in state["frames"]] == [False, False, False, False, True]
+    assert [frame["is_final"] for frame in state["frames"]] == [False] * (expected_count - 1) + [True]
 
 
 @pytest.mark.asyncio
@@ -869,7 +878,8 @@ async def main():
     print(json.dumps({{
         "text": transcript.text,
         "task_id_matches": transcript.task_id == observed["frames"][0]["task_id"],
-        "frames": len(observed["frames"]),
+        "final_flags": [f["is_final"] for f in observed["frames"]],
+        "samples_total": observed["frames"][-1]["samples_total"],
     }}, ensure_ascii=False))
 
 
@@ -891,7 +901,9 @@ asyncio.run(asyncio.wait_for(main(), timeout=45))
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     payload = json.loads(result.stdout.strip().splitlines()[-1])
-    assert payload == {"text": "子进程同步入口。", "task_id_matches": True, "frames": 1}
+    flags = payload.pop("final_flags")
+    assert flags == [False] * (len(flags) - 1) + [True]
+    assert payload == {"text": "子进程同步入口。", "task_id_matches": True, "samples_total": 88000}
 
 
 @pytest.mark.asyncio
@@ -1020,6 +1032,7 @@ async def test_blocked_send_with_silent_server_reports_idle_stall(tmp_path, monk
     audio_path = make_audio(tmp_path / "source.wav")
     original_connect = websockets.connect
     proxy_unspecified = object()
+    blocked_frames = []
 
     class BlockedSendConnection:
         def __init__(self, context_manager):
@@ -1038,7 +1051,8 @@ async def test_blocked_send_with_silent_server_reports_idle_stall(tmp_path, monk
             # SDK 在异常路径上靠它中止传输；测试替身必须和真实连接暴露同一个出口。
             return self.ws.transport
 
-        async def send(self, _message):
+        async def send(self, message):
+            blocked_frames.append(json.loads(message))
             await asyncio.Future()
 
         async def recv(self):
@@ -1059,7 +1073,9 @@ async def test_blocked_send_with_silent_server_reports_idle_stall(tmp_path, monk
             await transcribe_file(audio_path, url, idle_timeout=1, deadline_total=10)
     assert caught.value.code == "timeout"
     assert caught.value.message.startswith("上传连续 1 秒没有进展"), caught.value.message
-    assert "已发送 0/1 帧" in caught.value.message, caught.value.message
+    assert len(blocked_frames) == 1
+    total = "1" if blocked_frames[0]["is_final"] else "未知"
+    assert f"已发送 0/{total} 帧" in caught.value.message, caught.value.message
     assert "收到中间结果 0 条" in caught.value.message, caught.value.message
     assert time.monotonic() - started < 5
 
@@ -1263,7 +1279,7 @@ async def test_encoder_exit_before_consuming_pcm_uses_decode_failed(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("end", ["success", "cancel", "disconnect", "idle", "decoder", "encoder"])
+@pytest.mark.parametrize("end", ["success", "cancel", "disconnect", "idle", "decoder", "encoder", "early_final"])
 async def test_streams_before_eof_and_reaps_both_children(
     end, tmp_path, monkeypatch, assert_async_processes_are_reaped,
 ):
@@ -1276,8 +1292,8 @@ async def test_streams_before_eof_and_reaps_both_children(
         f"#!{sys.executable}\n"
         "import os, sys, time\n"
         "encoder = 'pipe:0' in sys.argv\n"
-        "if encoder: assert len(sys.stdin.buffer.read(2)) == 2\n"
-        "sys.stdout.buffer.write(b'x' * (262145 if encoder else 2))\n"
+        "if encoder: assert len(sys.stdin.buffer.read(3)) == 3\n"
+        "sys.stdout.buffer.write(b'x' * (17 if encoder else 3))\n"
         "sys.stdout.buffer.flush()\n"
         "while not os.path.exists(os.environ['CAPSWRITER_RELEASE']): time.sleep(.01)\n"
         "end = os.environ['CAPSWRITER_END']\n"
@@ -1285,17 +1301,23 @@ async def test_streams_before_eof_and_reaps_both_children(
         "if encoder:\n"
         "    sys.stdin.buffer.read()\n"
         "else:\n"
-        "    sys.stdout.buffer.write(b'xx')\n"
+        "    sys.stdout.buffer.write(b'xxx')\n"
         "if end != 'success': time.sleep(30)\n",
         encoding="utf-8",
     )
     first = asyncio.Event()
+    release_response = asyncio.Event()
 
     async def handle(ws, state):
         state["frames"].append(json.loads(await ws.recv()))
         first.set()
+        if end in {"disconnect", "early_final"}:
+            await release_response.wait()
         if end == "disconnect":
             await ws.close()
+        elif end == "early_final":
+            await ws.send(json.dumps(final_result(task_id=state["frames"][0]["task_id"])))
+            await ws.wait_closed()
         else:
             await accept_and_finish(ws, state)
 
@@ -1308,19 +1330,22 @@ async def test_streams_before_eof_and_reaps_both_children(
             assert len(procs) == 2 and all(p.get_returncode() is None for p in procs)
             frame = state["frames"][0]
             assert frame["is_final"] is False and "samples_total" not in frame
-            assert base64.b64decode(frame["data"]) == b"x" * 262144
+            assert base64.b64decode(frame["data"]) == b"x" * 17
+            release_response.set()
             if end in {"success", "decoder", "encoder"}:
                 release.touch()
             if end == "success":
                 assert isinstance(await caller, Transcript)
                 assert state["frames"][1]["samples_total"] == 2
-                assert base64.b64decode(state["frames"][1]["data"]) == b"x"
+                assert base64.b64decode(state["frames"][1]["data"]) == b""
             elif end == "cancel":
                 caller.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await caller
             else:
-                code = {"idle": "timeout", "disconnect": "connection_lost"}.get(end, "decode_failed")
+                code = {"idle": "timeout", "disconnect": "connection_lost", "early_final": "bad_request"}.get(
+                    end, "decode_failed"
+                )
                 with pytest.raises(AsrError) as caught:
                     await caller
                 assert caught.value.code == code
@@ -1329,6 +1354,7 @@ async def test_streams_before_eof_and_reaps_both_children(
             assert all(p.get_returncode() is not None for p in procs)
             assert state["final_received"] is (end == "success")
         finally:
+            release_response.set()
             if not caller.done():
                 caller.cancel()
             await asyncio.gather(caller, return_exceptions=True)

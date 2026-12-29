@@ -55,7 +55,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # 10 帧 ≈ 19.2 MB，远超回环 socket 在「对端停止读取」时能吞下的量，上传必然被卡住。
 AUDIO_SECONDS = 600
 FRAME_SECONDS = 60
-FRAME_TOTAL = AUDIO_SECONDS // FRAME_SECONDS
+READ_WINDOW_BYTES = FRAME_SECONDS * 16000 * 2
+LONG_AUDIO_BYTES = AUDIO_SECONDS * 16000 * 2
 IDLE = 1.0
 
 
@@ -103,6 +104,7 @@ class FakeRemote:
         self.peer_read_end: str | None = None
         # 读闸：清零后对端不再从 socket 取数据，内核接收窗口随即关闭，
         # 客户端 ws.send 会在真实背压下阻塞。
+        self.audio_bytes = 0
         self.read_gate = asyncio.Event()
         self.read_gate.set()
         # 下行结果闸：关掉后 keep_sending_results 停止发帧，用于把「最后一刻进展」
@@ -136,6 +138,7 @@ class FakeRemoteServer:
         on_upload_complete: str = "final",
         error_code: str = "decode_stalled",
         final_after_frames: int | None = None,
+        hold_open_after_final: bool = False,
     ) -> None:
         self.read_interval = read_interval
         self.progress_kind = progress_kind
@@ -144,6 +147,7 @@ class FakeRemoteServer:
         self.error_code = error_code
         # None = 等 is_final 帧；给整数则在读到第 N 帧时就发 final 并停止读取。
         self.final_after_frames = final_after_frames
+        self.hold_open_after_final = hold_open_after_final
         self.before_early_final = None
         self.remote = FakeRemote()
         self._server: asyncio.AbstractServer | None = None
@@ -207,16 +211,19 @@ class FakeRemoteServer:
                     remote.noise_sent += 1
 
         async def read_frames() -> None:
+            next_window = READ_WINDOW_BYTES
             while True:
                 # 读闸关闭后不再从 socket 取数据：内核接收窗口随即关闭，
                 # 客户端 ws.send 在真实背压下阻塞。
                 await remote.read_gate.wait()
-                if self.read_interval:
+                if self.read_interval and remote.audio_bytes >= next_window:
                     await asyncio.sleep(self.read_interval)
+                    next_window += READ_WINDOW_BYTES
                 frame = await self._read_frame(reader)
                 if frame is None:
                     return
                 remote.frames.append(frame)
+                remote.audio_bytes += len(base64.b64decode(frame["data"]))
                 remote.task_id = frame["task_id"]
                 if self.final_after_frames is not None and len(remote.frames) >= self.final_after_frames:
                     remote.read_gate.clear()
@@ -230,6 +237,9 @@ class FakeRemoteServer:
                 if not frame["is_final"]:
                     continue
                 await self._finish(writer)
+                if self.hold_open_after_final:
+                    remote.read_gate.clear()
+                    await remote.read_gate.wait()
                 if self.on_upload_complete != "silent":
                     return
                 # silent 形态：收完上传后仍保持连接，让客户端自己在 idle 上失败。
@@ -390,9 +400,9 @@ async def test_blocked_upload_with_silent_server_fails_on_idle_before_upload_don
     assert isinstance(error, AsrError) and error.code == "timeout", error
     sent, total, results = _parse_stall_counts(error.message)
     assert total is None, f"流式上传在转码 EOF 前不应猜总帧数：{error.message}"
-    assert 0 < sent < FRAME_TOTAL, (
-        f"被测前提不成立：已发帧数没有落在上传途中（{sent}/{FRAME_TOTAL}）"
-    )
+    assert sent > 0
+    assert 0 < remote.audio_bytes < LONG_AUDIO_BYTES
+    assert not remote.frames[-1]["is_final"]
     assert results == 0
     assert error.message.startswith("上传连续"), error.message
     assert "距最近进展" in error.message
@@ -408,7 +418,7 @@ async def test_blocked_upload_with_silent_server_fails_on_idle_before_upload_don
 @pytest.mark.asyncio
 async def test_successful_sends_keep_upload_alive_past_one_idle_window(long_s16le_audio):
     """上传耗时超过一个 idle 窗口，但每帧都真的发出去 → 上传途中不得误报无进展。"""
-    read_interval = 0.35  # 每 ~0.35 秒放行一帧 < idle 1 秒
+    read_interval = 0.35  # Pace each audio window rather than each variable-sized WS frame.
     async with FakeRemoteServer(
         read_interval=read_interval, progress_kind="none", on_upload_complete="silent"
     ) as server:
@@ -417,20 +427,25 @@ async def test_successful_sends_keep_upload_alive_past_one_idle_window(long_s16l
             transcribe_file(long_s16le_audio, server.url, encoding="s16le",
                             idle_timeout=IDLE, deadline_total=90)
         )
-        mid = await _wait_for_frames(remote, 4, timeout=20)
+        started = time.monotonic()
+        async with asyncio.timeout(20):
+            while remote.audio_bytes < READ_WINDOW_BYTES * 5:
+                await asyncio.sleep(0.05)
+        elapsed_mid_upload = time.monotonic() - started
         alive_mid_upload = not caller.done()
-        frames_mid_upload = remote.frames_read
+        bytes_mid_upload = remote.audio_bytes
         done, _ = await asyncio.wait({caller}, timeout=60)
         leaked = _pending_sdk_tasks()
 
-    assert mid, "假服务端在超时前没有收到任何帧"
-    assert frames_mid_upload < FRAME_TOTAL, "观察点必须落在上传途中"
+    assert elapsed_mid_upload > IDLE, "上传观察点未跨过一个 idle 窗口"
+    assert 0 < bytes_mid_upload < LONG_AUDIO_BYTES, "观察点必须落在上传途中"
     assert alive_mid_upload, "上传仍在推进时被误报为双向无进展"
     assert caller in done
     error = caller.exception()
     assert isinstance(error, AsrError) and error.code == "timeout", error
     sent, total, results = _parse_stall_counts(error.message)
-    assert (sent, total, results) == (FRAME_TOTAL, FRAME_TOTAL, 0), error.message
+    assert (sent, total, results) == (remote.frames_read, remote.frames_read, 0), error.message
+    assert remote.audio_bytes == LONG_AUDIO_BYTES and remote.frames[-1]["is_final"]
     # 上传发完后不再有 send 刷新，上行一停就该按 idle 失败。
     assert error.message.startswith("等待结果连续"), error.message
     assert leaked == [], f"SDK 内部任务未回收：{leaked}"
@@ -446,9 +461,9 @@ async def test_idle_fires_after_upload_completes_without_any_result(short_s16le_
                                   idle_timeout=IDLE, deadline_total=60)
 
     assert caught.value.code == "timeout"
-    assert _parse_stall_counts(caught.value.message) == (1, 1, 0)
+    assert _parse_stall_counts(caught.value.message) == (remote.frames_read, remote.frames_read, 0)
     assert caught.value.message.startswith("等待结果连续"), caught.value.message
-    assert remote.frames_read == 1 and remote.frames[-1]["is_final"] is True
+    assert remote.audio_bytes == 16000 * 2 and remote.frames[-1]["is_final"] is True
 
 
 # --------------------------------------------------------------------------- #
@@ -478,7 +493,7 @@ async def test_backpressure_with_continuous_results_survives_and_finalizes(long_
         alive_under_backpressure = not caller.done()
         send_pending_under_backpressure = observer.send_pending
         results_under_backpressure = remote.results_sent
-        frames_under_backpressure = remote.frames_read
+        bytes_under_backpressure = remote.audio_bytes
         remote.read_gate.set()  # 解除背压
         done, _ = await asyncio.wait({caller}, timeout=60)
         leaked = _pending_sdk_tasks()
@@ -493,10 +508,7 @@ async def test_backpressure_with_continuous_results_survives_and_finalizes(long_
     assert results_under_backpressure > results_after_idle, (
         f"跨过 idle 窗口后结果未继续到达（{results_after_idle} → {results_under_backpressure}）"
     )
-    assert frames_under_backpressure < FRAME_TOTAL, (
-        f"背压期间上传其实已经发完（{frames_under_backpressure}/{FRAME_TOTAL}），"
-        "被测前提不成立"
-    )
+    assert 0 < bytes_under_backpressure < LONG_AUDIO_BYTES, "观察点必须落在上传途中"
     assert caller in done, "解除背压后没有拿到最终结果"
     assert isinstance(transcript, Transcript) and transcript.text == "背压之后的结果。"
     assert transcript.task_id == remote.task_id
@@ -555,7 +567,7 @@ async def test_server_error_frame_during_upload_is_propagated(long_s16le_audio, 
         while not observer.send_pending and loop.time() < send_deadline:
             await asyncio.sleep(0.01)
         send_pending_before_error = observer.send_pending
-        frames_before_error = remote.frames_read
+        bytes_before_error = remote.audio_bytes
         last_frame_final_before_error = remote.frames[-1]["is_final"]
         await server._finish(server._writers[-1])  # 生产 ErrorMessage 序列化并真实发出
         done, _ = await asyncio.wait({caller}, timeout=20)
@@ -572,7 +584,7 @@ async def test_server_error_frame_during_upload_is_propagated(long_s16le_audio, 
         send_pending_after_error = observer.send_pending
 
     assert send_pending_before_error is True, "error 到达前真实 ws.send 尚未进入 pending"
-    assert frames_before_error < FRAME_TOTAL, frames_before_error
+    assert 0 < bytes_before_error < LONG_AUDIO_BYTES
     assert last_frame_final_before_error is False, "error 到达前最后读取帧已是 final"
     assert caller_finished, "服务端 error 后调用没有在有界时间内结束"
     assert isinstance(error, AsrError)
@@ -612,7 +624,9 @@ async def test_error_frame_wins_over_final_sent_in_the_same_tick(short_s16le_aud
             transcribe_file(short_s16le_audio, server.url, encoding="s16le",
                             idle_timeout=IDLE, deadline_total=60)
         )
-        assert await _wait_for_frames(remote, 1, timeout=20)
+        async with asyncio.timeout(20):
+            while not remote.frames or not remote.frames[-1]["is_final"]:
+                await asyncio.sleep(0.01)
         # 连续写入 error 后紧跟 final：服务端一次 flush，SDK 可能在同一轮收到两条。
         writer = server._writers[-1]
         writer.write(_encode_server_text(json.dumps({
@@ -740,31 +754,37 @@ async def test_matching_results_refresh_the_diagnostic_last_progress(short_s16le
 
 
 @pytest.mark.asyncio
-async def test_deadline_during_graceful_close_aborts_the_connection(
-    long_s16le_audio, monkeypatch
-):
-    """绝对截止打断优雅 close 时，连接必须被中止回收，而不是停在 CLOSING。
-
-    复现形态（首审 P2-1）：服务端在上传中途就回 final 然后彻底停止读取，客户端剩余
-    上传帧堆在内核写缓冲里；SDK 拿到 final 后进入优雅 close，close 卡在 drain 上，
-    这时 deadline_total 到点把取消打进 __aexit__。移除修法时下面两条断言必须变红。
-    """
-    async with FakeRemoteServer(
-        progress_kind="none", on_upload_complete="final", final_after_frames=3
-    ) as server:
-        remote = server.remote
+async def test_early_final_is_rejected_during_real_backpressure(long_s16le_audio, monkeypatch):
+    async with FakeRemoteServer(final_after_frames=3) as server:
         observer = _CloseObserver()
         server.before_early_final = observer.wait_for_backpressure
         monkeypatch.setattr(sdk_client.websockets, "connect", observer.connect)
+        with pytest.raises(AsrError, match="发送音频末帧前") as caught:
+            await transcribe_file(long_s16le_audio, server.url, encoding="s16le", deadline_total=20)
+    assert caught.value.code == "bad_request"
+    assert server.remote.frames_read == 3 and not server.remote.frames[-1]["is_final"]
+    assert server.remote.final_sent and observer.ws.transport.is_closing()
+    assert _pending_sdk_tasks() == []
+
+
+@pytest.mark.asyncio
+async def test_deadline_during_graceful_close_aborts_the_connection(
+    short_s16le_audio, monkeypatch
+):
+    """A valid final followed by a stalled close handshake must still be bounded."""
+    async with FakeRemoteServer(hold_open_after_final=True) as server:
+        remote = server.remote
+        observer = _CloseObserver()
+        monkeypatch.setattr(sdk_client.websockets, "connect", observer.connect)
         started = time.monotonic()
         with pytest.raises(AsrError) as caught:
-            await transcribe_file(long_s16le_audio, server.url, encoding="s16le",
+            await transcribe_file(short_s16le_audio, server.url, encoding="s16le",
                                   idle_timeout=30, deadline_total=2)
         elapsed = time.monotonic() - started
         leaked = _pending_sdk_tasks()
 
     assert remote.final_sent is True, "被测前提不成立：final 没真实到达客户端"
-    assert remote.frames_read == 3, remote.frames_read
+    assert remote.frames[-1]["is_final"] and remote.audio_bytes == 16000 * 2
     assert caught.value.code == "timeout"
     assert "转录超过deadline_total" in caught.value.message
     # 优雅 close 确实被截止打断了（而不是提前 close 完事）：
@@ -774,24 +794,18 @@ async def test_deadline_during_graceful_close_aborts_the_connection(
     assert observer.ws.transport.is_closing() is True, (
         "优雅 close 被截止打断后 transport 未被中止，仍停在 CLOSING（首审 P2-1）"
     )
-    assert observer.paused_at_exit is True, (
-        f"被测前提不成立：close 开始时写缓冲没有积压（paused={observer.paused_at_exit}）"
-    )
     assert elapsed < 20, f"显式 deadline_total=2 未在有界时间内终止，实际 {elapsed:.1f}s"
     assert leaked == [], f"SDK 内部任务未回收：{leaked}"
 
 
 @pytest.mark.asyncio
 async def test_cancel_at_real_cleanup_gather_aborts_after_final(
-    long_s16le_audio, monkeypatch
+    short_s16le_audio, monkeypatch
 ):
     """真实 cleanup gather 等待子任务回收时被取消，也必须先中止 transport。"""
-    async with FakeRemoteServer(
-        progress_kind="none", on_upload_complete="final", final_after_frames=3
-    ) as server:
+    async with FakeRemoteServer(hold_open_after_final=True) as server:
         remote = server.remote
         observer = _CloseObserver()
-        server.before_early_final = observer.wait_for_backpressure
         monkeypatch.setattr(sdk_client.websockets, "connect", observer.connect)
         original_gather = sdk_client.asyncio.gather
         operation = None
@@ -800,14 +814,14 @@ async def test_cancel_at_real_cleanup_gather_aborts_after_final(
 
         def observe_gather(*aws, **kwargs):
             nonlocal cleanup_gather_called, cancel_scheduled
-            has_upload = any(
+            has_idle_watch = any(
                 isinstance(task, asyncio.Task)
                 and getattr(task.get_coro(), "__qualname__", "")
-                == "_transcribe_connected.<locals>.upload"
+                == "_transcribe_connected.<locals>.idle_watch"
                 for task in aws
             )
             gathered = original_gather(*aws, **kwargs)
-            if has_upload and not cancel_scheduled:
+            if has_idle_watch and not cancel_scheduled:
                 cleanup_gather_called = True
                 cancel_scheduled = True
                 # 人工控制的是原 operation 在真实 gather await 点被取消，
@@ -818,7 +832,7 @@ async def test_cancel_at_real_cleanup_gather_aborts_after_final(
         monkeypatch.setattr(sdk_client.asyncio, "gather", observe_gather)
         operation = asyncio.create_task(
             transcribe_file(
-                long_s16le_audio, server.url, encoding="s16le",
+                short_s16le_audio, server.url, encoding="s16le",
                 idle_timeout=30, deadline_total=90,
             )
         )
@@ -836,11 +850,10 @@ async def test_cancel_at_real_cleanup_gather_aborts_after_final(
 
     assert finished, "真实 cleanup gather 被取消后调用没有在有界时间内结束"
     assert operation.cancelled(), "cleanup gather 处的取消没有传播到原 operation"
-    assert cleanup_gather_called, "没有命中包含真实 upload_task 的 cleanup gather"
+    assert cleanup_gather_called, "没有命中包含真实 idle_watch 的 cleanup gather"
     assert remote.final_sent is True, "被测前提不成立：final 没真实到达客户端"
-    assert remote.frames_read == 3
-    assert observer.send_pending_seen is True, "没有观察到真实 ws.send pending"
-    assert observer.paused_at_exit is True, "close 开始时 socket 没有真实 paused"
+    assert remote.frames[-1]["is_final"] and remote.audio_bytes == 16000 * 2
+    assert observer.send_pending_seen is True, "没有观察到真实 ws.send 调用"
     assert observer.ws.transport.is_closing() is True, "取消收尾后 transport 未中止"
     assert elapsed < 20, f"取消收尾未有界结束，实际 {elapsed:.1f}s"
     assert leaked == [], f"取消后 SDK 内部任务未回收：{leaked}"
@@ -852,7 +865,6 @@ class _CloseObserver:
     def __init__(self) -> None:
         self.exit_started = None
         self.exit_cancelled = None
-        self.paused_at_exit = None
         self.send_pending = False
         self.send_pending_seen = False
         self.ws = None
@@ -886,7 +898,6 @@ class _CloseObserver:
 
             async def __aexit__(self_, *exc):
                 outer.exit_started = True
-                outer.paused_at_exit = outer._ws.paused
                 try:
                     result = await outer._cm.__aexit__(*exc)
                 except asyncio.CancelledError:
@@ -931,7 +942,9 @@ async def test_scenario_constants_match_the_real_frame_layout(long_s16le_audio):
         sizes.append(len(chunk))
 
     final, samples = await sdk_client._stream_audio(long_s16le_audio, "s16le", collect)
-    assert [*sizes, len(final)] == [FRAME_SECONDS * 16000 * 2] * FRAME_TOTAL
+    sizes.append(len(final))
+    assert sum(sizes) == LONG_AUDIO_BYTES
+    assert all(size % 2 == 0 and size <= READ_WINDOW_BYTES for size in sizes)
     assert samples == 16000 * AUDIO_SECONDS
-    assert FRAME_TOTAL >= 6, "帧数太少，回环 socket 可能把整份负载吞下，背压前提不成立"
+    assert len(sizes) >= 6, "帧数太少，回环 socket 可能把整份负载吞下，背压前提不成立"
     assert inspect.iscoroutinefunction(transcribe_file)

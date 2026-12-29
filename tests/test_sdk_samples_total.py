@@ -3,14 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import math
 import os
 import shutil
 import struct
 import subprocess
+import time
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -138,7 +142,7 @@ def _decoded_sample_count(path: Path) -> int:
 
 
 @asynccontextmanager
-async def _capture_server():
+async def _capture_server(on_final=None):
     state = {"frames": [], "errors": []}
 
     async def process_request(connection, request):
@@ -162,6 +166,8 @@ async def _capture_server():
             frame = json.loads(message)
             state["frames"].append(frame)
             if frame["is_final"]:
+                if on_final is not None:
+                    on_final()
                 await ws.send(json.dumps({
                     "type": "result",
                     "task_id": frame["task_id"],
@@ -249,22 +255,43 @@ async def test_raw_samples_total_matches_sent_bytes(
 
 
 @pytest.mark.asyncio
-async def test_deadline_uses_decoded_sample_count(monkeypatch, mismatched_tracks_mp4):
-    measured = []
-    original = sdk_client._auto_budget
-
-    def record_budget(duration):
-        measured.append((original(duration), duration))
-        return original(duration)
-
-    monkeypatch.setattr(sdk_client, "_auto_budget", record_budget)
-    async with _capture_server() as (url, state):
-        transcript = await transcribe_file(mismatched_tracks_mp4, url, encoding="flac")
-    assert transcript.text == "ok"
-    duration = _decoded_sample_count(mismatched_tracks_mp4) / 16000
+@pytest.mark.parametrize("at_deadline", [False, True])
+async def test_deadline_uses_decoded_sample_count(monkeypatch, mismatched_tracks_mp4, at_deadline):
+    expected_samples = _decoded_sample_count(mismatched_tracks_mp4)
+    duration = expected_samples / 16000
     assert duration < 61  # The video track, and thus the container, lasts 300 seconds.
-    assert state["frames"][-1]["samples_total"] == duration * 16000
-    assert measured == [(duration * 4 + 120, duration)]
+    clock = 1000.0
+    expected_deadline = clock + (duration * 4 + 120)
+    monkeypatch.setattr(sdk_client, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock))
+
+    def release_result():
+        nonlocal clock
+        clock = expected_deadline if at_deadline else math.nextafter(expected_deadline, -math.inf)
+
+    async with _capture_server(on_final=release_result) as (url, state):
+        if at_deadline:
+            with pytest.raises(AsrError) as caught:
+                await transcribe_file(mismatched_tracks_mp4, url, encoding="flac")
+            assert caught.value.code == "timeout"
+            assert f"自动预算 {duration * 4 + 120:.0f} 秒（音频 {duration:.1f} 秒）" in caught.value.message
+        else:
+            transcript = await transcribe_file(mismatched_tracks_mp4, url, encoding="flac")
+            assert transcript.text == "ok"
+    assert state["frames"][-1]["samples_total"] == expected_samples
+
+
+@pytest.mark.asyncio
+async def test_flac_preserves_pcm_below_the_16_bit_quantization_step(tmp_path):
+    source = tmp_path / "quiet-24-bit.wav"
+    samples = np.array([1, -1, 3, -3] * 80, dtype=np.int32) << 8
+    sf.write(source, samples, 16000, subtype="PCM_24")
+    async with _capture_server() as (url, state):
+        await transcribe_file(source, url, encoding="flac")
+    payload = b"".join(base64.b64decode(frame["data"]) for frame in state["frames"])
+    decoded, rate = sf.read(io.BytesIO(payload), dtype="int32")
+    assert rate == 16000
+    np.testing.assert_array_equal(decoded, samples)
+    assert state["frames"][-1]["samples_total"] == len(samples)
 
 
 @pytest.mark.asyncio

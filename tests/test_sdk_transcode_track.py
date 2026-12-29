@@ -152,7 +152,7 @@ async def test_transcode_argv_maps_first_track_for_every_encoding(
     if encoding in {"flac", "ogg_opus"}:
         assert len(captured_ffmpeg_argv) == 2
         encoder = captured_ffmpeg_argv[1]
-        assert encoder[encoder.index("-f") + 1] == "s16le"
+        assert encoder[encoder.index("-f") + 1] == ("s24le" if encoding == "flac" else "s16le")
         assert encoder[encoder.index("-i") + 1] == "pipe:0"
     else:
         assert captured_ffmpeg_argv == [argv]

@@ -87,13 +87,15 @@ async def _stream_audio(
     encoding: str,
     send_chunk: Callable[[bytes], Awaitable[None]],
 ) -> tuple[bytes, int]:
-    """Send full frames with backpressure, returning the last frame and sample count."""
+    """Send available chunks with backpressure, returning the last frame and sample count."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise AsrError("decode_failed", "找不到 ffmpeg")
     compressed = encoding in {"flac", "ogg_opus"}
-    pcm_format = "s16le" if compressed else encoding
-    sample_bytes = 4 if pcm_format == "f32le" else 2
+    pcm_format = {"flac": "s24le", "ogg_opus": "s16le"}.get(encoding, encoding)
+    if pcm_format not in {"f32le", "s24le", "s16le"}:
+        raise AsrError("unsupported_encoding", f"SDK 不支持编码 {encoding}")
+    sample_bytes = {"f32le": 4, "s24le": 3, "s16le": 2}[pcm_format]
     pcm_options = ["-ar", str(_RAW_SAMPLE_RATE), "-ac", "1"]
     loop = asyncio.get_running_loop()
     children = []
@@ -161,18 +163,19 @@ async def _stream_audio(
             _RAW_SAMPLE_RATE * _RAW_FRAME_SECONDS * sample_bytes
         )
         byte_count = 0
-        head = b""
-        while True:
-            # One byte of lookahead preserves the final flag on a full last frame.
-            try:
-                chunk = head + await stdout.readexactly(frame_bytes - len(head))
-            except asyncio.IncompleteReadError as exc:
-                chunk = head + exc.partial
-            head = await stdout.read(1)
-            byte_count += len(chunk)
-            if not head:
-                return chunk, byte_count
-            await send_chunk(chunk)
+        remainder = b""
+        while data := await stdout.read(frame_bytes - len(remainder)):
+            byte_count += len(data)
+            chunk = remainder + data
+            split = len(chunk) if compressed else len(chunk) // sample_bytes * sample_bytes
+            remainder = chunk[split:]
+            # Send immediately unless EOF is already known. Otherwise the final
+            # marker may carry no audio; PCM frames still contain whole samples.
+            if stdout.at_eof():
+                return chunk[:split], byte_count
+            if split:
+                await send_chunk(chunk[:split])
+        return b"", byte_count
 
     try:
         decoder = await start("-i", str(path), "-map", "0:a:0", *pcm_options, "-f", pcm_format)
@@ -399,7 +402,7 @@ async def _transcribe_connected(
     # TCP 写窗口 —— 证据见 docs/sessions/261006-issue-root-fixes/progress/
     # sdk-progress-progress.md 探针 E：那一次 idle 失败就卡死在这里，调用永不返回。
     # 所以自己接管进入/退出：成功路径仍走优雅关闭，异常/取消路径直接中止传输。
-    # completed 只由「已拿到最终结果」那一条返回置真，用来区分该不该做优雅关闭。
+    # Only a final result accompanied by a successful upload permits graceful close.
     completed = False
     connection = websockets.connect(url, **connect_options)
     ws = await connection.__aenter__()
@@ -485,10 +488,14 @@ async def _transcribe_connected(
                     error = task.exception()
                     if error is not None:
                         raise error
-                if receive_task in done:
+                if receive_task in done and progress["frames_total"] is None:
+                    raise AsrError("bad_request", "服务端在 SDK 发送音频末帧前返回最终结果")
+                tasks.difference_update(done)
+                # A valid peer may reply while the final send is still draining.
+                # Never report success until that send has finished successfully.
+                if upload_task not in tasks and receive_task not in tasks:
                     result = receive_task.result()
                     break
-                tasks.difference_update(done)
         finally:
             for task in tasks:
                 task.cancel()
