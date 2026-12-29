@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import List, Tuple
+from typing import List
 
 import numpy as np
 import pytest
@@ -315,22 +315,12 @@ def _drive(segmenter_cls, finder, audio, chunk_samples, *,
     return asyncio.run(run())
 
 
-def _signature(segments) -> List[Tuple[float, int, bool]]:
-    return [(s.offset, len(s.data), s.is_final) for s in segments]
-
-
-def _compare(mode, audio, chunk_samples, **drive_kwargs):
+def _assert_matches_legacy(legacy, fresh, confidences, overlap):
     """Compare against old PCM, removing only the tail at independently scored quiet cuts."""
-    legacy, reference, _ = _drive(
-        _LegacySegmenter, _legacy_finder(mode), audio, chunk_samples, **drive_kwargs,
-    )
-    fresh, segmenter, counts = _drive(
-        PcmSegmenter, _new_finder(mode), audio, chunk_samples, **drive_kwargs,
-    )
-    overlap = drive_kwargs['overlap']
     overlap_bytes = round(overlap * SR) * AudioFormat.BYTES_PER_SAMPLE
     leading = 0.0
-    confidences = reference.confidences + ([False] if drive_kwargs['final'] else [])
+    if legacy and legacy[-1].is_final:
+        confidences = [*confidences, False]
     for old, new, confident in zip(legacy, fresh, confidences, strict=True):
         trim = overlap_bytes if confident else 0
         assert new.data == old.data[:len(old.data) - trim]
@@ -338,6 +328,16 @@ def _compare(mode, audio, chunk_samples, **drive_kwargs):
         assert new.overlap == leading
         leading = 0.0 if confident or old.is_final else overlap_bytes / BPS
         assert new.trailing_overlap == leading
+
+
+def _compare(mode, audio, chunk_samples, **drive_kwargs):
+    legacy, reference, _ = _drive(
+        _LegacySegmenter, _legacy_finder(mode), audio, chunk_samples, **drive_kwargs,
+    )
+    fresh, segmenter, counts = _drive(
+        PcmSegmenter, _new_finder(mode), audio, chunk_samples, **drive_kwargs,
+    )
+    _assert_matches_legacy(legacy, fresh, reference.confidences, drive_kwargs['overlap'])
     return fresh, segmenter, counts
 
 
@@ -483,7 +483,7 @@ def test_extension_recomputes_each_frame_at_most_once():
     assert len(counts) == len(cuts)
     lo = max(nominal - search_before, min(nominal, 1.0))
     for frames, segment in zip(counts, cuts):
-        stride = len(segment.data) / BPS - overlap
+        stride = len(segment.data) / BPS - segment.trailing_overlap
         slice_start = (
             int(max(0.0, lo - WARMUP_SEC) * SR) // _LEGACY_WINDOW_SAMPLES
         ) * _LEGACY_WINDOW_SAMPLES / SR
@@ -607,7 +607,7 @@ def test_session_rejects_reentrant_advance():
 
 def test_production_entry_matches_legacy_and_bounds_frames():
     """从生产入口出发：真实 get_cut_finder() 与真实 silero，逐秒 append
-    无静音合成音频直到 final，段序列与旧实现参照完全相同，且每段
+    持续语音直到 final，切点与旧版一致，仅可信静音去尾部重叠；每段
     frames_computed 满足复杂度上限。"""
     if not _vad_available():
         pytest.skip('缺 silero-VAD 模型或 onnxruntime')
@@ -621,7 +621,7 @@ def test_production_entry_matches_legacy_and_bounds_frames():
         search_before=search_before, search_after=search_after,
         max_cut=max_cut, final=True,
     )
-    legacy, _, _ = _drive(_LegacySegmenter, _LegacyCutFinder(), audio, SR, **drive_kwargs)
+    legacy, reference, _ = _drive(_LegacySegmenter, _LegacyCutFinder(), audio, SR, **drive_kwargs)
 
     async def run():
         segmenter = PcmSegmenter()
@@ -649,8 +649,7 @@ def test_production_entry_matches_legacy_and_bounds_frames():
         return produced, counts
 
     fresh, counts = asyncio.run(run())
-    assert _signature(legacy) == _signature(fresh)
-    assert all(a.data == b.data for a, b in zip(legacy, fresh))
+    _assert_matches_legacy(legacy, fresh, reference.confidences, overlap)
     lo = max(nominal - search_before, min(nominal, 1.0))
     slice_start = (
         int(max(0.0, lo - WARMUP_SEC) * SR) // _LEGACY_WINDOW_SAMPLES
@@ -658,5 +657,5 @@ def test_production_entry_matches_legacy_and_bounds_frames():
     cuts = [s for s in fresh if not s.is_final]
     assert len(counts) == len(cuts)
     for frames, segment in zip(counts, cuts):
-        stride = len(segment.data) / BPS - overlap
+        stride = len(segment.data) / BPS - segment.trailing_overlap
         assert frames <= _frame_budget(lo, stride, slice_start)
