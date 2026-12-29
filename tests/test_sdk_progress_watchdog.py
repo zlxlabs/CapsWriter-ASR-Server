@@ -144,6 +144,7 @@ class FakeRemoteServer:
         self.error_code = error_code
         # None = 等 is_final 帧；给整数则在读到第 N 帧时就发 final 并停止读取。
         self.final_after_frames = final_after_frames
+        self.before_early_final = None
         self.remote = FakeRemote()
         self._server: asyncio.AbstractServer | None = None
         self._writers: list[asyncio.StreamWriter] = []
@@ -218,10 +219,11 @@ class FakeRemoteServer:
                 remote.frames.append(frame)
                 remote.task_id = frame["task_id"]
                 if self.final_after_frames is not None and len(remote.frames) >= self.final_after_frames:
-                    await self._finish(writer)
-                    # 首审 P2-1 形态：回完 final 保持连接、且不再读取。客户端剩余上传帧
-                    # 堆在内核写缓冲里，优雅 close 会卡在 drain 上直到绝对截止取消它。
                     remote.read_gate.clear()
+                    if self.before_early_final is not None:
+                        await self.before_early_final()
+                    await self._finish(writer)
+                    # Keep the connection open without reading after the final.
                     await remote.read_gate.wait()
                     return
                 if not frame["is_final"]:
@@ -751,6 +753,7 @@ async def test_deadline_during_graceful_close_aborts_the_connection(
     ) as server:
         remote = server.remote
         observer = _CloseObserver()
+        server.before_early_final = observer.wait_for_backpressure
         monkeypatch.setattr(sdk_client.websockets, "connect", observer.connect)
         started = time.monotonic()
         with pytest.raises(AsrError) as caught:
@@ -787,6 +790,7 @@ async def test_cancel_at_real_cleanup_gather_aborts_after_final(
     ) as server:
         remote = server.remote
         observer = _CloseObserver()
+        server.before_early_final = observer.wait_for_backpressure
         monkeypatch.setattr(sdk_client.websockets, "connect", observer.connect)
         original_gather = sdk_client.asyncio.gather
         operation = None
@@ -855,6 +859,11 @@ class _CloseObserver:
         self._ws = None
         # 必须在 monkeypatch 之前抓住真 connect，否则会自我包装。
         self._original = sdk_client.websockets.connect
+
+    async def wait_for_backpressure(self):
+        async with asyncio.timeout(10):
+            while not (self.send_pending and self.ws.paused):
+                await asyncio.sleep(0.01)
 
     def connect(self, url, **kwargs):
         original = self._original

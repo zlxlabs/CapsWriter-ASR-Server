@@ -2,8 +2,8 @@
 """真实 SDK 到服务端与 v2 proxy 的发布边界验收。"""
 from __future__ import annotations
 
+import multiprocessing
 import sys
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -23,9 +23,17 @@ sys.path.insert(0, str(REPO_ROOT / "sdk"))
 from capswriter_asr import Transcript, transcribe_file
 
 
+@pytest.fixture
+def server_frame_observations():
+    # The managed server runs in a separate process; record the actual receiver's
+    # observations in shared proxies, not in the parent's private copies.
+    with multiprocessing.Manager() as manager:
+        yield manager.dict(), manager.dict()
+
+
 @pytest.mark.asyncio
 async def test_real_sdk_transcribes_90_seconds_with_all_encodings_and_proxy(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, server_frame_observations,
 ):
     monkeypatch.setattr(ServerConfig, "model_type", "fake-test-engine")
     decode_stream = ProgrammableFakeEngine.decode_stream
@@ -37,13 +45,12 @@ async def test_real_sdk_transcribes_90_seconds_with_all_encodings_and_proxy(
         return result
 
     monkeypatch.setattr(ProgrammableFakeEngine, "decode_stream", decode_with_timestamps)
-    counts = Counter()
-    verified = {}
+    counts, verified = server_frame_observations
     handle = ws_recv.message_handler
     verify = ws_recv._verify_samples_total
 
     async def track_frame(ws, msg, cache, app):
-        counts[msg.task_id] += 1
+        counts[msg.task_id] = counts.get(msg.task_id, 0) + 1
         return await handle(ws, msg, cache, app)
 
     def check_exact(msg, record):
