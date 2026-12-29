@@ -4,7 +4,7 @@
 
 在**自有进程**（systemd 瞬态 unit 或裸 shell）里跑真实 ``CapsWriterServer.start()``：
 真实 ``SocketManager`` / ``HttpServer`` / ``HttpFileRunner`` / multiprocessing
-识别子进程 / ``Manager`` / ffmpeg / SQLite。按卡面要求只 stub ASR 引擎与权重
+识别子进程 / ffmpeg / SQLite。按卡面要求只 stub ASR 引擎与权重
 初始化（``check_model`` 与 ``start_worker`` 的引擎），不加载真实模型。
 
 探针只写**白名单结构化事实**（单行 ``PROBE=`` JSON + 报告文件），不回显环境变量、
@@ -16,7 +16,7 @@
                              PermissionError，等待 listener 监督链 fatal。
   * ``sigterm``             正常启动后向自己发 SIGTERM，回归主动 stop 的 0 退出。
   * ``http_init_failure``   HTTP 显式启用但数据目录无法初始化，回归启动失败路径；
-                             在真实装配点记录已建好的共享 Manager 的 PID 与 /proc 事实。
+                             在真实装配点记录实际 Worker 和直属进程拓扑。
   * ``ws_only``             不提供 CW_HTTP_PORT，回归默认 WS 与 HTTP disabled。
   * ``same_turn_observer``  用真实 class method 与 ``loop.stop`` 同一 turn 验写盘。
 
@@ -77,6 +77,21 @@ def _cgroup_path(pid: int) -> str:
         if len(parts) == 3 and parts[1] == "":
             return parts[2]
     return ""
+
+
+def _worker_facts(app) -> dict:
+    pid = os.getpid()
+    worker = app.state.recognize_process
+    children = Path(f'/proc/{pid}/task/{pid}/children').read_text()
+    return {
+        'app_pid': pid,
+        'worker_pid': worker.pid,
+        'worker_alive': worker.is_alive(),
+        'app_cgroup': _cgroup_path(pid),
+        'worker_cgroup': _cgroup_path(worker.pid),
+        'worker_argv': _proc_cmdline(worker.pid),
+        'child_pids': list(map(int, children.split())),
+    }
 
 
 def _sha256_file(path: Path) -> dict:
@@ -336,14 +351,8 @@ async def run_fatal_scenario(app) -> None:
     emit({
         "phase": "pre_fatal",
         "mode": "fatal",
-        "app_pid": os.getpid(),
-        "worker_pid": app.state.recognize_process.pid,
-        "manager_pid": app.process_manager._manager._process.pid,
-        "worker_alive": app.state.recognize_process.is_alive(),
-        "app_cgroup": _cgroup_path(os.getpid()),
-        "worker_cgroup": _cgroup_path(app.state.recognize_process.pid),
+        **_worker_facts(app),
         "app_argv": _proc_cmdline(os.getpid()),
-        "worker_argv": _proc_cmdline(app.state.recognize_process.pid),
         "http_port": app.http_server._bound_port,
         "ws_port": int(os.environ["CW_PORT"]),
         "job_id": job_id,
@@ -409,10 +418,7 @@ async def run_ready_then_sigterm(app, mode: str, wait_http: bool) -> None:
     emit({
         "phase": "ready",
         "mode": mode,
-        "app_pid": os.getpid(),
-        "worker_pid": app.state.recognize_process.pid,
-        "manager_pid": app.process_manager._manager._process.pid,
-        "app_cgroup": _cgroup_path(os.getpid()),
+        **_worker_facts(app),
         "http_server_is_none": app.http_server is None,
         "http_port": app.http_server._bound_port if app.http_server else None,
         "ws_port": int(os.environ["CW_PORT"]),
@@ -444,35 +450,17 @@ def _redirect_output() -> None:
     sys.stderr = sys.stdout
 
 
-def _observe_manager_before_http_assembly(app) -> None:
-    """在真实 HTTP 装配点记录共享 Manager 的真实 PID 与 /proc 事实。
-
-    启动失败模式下 Manager 是在 ProcessManager.start() 里先建好的，装配失败发生在
-    之后的 HttpServer.prepare()——那正是「Manager 已经活着」的最后一个观测点。
-    这里只包一层记录，prepare() 本体照旧执行并照旧抛真实异常：不改 factory 去不建
-    Manager，也不吞错。
-    """
+def _observe_worker_before_http_assembly(app) -> None:
+    """Report the real child topology before the unmodified prepare() fails."""
     from core.server import http_server as server_module
 
     real_prepare = server_module.HttpServer.prepare
 
     def observed_prepare(self):
-        manager = app.process_manager._manager
-        process = getattr(manager, "_process", None)
-        pid = process.pid if process is not None else None
         emit({
             "phase": "pre_http_assembly",
             "mode": "http_init_failure",
-            "app_pid": os.getpid(),
-            "manager_pid": pid,
-            # 「确实建过」与「确实活过」分开记录：只有 pid 非空还不够，
-            # 还要有同一时刻从 /proc 读出的真实痕迹，消费方才不会拿到 None 恒真。
-            "manager_process_created": process is not None,
-            "manager_process_alive": bool(process is not None and process.is_alive()),
-            "manager_argv": _proc_cmdline(pid) if pid else [],
-            "manager_cgroup": _cgroup_path(pid) if pid else "",
-            "worker_pid": app.state.recognize_process.pid,
-            "app_cgroup": _cgroup_path(os.getpid()),
+            **_worker_facts(app),
             "http_data_dir": os.environ.get("CW_HTTP_DATA_DIR", ""),
             "http_port": int(os.environ.get("CW_HTTP_PORT", "0")),
             "ws_port": int(os.environ["CW_PORT"]),
@@ -503,7 +491,7 @@ def main() -> int:
             "http_port": int(os.environ.get("CW_HTTP_PORT", "0")),
             "ws_port": int(os.environ["CW_PORT"]),
         })
-        _observe_manager_before_http_assembly(app)
+        _observe_worker_before_http_assembly(app)
         # 装配失败必须让 start() 抛错：这里不吞异常、不代替被测代码退出
         app.start()
         return 0
