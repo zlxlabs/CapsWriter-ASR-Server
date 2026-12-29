@@ -7,7 +7,6 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Tuple, Dict, Any, Optional
 from . import logger
-from .hotword.hot_phoneme import PhonemeCorrector
 from .radar import HotwordRadar
 from .integrator import ResultIntegrator
 
@@ -64,8 +63,7 @@ class CTCDecoder:
         self.tokenizer = None   # CTCTokenizer 包装器
         self._load_tokens()
         
-        # 音素热词、CTC热词
-        self.corrector = PhonemeCorrector(threshold=1.0, similar_threshold=similar_threshold)
+        # CTC热词
         self.radar = HotwordRadar([], self.tokenizer)
         self.integrator = ResultIntegrator()
         self.update_hotwords(hotwords)
@@ -123,7 +121,6 @@ class CTCDecoder:
             
     def update_hotwords(self, hotwords: List[str]):
         """动态更新热词列表"""
-        self.corrector.update_hotwords(hotwords)
         self.radar.update_hotwords(hotwords)
         logger.info(f"[CTC] 热词已更新 (热词数: {len(hotwords)})")
 
@@ -144,7 +141,7 @@ class CTCDecoder:
     def decode(self, enc_output: np.ndarray, enable_ctc: bool, max_hotwords: int = 10, top_k: int = 10) -> Tuple[List[Token], List[str], Dict[str, float]]:
         """
         完整解码流水线（黑箱）。
-        内部按顺序执行：ONNX推理 → 贪婪解码 → 雷达扫描 → 整合 → 拼音纠错
+        内部按顺序执行：ONNX推理 → 贪婪解码 → 雷达扫描 → 整合
         
         Returns:
             ctc_results: 贪婪解码或整合后的 Token 列表
@@ -179,16 +176,7 @@ class CTCDecoder:
             ctc_text, ctc_results = self._integrate(ctc_results, detected_hotwords)
         t_stats["integrate"] = time.perf_counter() - t0
         
-        # ---- 阶段 5: 拼音纠错 (补充热词) ----
-        t0 = time.perf_counter()
         hotwords = [h["text"] for h in detected_hotwords]
-        if self.corrector and self.corrector.hotwords and ctc_text:
-            corrected_text, extra_hotwords = self._correct(ctc_text, max_hotwords)
-            hotwords = list(set(hotwords) | set(extra_hotwords))
-            t_stats["hotword"] = time.perf_counter() - t0
-        else:
-            t_stats["hotword"] = time.perf_counter() - t0
-            
         return ctc_results, hotwords, t_stats
 
     # ================================================================
@@ -224,15 +212,6 @@ class CTCDecoder:
         ]
         new_text = "".join([r.text for r in new_results])
         return new_text, new_results
-
-    def _correct(self, text: str, max_hotwords: int) -> Tuple[str, List[str]]:
-        """阶段 5: 拼音纠错，返回 (纠错后文本, 额外发现的热词列表)"""
-        res = self.corrector.correct(text, k=max_hotwords)
-        candidates = set()
-        for _, hw, _ in res.matchs: candidates.add(hw)
-        for _, hw, _ in res.similars: candidates.add(hw)
-        return res.text, list(candidates)
-
 
 
 def load_ctc_tokens(filename):
