@@ -669,7 +669,8 @@ async def test_managed_http_maps_first_audio_track_and_rejects_video_only(tmp_pa
     subprocess.run(
         [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=f=431:d=1",
          "-f", "lavfi", "-i", "sine=f=877:d=1", "-map", "0:a", "-map", "1:a",
-         "-c:a", "pcm_s16le", "-ac:a:1", "2", str(dual)], check=True,
+         "-c:a", "pcm_s16le", "-ac:a:1", "2", "-disposition:a:0", "0",
+         "-disposition:a:1", "default", str(dual)], check=True,
     )
     subprocess.run(
         [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:d=1",
