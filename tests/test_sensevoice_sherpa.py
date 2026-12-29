@@ -637,11 +637,6 @@ def _audio(seconds: float) -> bytes:
     return np.zeros(int(seconds * AudioFormat.SAMPLE_RATE), dtype=np.float32).tobytes()
 
 
-class _IdentityFormatter:
-    def format(self, text):
-        return text
-
-
 def test_pipeline_two_segment_file_contract(monkeypatch):
     """真实引擎 + 真实 TaskPipeline：文件双段拼接到 is_final=True 契约成立。"""
     from config_server import ServerConfig
@@ -655,12 +650,10 @@ def test_pipeline_two_segment_file_contract(monkeypatch):
     second_half = dict(text=''.join(zh['tokens'][4:]), lang=zh['lang'],
                        tokens=zh['tokens'][4:], timestamps=zh['timestamps'][4:])
     engine = _make_engine(monkeypatch, [first_half, second_half])
-    monkeypatch.setattr(ServerConfig, 'format_num', False)
     monkeypatch.setattr(ServerConfig, 'format_spell', False)
 
     pipeline = TaskPipeline(engine, state=WorkerState())
     merger = ReorderMerger()
-    merger._formatter = _IdentityFormatter()
 
     asyncio.run(merger.ingest(pipeline.process_segment(Task(
         'file', _audio(5.0), 0.0, 0.0, 'sherpa-e2e', 'socket', False, 0.0, 0.0,
@@ -685,11 +678,9 @@ def test_pipeline_empty_file_skips_inference(monkeypatch):
     from core.server.worker.pipeline import TaskPipeline
 
     engine = _make_engine(monkeypatch, [])
-    monkeypatch.setattr(ServerConfig, 'format_num', False)
     monkeypatch.setattr(ServerConfig, 'format_spell', False)
     pipeline = TaskPipeline(engine, state=WorkerState())
     merger = ReorderMerger()
-    merger._formatter = _IdentityFormatter()
 
     result = asyncio.run(merger.ingest(pipeline.process_segment(Task(
         'file', b'', 0.0, 0.0, 'sherpa-empty', 'socket', True, 0.0, 0.0,

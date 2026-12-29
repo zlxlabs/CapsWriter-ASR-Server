@@ -2,10 +2,9 @@
 """
 文本格式化处理器
 
-负责对识别出的原始文本进行后期处理，如标点补全、ITN转换等。
+负责可选的外置标点与空格调整。
 """
 
-from core.tools.chinese_itn import chinese_to_num
 from core.tools.format_tools import adjust_space
 from config_server import ServerConfig as Config
 
@@ -31,8 +30,7 @@ class TextFormatter:
 
         流程：
         1. 自动补全标点符号 (punc_model.punctuate)
-        2. 处理 ITN (中文数字转阿拉伯数字)
-        3. 调整中英文/数字间的空格 (adjust_space)
+        2. 调整中英文/数字间的空格 (adjust_space)
         
         Args:
             text: 原始待处理文本
@@ -43,16 +41,10 @@ class TextFormatter:
         if not text:
             return ""
 
-        # 1. 增加标点
-        if self.punc_model:
+        if self.punc_model is not None:
             # 调用标准化 PuncEngine 接口
             text = self.punc_model.punctuate(text)
 
-        # 2. 中文数字转阿拉伯数字
-        if Config.format_num:
-            text = chinese_to_num(text)
-
-        # 3. 调整中英文空格（ITN 之后，中英边界清晰，一次调整到位）
         if Config.format_spell:
             text = adjust_space(text)
 

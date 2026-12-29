@@ -36,7 +36,7 @@ pwsh -NoProfile -File .\deploy\update.ps1 -Ref <git-ref> -Python .\.venv\Scripts
 
 ## 可选模型所需的 llama.cpp 动态库
 
-Paraformer、SenseVoice、proxy 不需要 llama.cpp 库。`qwen_asr`、`fun_asr_nano` 和 `qwen_asr_mlx` 的强制对齐路径会加载 llama.cpp。当前版本由 [`llama_build_info.py`](../core/server/engines/llama_build_info.py) 固定为 `b10621`，动态库必须直接放在 `core/server/engines/llama/bin/b10621/`；程序不会退回 `bin/` 根目录。
+Paraformer、SenseVoice-Sherpa、proxy 不需要 llama.cpp 库。`qwen_asr`、`fun_asr_nano` 和 `qwen_asr_mlx` 的强制对齐路径会加载 llama.cpp。当前版本由 [`llama_build_info.py`](../core/server/engines/llama_build_info.py) 固定为 `b10621`，动态库必须直接放在 `core/server/engines/llama/bin/b10621/`；程序不会退回 `bin/` 根目录。
 
 从 [llama.cpp b10621 官方发行页](https://github.com/ggml-org/llama.cpp/releases/tag/b10621)获取匹配操作系统和 CPU 架构的资产。仓库中记录的资产包括：
 

@@ -90,6 +90,34 @@ async def test_proxy_model_filter_routes_ten_tasks_and_keeps_unfiltered_candidat
                         await asyncio.wait_for(client.recv(), 3)
 
 
+def test_factory_routes_active_engines_and_rejects_retired_onnx():
+    from core.server.engines.factory import EngineFactory
+
+    assert {model: loader.__name__ for model, loader in EngineFactory._ASR_LOADERS.items()} == {
+        "qwen_asr": "_load_qwen_asr",
+        "qwen_asr_mlx": "_load_qwen_asr_mlx",
+        "qwen_asr_vllm": "_load_qwen_asr_vllm",
+        "sensevoice_sherpa": "_load_sensevoice_sherpa",
+        "paraformer": "_load_paraformer",
+        "fun_asr_nano": "_load_fun_asr_nano",
+    }
+    with pytest.raises(ValueError, match="sensevoice"):
+        EngineFactory.create_asr_engine("sensevoice")
+
+
+def test_startup_does_not_offer_retired_onnx(monkeypatch, capsys):
+    from core.server.worker.check_model import check_model
+
+    monkeypatch.setattr(ServerConfig, "model_type", "sensevoice")
+    with pytest.raises(SystemExit) as caught:
+        check_model()
+    assert caught.value.code == 1
+    output = capsys.readouterr().out
+    assert "不支持的模型类型：sensevoice" in output
+    assert "- 'sensevoice_sherpa'" in output
+    assert "- 'sensevoice'" not in output
+
+
 @pytest.mark.asyncio
 async def test_server_rejects_model_different_from_its_config(fake_asr_server, monkeypatch):
     monkeypatch.setattr(ServerConfig, "model_type", "paraformer")

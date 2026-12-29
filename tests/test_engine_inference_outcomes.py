@@ -133,7 +133,6 @@ def _worker(queue_in, queue_out, name, attempts):
     from core.server.worker.task_handler import TaskHandler
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(ServerConfig, "format_num", False)
         patch.setattr(ServerConfig, "format_spell", False)
         native = _NativeContext(attempts)
         engine = _make_engine(patch, name, native, [])
@@ -234,7 +233,6 @@ def _merge_final(segment):
     ids=["fun-exhaust", "fun-token", "qwen-prefill", "qwen-token", "qwen-exhaust", "qwen-limit"],
 )
 def test_known_failure_is_not_published_as_final(name, attempt, count, message, monkeypatch):
-    monkeypatch.setattr(ServerConfig, "format_num", False)
     monkeypatch.setattr(ServerConfig, "format_spell", False)
     # 文件用 FunASR 原生时间戳；Qwen 用麦克风路径，不引入外挂对齐器。
     kind = "file" if name == "fun" else "mic"

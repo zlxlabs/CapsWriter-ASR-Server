@@ -24,7 +24,7 @@ if [[ ! "$health_timeout" =~ ^[1-9][0-9]*$ || ! "$health_interval" =~ ^[1-9][0-9
 fi
 
 case "$model_type" in
-    qwen_asr|qwen_asr_mlx|qwen_asr_vllm|fun_asr_nano|sensevoice|paraformer|sensevoice_sherpa|proxy) ;;
+    qwen_asr|qwen_asr_mlx|qwen_asr_vllm|fun_asr_nano|paraformer|sensevoice_sherpa|proxy) ;;
     *) printf '不支持的 CW_MODEL_TYPE: %s\n' "$model_type" >&2; exit 2 ;;
 esac
 
@@ -39,10 +39,10 @@ if [[ ! -f "$deploy_python" || ! -x "$deploy_python" ]] && ! command -v -- "$dep
 fi
 platform="$(uname -s)"
 case "$platform:$model_type" in
-    Darwin:qwen_asr|Darwin:qwen_asr_mlx|Darwin:qwen_asr_vllm|Darwin:fun_asr_nano|Darwin:sensevoice|Darwin:paraformer|Darwin:sensevoice_sherpa|Darwin:proxy)
+    Darwin:qwen_asr|Darwin:qwen_asr_mlx|Darwin:qwen_asr_vllm|Darwin:fun_asr_nano|Darwin:paraformer|Darwin:sensevoice_sherpa|Darwin:proxy)
         requirements_file="requirements-server-macos.txt"
         ;;
-    Linux:qwen_asr|Linux:qwen_asr_vllm|Linux:fun_asr_nano|Linux:sensevoice|Linux:paraformer|Linux:sensevoice_sherpa|Linux:proxy)
+    Linux:qwen_asr|Linux:qwen_asr_vllm|Linux:fun_asr_nano|Linux:paraformer|Linux:sensevoice_sherpa|Linux:proxy)
         requirements_file="requirements-server-linux.txt"
         ;;
     Linux:qwen_asr_mlx)

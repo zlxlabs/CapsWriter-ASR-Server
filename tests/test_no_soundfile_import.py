@@ -1,6 +1,6 @@
 """生产不变量：导入服务端引擎不得加载 srt / soundfile / pydub。
 
-四个引擎的 Worker 只经 ffmpeg 子进程解码获得内存 ndarray 音频；离线文件解码
+GGUF 引擎只经 ffmpeg 子进程解码获得内存 ndarray 音频；离线文件解码
 入口（audio.py / transcribe(audio_file)）已删除。本测试在全新子进程中真实导入
 各引擎 inference 包及公开引擎适配器，并用 sys.meta_path 阻断器把任何 srt /
 soundfile / pydub 导入尝试直接炸红，防止离线解码面或字幕导出依赖回流。不检查
@@ -18,7 +18,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 INFERENCE_PACKAGES = (
     "core.server.engines.qwen_asr_gguf.inference",
     "core.server.engines.force_aligner_gguf.inference",
-    "core.server.engines.sensevoice_onnx.inference",
     "core.server.engines.fun_asr_gguf.inference",
     "core.server.engines.qwen_asr_gguf.asr_engine",
     "core.server.engines.force_aligner_gguf.align_engine",
@@ -108,9 +107,6 @@ _STUB_SPECS = {{
     "onnxruntime": {{
         "InferenceSession": None,
         "get_available_providers": lambda: [],
-    }},
-    "sentencepiece": {{
-        "SentencePieceProcessor": None,
     }},
     "pypinyin": {{
         "pinyin": None,
