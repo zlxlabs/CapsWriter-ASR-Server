@@ -90,7 +90,7 @@ async def test_proxy_model_filter_routes_ten_tasks_and_keeps_unfiltered_candidat
                         await asyncio.wait_for(client.recv(), 3)
 
 
-def test_factory_routes_active_engines_and_rejects_retired_onnx():
+def test_factory_routes_five_active_engines():
     from core.server.engines.factory import EngineFactory
 
     assert {model: loader.__name__ for model, loader in EngineFactory._ASR_LOADERS.items()} == {
@@ -99,23 +99,37 @@ def test_factory_routes_active_engines_and_rejects_retired_onnx():
         "qwen_asr_vllm": "_load_qwen_asr_vllm",
         "sensevoice_sherpa": "_load_sensevoice_sherpa",
         "paraformer": "_load_paraformer",
-        "fun_asr_nano": "_load_fun_asr_nano",
     }
-    with pytest.raises(ValueError, match="sensevoice"):
-        EngineFactory.create_asr_engine("sensevoice")
 
 
-def test_startup_does_not_offer_retired_onnx(monkeypatch, capsys):
+@pytest.mark.parametrize("model_type", ["sensevoice", "fun_asr_nano"])
+def test_factory_rejects_retired_engines(model_type):
+    from core.server.engines.factory import EngineFactory
+
+    with pytest.raises(ValueError, match=f"不支持的 ASR 类型 '{model_type}'"):
+        EngineFactory.create_asr_engine(model_type)
+
+
+def test_language_mapping_drops_retired_engine_but_keeps_qwen_and_aligner():
+    from core.server.engines.language import get_language, supported_codes
+
+    assert supported_codes("fun_asr_nano") == []
+    assert get_language("qwen_asr", "chinese") == "Chinese"
+    assert get_language("aligner", "japanese") == "Japanese"
+
+
+@pytest.mark.parametrize("model_type", ["sensevoice", "fun_asr_nano"])
+def test_startup_does_not_offer_retired_engines(monkeypatch, capsys, model_type):
     from core.server.worker.check_model import check_model
 
-    monkeypatch.setattr(ServerConfig, "model_type", "sensevoice")
+    monkeypatch.setattr(ServerConfig, "model_type", model_type)
     with pytest.raises(SystemExit) as caught:
         check_model()
     assert caught.value.code == 1
     output = capsys.readouterr().out
-    assert "不支持的模型类型：sensevoice" in output
+    assert f"不支持的模型类型：{model_type}" in output
     assert "- 'sensevoice_sherpa'" in output
-    assert "- 'sensevoice'" not in output
+    assert f"- '{model_type}'" not in output
 
 
 @pytest.mark.asyncio

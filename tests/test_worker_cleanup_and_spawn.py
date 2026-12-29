@@ -2,21 +2,18 @@
 """
 Worker 启动/退出次级隐患修复回归测试。
 
-覆盖四处修复：
+覆盖三处修复：
 1. ModelLoader.load() 不再无条件 import sherpa_onnx（模拟模块缺失环境）；
-2. DisplayReporter(verbose=False) 不创建后台线程，print/stop 安全空操作；
-3. qwen_asr_gguf.shutdown() / force_aligner_gguf.cleanup() 显式释放
+2. qwen_asr_gguf.shutdown() / force_aligner_gguf.cleanup() 显式释放
    encoder (ONNX session) 与 embedding_table (memmap)；
-4. start_server.py __main__ 入口在 freeze_support 之后设置 spawn 启动方式
+3. start_server.py __main__ 入口在 freeze_support 之后设置 spawn 启动方式
    （先以 get_start_method(allow_none=True) 检查，未设置才设置）。
 """
 import ast
 import ctypes
 import multiprocessing
 import os
-import sys
 import time
-import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -92,12 +89,8 @@ def test_process_manager_stop_closes_backlogged_real_input_queue():
 
 @pytest.fixture
 def llama_backed_engines(monkeypatch):
-    """假 gguf/onnxruntime/srt/pypinyin 与假原生库下导入引擎包的真实类"""
+    """假 gguf/onnxruntime 与假原生库下导入引擎包的真实类"""
     binding_fixture._mock_gguf_import(monkeypatch)
-    monkeypatch.setitem(sys.modules, "srt", types.ModuleType("srt"))
-    pypinyin = types.ModuleType("pypinyin")
-    pypinyin.pinyin, pypinyin.Style = None, None
-    monkeypatch.setitem(sys.modules, "pypinyin", pypinyin)
     binding_fixture._mock_library_directory(
         monkeypatch, exists=True, present_files=set(binding_fixture._required_library_names()),
     )
@@ -106,8 +99,7 @@ def llama_backed_engines(monkeypatch):
         loader.setattr("os.chdir", lambda path: None)
         from core.server.engines.qwen_asr_gguf.inference.asr import QwenASREngine
         from core.server.engines.force_aligner_gguf.align_engine import QwenForceAligner
-        from core.server.engines.fun_asr_gguf.inference.display import DisplayReporter
-        return QwenASREngine, QwenForceAligner, DisplayReporter
+        return QwenASREngine, QwenForceAligner
 
 
 class _FakeRecognizer:
@@ -141,31 +133,6 @@ def test_model_loader_load_without_sherpa_onnx(monkeypatch):
     assert isinstance(loader.recognizer, _FakeRecognizer)
 
 
-def test_display_reporter_silent_mode_has_no_thread(llama_backed_engines, capsys):
-    """verbose=False 不创建后台线程；print/stream/set_segment/stop 均安全空操作"""
-    (_, _, DisplayReporter) = llama_backed_engines
-
-    silent = DisplayReporter(verbose=False)
-    assert silent.thread is None
-
-    silent.print("hello")
-    silent.print("hello", force=True)
-    silent.stream("world")
-    silent.set_segment(1, 2)
-    silent.stop()
-    silent.stop()
-
-    assert silent.thread is None
-    captured = capsys.readouterr()
-    assert captured.out == ""
-
-    # verbose=True 行为不回退：仍创建并启动后台线程，stop 后退出
-    verbose = DisplayReporter(verbose=True)
-    assert verbose.thread is not None
-    verbose.stop()
-    assert not verbose.thread.is_alive()
-
-
 def _make_memmap_table(tmp_path):
     """构造带真实 memmap 底层的 embedding 表，返回 (表, mmap 句柄)"""
     path = tmp_path / "fake_llm.gguf"
@@ -176,7 +143,7 @@ def _make_memmap_table(tmp_path):
 
 def test_qwen_asr_engine_shutdown_releases_encoder_and_memmap(llama_backed_engines, tmp_path):
     """shutdown 显式释放 ctx/model/encoder 与 embedding 表 memmap"""
-    (QwenASREngine, _, _) = llama_backed_engines
+    QwenASREngine, _ = llama_backed_engines
 
     engine = QwenASREngine.__new__(QwenASREngine)  # 绕过真实模型初始化
     engine.verbose = False
@@ -200,7 +167,7 @@ def test_qwen_asr_engine_shutdown_releases_encoder_and_memmap(llama_backed_engin
 
 def test_force_aligner_cleanup_releases_encoder_and_memmap(llama_backed_engines, tmp_path):
     """cleanup 除 ctx/model 外还释放 encoder (ONNX session) 与 embedding 表 memmap"""
-    (_, QwenForceAligner, _) = llama_backed_engines
+    _, QwenForceAligner = llama_backed_engines
 
     aligner = QwenForceAligner.__new__(QwenForceAligner)
     embedding_table, mmap_obj = _make_memmap_table(tmp_path)

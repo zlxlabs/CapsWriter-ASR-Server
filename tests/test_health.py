@@ -96,6 +96,32 @@ def test_health_payload_reports_unavailable_when_worker_is_dead():
     assert set(unavailable_payload) == set(payload)
 
 
+@pytest.mark.parametrize(
+    "model, aligner, expected",
+    [
+        ("QWEN_ASR", "native", "b10621"),
+        ("paraformer", "not_required", None),
+        ("fun_asr_nano", "not_required", None),
+        ("qwen_asr_mlx", "loaded", "b10621"),
+    ],
+)
+def test_health_llama_build_depends_on_model_and_aligner_status(monkeypatch, model, aligner, expected):
+    monkeypatch.setattr(ServerConfig, "model_type", model)
+    state = SimpleNamespace(
+        recognize_process=SimpleNamespace(is_alive=lambda: True),
+        tasks={},
+        pending_segments={},
+        git_sha="test-sha",
+    )
+    manager = SimpleNamespace(models_ready=True, aligner_status=aligner)
+    response = process_request(
+        None, SimpleNamespace(path="/health"), app=SimpleNamespace(state=state, process_manager=manager),
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["llama_build"] == expected
+
+
 def _get_health(url: str) -> tuple[int, dict]:
     try:
         with urlopen(url, timeout=5) as response:
@@ -146,13 +172,7 @@ async def test_health_endpoint_tracks_work_and_preserves_http_and_websocket():
         assert payload["encodings"] == available_encodings()
         assert payload["model"] == ServerConfig.model_type
         assert isinstance(payload["git_sha"], str) and payload["git_sha"]
-        if (
-            payload["model"].lower() in {"qwen_asr", "fun_asr_nano"}
-            or payload["aligner"] == "loaded"
-        ):
-            assert payload["llama_build"] == "b10621"
-        else:
-            assert payload["llama_build"] is None
+        assert payload["llama_build"] == "b10621"
         assert payload["worker_alive"] is True
         assert payload["aligner"] == "loaded"
         assert type(payload["active_tasks"]) is int

@@ -49,7 +49,6 @@ def _clear_binding_imports():
         LLAMA_PACKAGE,
         "core.server.engines.qwen_asr_gguf",
         "core.server.engines.force_aligner_gguf",
-        "core.server.engines.fun_asr_gguf",
     )
     for name in tuple(sys.modules):
         if any(name == prefix or name.startswith(prefix + ".") for prefix in prefixes):

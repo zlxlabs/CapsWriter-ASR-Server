@@ -6,7 +6,6 @@ ASR 引擎语言标识符映射
 
 引擎标识符格式差异:
   - Qwen3-ASR / ForceAligner: 英文明称首字母大写 (Chinese/English/Japanese/...)
-  - FunASR-Nano: 中文文本 (中文/英文/日文/...)，非 MLT 版仅官方验证 3 语言
   - Paraformer: 不支持语言选择（中文专用模型）
 """
 
@@ -18,190 +17,158 @@ from typing import Dict, Optional, List
 LANGUAGE_MAP: Dict[str, Dict[str, Optional[str]]] = {
     "auto": {                               # 自动检测
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": None,
         "aligner": None,
     },
     "chinese": {                            # 中文
         "paraformer": None,
-        "fun_asr_nano": "中文",
         "qwen_asr": "Chinese",
         "aligner": "Chinese",
     },
     "english": {                            # 英文
         "paraformer": None,
-        "fun_asr_nano": "英文",
         "qwen_asr": "English",
         "aligner": "English",
     },
     "cantonese": {                          # 粤语
         "paraformer": None,
-        "fun_asr_nano": None, 
         "qwen_asr": "Cantonese",
         "aligner": "Cantonese",
     },
     "japanese": {                           # 日语
         "paraformer": None,
-        "fun_asr_nano": "日文",
         "qwen_asr": "Japanese",
         "aligner": "Japanese",
     },
     "korean": {                             # 韩语
         "paraformer": None,
-        "fun_asr_nano": None, 
         "qwen_asr": "Korean",
         "aligner": "Korean",
     },
     # ── Qwen3 额外支持的语言 ──
-    # 注: FunASR 仅支持 中文/英文/日文，MLT 版支持更多语言
 
     "arabic": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Arabic",
         "aligner": "Arabic",
     },
     "german": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "German",
         "aligner": "German",
     },
     "french": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "French",
         "aligner": "French",
     },
     "spanish": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Spanish",
         "aligner": "Spanish",
     },
     "portuguese": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Portuguese",
         "aligner": "Portuguese",
     },
     "indonesian": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Indonesian",
         "aligner": "Indonesian",
     },
     "italian": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Italian",
         "aligner": "Italian",
     },
     "russian": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Russian",
         "aligner": "Russian",
     },
     "thai": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Thai",
         "aligner": "Thai",
     },
     "vietnamese": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Vietnamese",
         "aligner": "Vietnamese",
     },
     "turkish": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Turkish",
         "aligner": "Turkish",
     },
     "hindi": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Hindi",
         "aligner": "Hindi",
     },
     "malay": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Malay",
         "aligner": "Malay",
     },
     "dutch": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Dutch",
         "aligner": "Dutch",
     },
     "swedish": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Swedish",
         "aligner": "Swedish",
     },
     "danish": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Danish",
         "aligner": "Danish",
     },
     "finnish": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Finnish",
         "aligner": "Finnish",
     },
     "polish": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Polish",
         "aligner": "Polish",
     },
     "czech": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Czech",
         "aligner": "Czech",
     },
     "filipino": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Filipino",
         "aligner": "Filipino",
     },
     "persian": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Persian",
         "aligner": "Persian",
     },
     "greek": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Greek",
         "aligner": "Greek",
     },
     "romanian": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Romanian",
         "aligner": "Romanian",
     },
     "hungarian": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Hungarian",
         "aligner": "Hungarian",
     },
     "macedonian": {
         "paraformer": None,
-        "fun_asr_nano": None,
         "qwen_asr": "Macedonian",
         "aligner": "Macedonian",
     },
@@ -211,11 +178,10 @@ LANGUAGE_MAP: Dict[str, Dict[str, Optional[str]]] = {
 # ── 引擎名称常量 ──
 
 ENGINE_QWEN_ASR = "qwen_asr"
-ENGINE_FUN_ASR_NANO = "fun_asr_nano"
 ENGINE_PARAFORMER = "paraformer"
 ENGINE_ALIGNER = "aligner"
 
-ALL_ENGINES = [ENGINE_PARAFORMER, ENGINE_FUN_ASR_NANO, ENGINE_QWEN_ASR, ENGINE_ALIGNER]
+ALL_ENGINES = [ENGINE_PARAFORMER, ENGINE_QWEN_ASR, ENGINE_ALIGNER]
 
 
 # ── 工具函数 ──

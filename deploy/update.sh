@@ -24,7 +24,7 @@ if [[ ! "$health_timeout" =~ ^[1-9][0-9]*$ || ! "$health_interval" =~ ^[1-9][0-9
 fi
 
 case "$model_type" in
-    qwen_asr|qwen_asr_mlx|qwen_asr_vllm|fun_asr_nano|paraformer|sensevoice_sherpa|proxy) ;;
+    qwen_asr|qwen_asr_mlx|qwen_asr_vllm|paraformer|sensevoice_sherpa|proxy) ;;
     *) printf '不支持的 CW_MODEL_TYPE: %s\n' "$model_type" >&2; exit 2 ;;
 esac
 
@@ -39,10 +39,10 @@ if [[ ! -f "$deploy_python" || ! -x "$deploy_python" ]] && ! command -v -- "$dep
 fi
 platform="$(uname -s)"
 case "$platform:$model_type" in
-    Darwin:qwen_asr|Darwin:qwen_asr_mlx|Darwin:qwen_asr_vllm|Darwin:fun_asr_nano|Darwin:paraformer|Darwin:sensevoice_sherpa|Darwin:proxy)
+    Darwin:qwen_asr|Darwin:qwen_asr_mlx|Darwin:qwen_asr_vllm|Darwin:paraformer|Darwin:sensevoice_sherpa|Darwin:proxy)
         requirements_file="requirements-server-macos.txt"
         ;;
-    Linux:qwen_asr|Linux:qwen_asr_vllm|Linux:fun_asr_nano|Linux:paraformer|Linux:sensevoice_sherpa|Linux:proxy)
+    Linux:qwen_asr|Linux:qwen_asr_vllm|Linux:paraformer|Linux:sensevoice_sherpa|Linux:proxy)
         requirements_file="requirements-server-linux.txt"
         ;;
     Linux:qwen_asr_mlx)
@@ -65,11 +65,11 @@ ref_commit="$(git rev-parse --verify "${resolved_ref}^{commit}")"
 target_sha="$ref_commit"
 
 case "$model_type" in
-    qwen_asr|qwen_asr_mlx|qwen_asr_vllm|fun_asr_nano)
+    qwen_asr|qwen_asr_mlx|qwen_asr_vllm)
         # qwen_asr_mlx：仅 CW_ALIGNER_BACKEND=mlx / interpolate 跳过 llama 预检。
         # qwen_asr_vllm：规范化后为 mlx、cuda 或 interpolate 时跳过（侧车 / CUDA 对齐器 /
         # 插值对齐器都不链 llama.cpp）；未设、纯空白或 gguf 保持原预检。
-        # qwen_asr / fun_asr_nano 仍总是预检（它们的 ASR 本体依赖 llama.cpp）。
+        # qwen_asr always needs preflight because its ASR decoder uses llama.cpp.
         # 大小写规范化与去首尾空白（tr + sed，bash 3.2 兼容，不支持 ${var,,}），
         # 规范化后为空回退 gguf，与 config_server._env_aligner_backend 语义一致。
         aligner_backend="gguf"

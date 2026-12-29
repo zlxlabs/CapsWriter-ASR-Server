@@ -16,7 +16,6 @@ BUILD_DIR = BIN_DIR / "b10621"
 INFERENCE_PACKAGES = (
     "core.server.engines.qwen_asr_gguf.inference",
     "core.server.engines.force_aligner_gguf.inference",
-    "core.server.engines.fun_asr_gguf.inference",
 )
 ENGINE_PACKAGES = tuple(name.rsplit(".inference", 1)[0] for name in INFERENCE_PACKAGES)
 
@@ -52,8 +51,6 @@ def _stub_inference_dependencies(monkeypatch):
         package.logger = logging.getLogger("binding-import-test")
         package.console = object()
         monkeypatch.setitem(sys.modules, package_name, package)
-        if package_name.endswith("fun_asr_gguf"):
-            continue
         for module_name, names in exported_names.items():
             dependency = types.ModuleType(f"{package_name}.inference.{module_name}")
             for exported_name in names:

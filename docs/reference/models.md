@@ -6,7 +6,6 @@
 | --- | --- | --- | --- |
 | `paraformer` | sherpa-onnx / ONNX | ASR、时间戳 | 推荐用于首次部署；CPU 推理；标点由 Punct-CT-Transformer 补足，不支持热词 |
 | `sensevoice_sherpa` | sherpa-onnx / ONNX | ASR、标点、时间戳 | 多语言 SenseVoice（中/英/粤/日/韩），CPU int8 推理，不支持热词 |
-| `fun_asr_nano` | ONNX + GGUF | ASR、标点、热词、时间戳 | GGUF 解码器，需要 llama.cpp 动态库 |
 | `qwen_asr` | ONNX + GGUF | ASR、标点 | Qwen3-ASR 1.7B；时间戳需额外的 Qwen3 ForcedAligner |
 | `qwen_asr_mlx` | Apple MLX | ASR、标点 | 只适用于 Apple Silicon；首次运行可从 Hugging Face 下载模型，或用 `CW_MLX_MODEL` 指向本地模型目录；可选 4/8-bit 量化（`CW_MLX_QUANT_BITS`）；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=mlx` 切换原生 MLX 版，免 llama.cpp） |
 | `qwen_asr_vllm` | vLLM OpenAI HTTP 侧车 | ASR、标点 | 把批解码投递到独立 `vllm serve` 进程（OpenAI 兼容 HTTP），本服务进程不加载 PyTorch/vLLM；Linux/NVIDIA GPU 推荐；时间戳需额外的 ForcedAligner（默认外挂 GGUF，可用 `CW_ALIGNER_BACKEND=cuda` 切换 CUDA 原生 PyTorch 版） |
@@ -15,11 +14,9 @@
 
 手写 ONNX `sensevoice` 已移除。将 `CW_MODEL_TYPE` 改为 `sensevoice_sherpa` 并准备下文的 Sherpa 模型文件；旧模型权重不能直接复用。
 
+旧 GGUF 引擎 `fun_asr_nano` 已移除。将 `CW_MODEL_TYPE` 改为 `qwen_asr`，并准备 Qwen3-ASR 权重；旧权重不能直接复用。需要文件转录时间戳时还需配置强制对齐器。
+
 删除旧部署中的 `CW_FORMAT_NUM`：服务端正则 ITN 已移除，不影响模型自身的数字输出。若需要服务端调整中英文之间的空格，可在 [`config_server.py`](../../config_server.py) 中将 `ServerConfig.format_spell` 设为 `True`。
-
-## 当前冻结模型
-
-`fun_asr_nano` 当前处于冻结状态：没有在线部署消费者，不再投入部署维护。新部署优先选择 `qwen_asr_mlx`、`qwen_asr` 或 `sensevoice_sherpa`。
 
 ## Qwen3-ASR MLX 引擎调优（Apple Silicon）
 
@@ -122,7 +119,7 @@ export CW_ALIGNER_BACKEND=interpolate   # 段内线性插值对齐器：无模�
 - **契约与推理后端完全一致**：`len(tokens) == len(timestamps)` 且 `"".join(tokens) == text_accu`（标点与空格逐字保留），时间戳单调非降且全部落在 `[offset_sec, offset_sec + 本段音频时长]` 内。下游无需区分后端。
 - **精度**：≤30s 段内线性插值，字级时间误差约 ±1~2s。每个切点都按本段实际音频重新计算，误差不跨段累积漂移（切点归零）。需要字级精度的场景仍应用 `gguf`/`mlx`/`cuda`。
 - **代价**：串行对齐不再是瓶颈。以 Mac Studio 30s 切段 + Q8 为例，37 分钟音频端到端 88.6s 中约 22s 花在 ForcedAligner 上，切到 `interpolate` 后这部分归零。
-- **部署**：`deploy/update.sh` 对该值跳过 llama.cpp 预检（不依赖 llama 动态库与 `models/Qwen3-ForcedAligner/` 资产）。注意 `qwen_asr` / `fun_asr_nano` 的 **ASR 本体**仍依赖 llama.cpp，其预检不受本开关影响。
+- **部署**：`deploy/update.sh` 对该值跳过 llama.cpp 预检（不依赖 llama 动态库与 `models/Qwen3-ForcedAligner/` 资产）。注意 `qwen_asr` 的 **ASR 本体**仍依赖 llama.cpp，其预检不受本开关影响。
 - **兼容**：默认仍为 `gguf`，不设该变量时行为与之前完全一致。
 
 ## 1 小时端到端实测对比
@@ -143,14 +140,13 @@ export CW_ALIGNER_BACKEND=interpolate   # 段内线性插值对齐器：无模�
 
 `sensevoice_sherpa` 与 `qwen_asr_mlx` 的文件任务切点弹性延长上限按引擎取值：取 `min(seg_max_cut, 30)` 秒（`config_server.py::ServerConfig.seg_max_cut_sensevoice_sherpa` 与 `seg_max_cut_qwen_asr_mlx`，均为 `30.0`），其余引擎维持全局 `seg_max_cut`（默认 72 秒）。SenseVoice 的原因是长段识别成本超线性上涨——同样本（2231.3s 音频，4 Worker × 2 线程）把上限从 72 秒压到 30 秒，端到端由 86 倍实时升到 113 倍，正文字数不降（13338 → 13504）。`qwen_asr_mlx` 的原因是 30 秒段更短更均匀：Mac Studio M1 Max 上 4-bit MLX 对齐器单组件由 23.41s 降到 19.90s，配合量化与超批排序端到端由 19.9 倍升到 55.4 倍实时（见上文「Qwen3-ASR MLX 量化与切段实测」）。取值逻辑见 `core/server/segmenter.py::effective_max_cut`。
 
-Fun-ASR-Nano 和 Qwen3-ASR 使用 GGUF 解码器或对齐器，除模型文件外还要准备与当前代码版本匹配的 llama.cpp 动态库。MLX 后端仅适用于 Apple Silicon。
+使用 Qwen3-ASR GGUF 解码器或 GGUF 对齐器时，除模型文件外还要准备与当前代码版本匹配的 llama.cpp 动态库。MLX 后端仅适用于 Apple Silicon。
 
 | 引擎 | 模型目录 |
 | --- | --- |
 | Paraformer | `models/Paraformer/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx/` |
 | Punct-CT-Transformer | `models/Punct-CT-Transformer/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12/` |
 | SenseVoice-Sherpa | `models/SenseVoice-Sherpa/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/` |
-| Fun-ASR-Nano | `models/Fun-ASR-Nano/Fun-ASR-Nano-GGUF/` |
 | Qwen3-ASR GGUF | `models/Qwen3-ASR/Qwen3-ASR-1.7B/` |
 | Qwen3 ForcedAligner | `models/Qwen3-ForcedAligner/Qwen3-ForcedAligner-0.6B/` |
 

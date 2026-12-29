@@ -24,7 +24,6 @@
 
 - `paraformer`
 - `sensevoice_sherpa`（高速多语种 int8）
-- `fun_asr_nano`
 - `qwen_asr`（GGUF）
 - `qwen_asr_mlx`（Apple Silicon 原生 MLX）
 - `qwen_asr_vllm`（Linux / NVIDIA GPU vLLM 侧车）

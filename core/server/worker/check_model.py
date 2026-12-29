@@ -31,15 +31,7 @@ def check_model() -> None:
     logger.debug(f"检查模型文件, 类型: {model_type}")
 
     # 根据模型类型确定需要检查的文件
-    if model_type == 'fun_asr_nano':
-        model_dir = ModelPaths.fun_asr_nano_gguf_dir
-        required_files = [
-            ModelPaths.fun_asr_nano_gguf_encoder_adaptor,
-            ModelPaths.fun_asr_nano_gguf_ctc,
-            ModelPaths.fun_asr_nano_gguf_llm_decode,
-            ModelPaths.fun_asr_nano_gguf_token,
-        ]
-    elif model_type == 'paraformer':
+    if model_type == 'paraformer':
         # 路径以 ParaformerArgs 为准（CW_PARAFORMER_MODEL/TOKENS 可覆盖），
         # 与加载器检查同一真实路径；错放上级目录提示也基于实际模型父目录。
         from config_server import ParaformerArgs
@@ -106,7 +98,6 @@ def check_model() -> None:
     [bold red]不支持的模型类型：{Config.model_type}[/bold red]
 
     请在 config_server.py 中将 ServerConfig.model_type（或环境变量 CW_MODEL_TYPE）设置为：
-    - 'fun_asr_nano'
     - 'paraformer'
     - 'sensevoice_sherpa'
     - 'qwen_asr'
