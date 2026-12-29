@@ -34,7 +34,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SERVER_DIR = REPO_ROOT / "core" / "server"
-SESSION_DIR = REPO_ROOT / "docs" / "sessions" / "261001-http-files"
 
 # 位置表：每个文件里各函数允许出现的 transition_terminal 调用数（修复后基线）。
 # 新增释放路径 = 清单失配 = CI 红；改之前必须先把该行写进主脑位置表并补对应
@@ -173,39 +172,15 @@ def _is_owner_kind_check(test: ast.expr, kind: str) -> bool:
 
 
 def test_admission_callers_share_one_primitive():
-    """两个准入判定必须经过 count_active_tasks，禁止就地内联求和。
-
-    同一形态已第四次出现：HTTP 先只数自己的表、再只数内存、上一卡只数 WS。
-    根因是「活动任务总量」在 ws_recv 与 _commit_upload 各写一遍。本约束让下次
-    有人想在调用方改算式时，CI 在行为测试变红之前就先红。
-    """
-    state_funcs = _functions(_load("state.py"))
-    assert "count_active_tasks" in state_funcs, (
-        "活动任务总量必须在 core/server/state.py 提供唯一原语 count_active_tasks"
-    )
-    primitive = state_funcs["count_active_tasks"]
-    assert isinstance(primitive, ast.AsyncFunctionDef), (
-        "count_active_tasks 必须能 await DB 侧计数来源（SQLite 连接绑定 I/O 线程）"
-    )
-    ws_filters = [
-        node
-        for node in ast.walk(primitive)
-        if _is_key_kind_check(node, "ws")
-    ]
-    assert not ws_filters, (
-        "count_active_tasks 不得只数 WS；HTTP 与 WS 必须一并计入"
-    )
-    # 跨存储去重：必须显式从 DB 集合里扣除已在内存登记的 HTTP job_id
-    assert "http_active_job_counter" in ast.unparse(primitive), (
-        "count_active_tasks 必须读 state.http_active_job_counter（DB 侧 QUEUED+RUNNING）"
-    )
-    assert "registered_http" in ast.unparse(primitive), (
-        "count_active_tasks 必须按 job_id 去重：已在内存登记的 HTTP 不得在 DB 侧重复计数"
-    )
+    """WS and the HTTP runner share the execution counter; uploads don't use it."""
+    primitive = _functions(_load("state.py"))["count_active_tasks"]
+    assert isinstance(primitive, ast.AsyncFunctionDef), "WS still awaits this counter"
+    assert not any(isinstance(node, ast.Await) for node in ast.walk(primitive))
+    assert not any(_is_key_kind_check(node, "ws") for node in ast.walk(primitive))
 
     ws_recv = _functions(_load("connection/ws_recv.py"))["ws_recv"]
-    commit = _functions(_load("http_server.py"))["_commit_upload"]
-    for label, node in (("ws_recv", ws_recv), ("_commit_upload", commit)):
+    run_job = _functions(_load("http_file_runner.py"))["_run_under_gate"]
+    for label, node in (("ws_recv", ws_recv), ("_run_under_gate", run_job)):
         calls = [
             item
             for item in ast.walk(node)
@@ -222,45 +197,12 @@ def test_admission_callers_share_one_primitive():
         )
 
 
-def test_r7_spec_single_reading():
-    """R7 规格必须只有一种读法：跨两个存储的总量 + WS 预留名额 + 错误码口径。
-
-    历史根因：design 的前半句「最多 8 个 QUEUED+RUNNING」可读成「HTTP 自己 8 个」，
-    后半句「与 WS 共用 max_tasks=8」可读成「与 WS 共用 8 个」，两次历史修复各对上
-    其中一句。本测试把逐句要素钉在文档里，规格退回到歧义写法时直接变红。
-    """
-    design = (
-        SESSION_DIR / "design.md"
-    ).read_text(encoding="utf-8")
-    row = next(
-        line for line in design.splitlines() if line.startswith("| HTTP Job 准入 / 运行 |")
-    )
-    for required in ("state.tasks", "jobs", "QUEUED", "RUNNING", "max_tasks", "too_many_jobs",
-                     "overloaded"):
-        assert required in row, f"R7 design 行缺少要素 {required!r}：{row}"
-    assert "只数一次" in row, f"R7 design 行必须写明同一 Job 的去重口径：{row}"
-    # 预留名额必须是可核对的数字，而不是「预留几个」这种无约束措辞
-    assert "预留 2 个名额" in row, f"R7 design 行必须写明 WS 预留名额数：{row}"
-    assert "共享准入锁" in row and "登记动作不得在锁外" in row, (
-        f"R7 design 行必须写明两条准入路径共用准入锁且登记在锁内：{row}"
-    )
-    assert "CounterUnavailable" not in row, (
-        "design 行只写语义（显式失败、不退化），实现细节留代码注释"
-    )
-    for required in ("停机时先在锁内", "退化为只数内存", "幂等重放先于预算判定"):
-        assert required in row, f"R7 design 行缺少要素 {required!r}：{row}"
-    # 旧的歧义写法不得复活
-    assert "最多 8 个 QUEUED+RUNNING" not in row, f"R7 design 行退回歧义写法：{row}"
-
-    qa = (SESSION_DIR / "qa.md").read_text(encoding="utf-8")
-    assert "共享活动总量 8" in qa, "qa.md 必须与 design 同源：共享活动总量 8"
-    assert "全局活动 8" not in qa, "qa.md 退回与 design 不同源的「全局活动 8」"
-    assert "登记不得在锁外" in qa, "qa.md 必须与 design 同源写明登记在准入锁内"
-    for required in ("退化为只数内存", "幂等重放不受预算误拒"):
-        assert required in qa, f"qa.md 必须与 design 同源写明 {required!r}"
-    assert "too_many_jobs" in qa and "overloaded" in qa, (
-        "qa.md 必须写明两侧超限时的错误码口径"
-    )
+def test_http_persistence_budget_is_owned_by_store():
+    """The HTTP route cannot spend execution slots or snapshot persistence capacity itself."""
+    route = _functions(_load("http_server.py"))["_commit_upload"]
+    assert not _admission_lock_blocks(route)
+    for name in ("count_active_tasks", "_check_job_admission", "active_job_ids", "http_job_budget"):
+        assert not _calls_in(route, name), name
 
 
 def test_release_position_table_is_exact():
@@ -651,8 +593,7 @@ def _admission_lock_blocks(node: ast.AST) -> list:
 
 
 def _calls_in(block: ast.AST, name: str) -> list:
-    """块内名字为 name 的登记点：Call（ws 的 begin_task(...)) 或 Attribute
-    （http 传进 worker 线程的 self._store.commit_upload，它是方法引用不是调用）。"""
+    """Find named calls and method references passed to other functions."""
     found = [
         item
         for item in ast.walk(block)
@@ -663,18 +604,13 @@ def _calls_in(block: ast.AST, name: str) -> list:
 
 
 def test_admission_registration_inside_lock():
-    """登记（WS begin_task / HTTP Job 落库）必须与计数同在共享准入锁的临界区内。
+    """Both WS and HTTP execution register under the same lock as the count.
 
-    只锁计数不锁登记等于没锁：两个协程可以都读到未达上限的计数、各自通过判定，
-    再先后登记，静默越过 max_tasks。本轮门禁 finding
-    ``correctness-nonatomic-shared-admission`` 就是这个形状。
-
-    判据只钉**准入那一次**登记：ws_recv 里另有 2 处 begin_task（坏请求、任务冲突）
-    是终态失败记账，本来就不占名额，不该被算进准入临界区。
+    Other WS begin_task calls record rejected bad requests and conflicts.
     """
     cases = [
         ("connection/ws_recv.py", "ws_recv", "begin_task"),
-        ("http_server.py", "_commit_upload", "commit_upload"),
+        ("http_file_runner.py", "_run_under_gate", "begin_task"),
     ]
     for relpath, func_name, registration in cases:
         node = _functions(_load(relpath))[func_name]

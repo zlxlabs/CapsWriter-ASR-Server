@@ -1074,7 +1074,12 @@ async def _probe_release_order_segment_timeout(tmp_path, monkeypatch):
     from tests.harness.server import ManagedHttpServerHarness
 
     install_recording_ffmpeg(tmp_path, monkeypatch)  # 建 shim 目录；子进程经 PATH 使用
-    stalled = dict(FAKE_ENGINE, delay_on_call=1, delay_seconds=4.0)
+    engine_entered = multiprocessing.Event()
+    engine_release = multiprocessing.Event()
+    stalled = dict(
+        FAKE_ENGINE, barrier_on_call=1, barrier_entered=engine_entered,
+        barrier_release=engine_release, barrier_timeout=60,
+    )
     source_a = make_container(tmp_path, "probe_a.mp3")
     source_b = make_container(tmp_path, "probe_b.mp3")
     marker = tmp_path / "persist-block.release"
@@ -1102,7 +1107,9 @@ async def _probe_release_order_segment_timeout(tmp_path, monkeypatch):
         )
         job_a = handle_a.job_id
         assert (await wait_state(harness, recovery_a, "RUNNING")).state == "RUNNING"
-        # 监控协程命中段超时 → 违规路径触发 → 卡在被阻塞的 FAILED 持久写
+        # The worker cannot return while the monitor hits the timeout and the
+        # persistence probe keeps the FAILED write blocked.
+        assert await asyncio.to_thread(engine_entered.wait, 15)
         await _wait_path(entered, 20)
 
         async def sample() -> dict:
@@ -1142,10 +1149,14 @@ async def _probe_release_order_segment_timeout(tmp_path, monkeypatch):
 
         # 放行：先可靠落库再释放 owner，后续 Job 应获准执行且服务继续存活。
         marker.write_text("release")
+        failed = await wait_terminal(harness, recovery_a, timeout=10)
+        assert (failed.state, failed.error_code) == ("FAILED", "inference_timeout")
+        engine_release.set()
         assert (await wait_terminal(harness, recovery_b, timeout=30)).state == "DONE"
         assert harness.process.is_alive(), "HTTP 段超时关闭了主服务"
     finally:
-        marker.write_text("release")  # 幂等：探针中途变红也要让子进程完成落库
+        marker.write_text("release")
+        engine_release.set()
         await harness.stop()
         await harness.cleanup()
 

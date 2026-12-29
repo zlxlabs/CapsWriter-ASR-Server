@@ -41,6 +41,7 @@ from core.server.segmenter import PcmSegmenter
 from core.server.state import (
     TaskKey,
     begin_task,
+    count_active_tasks,
     ensure_server_runtime,
     make_task_key,
     note_audio_received,
@@ -108,7 +109,7 @@ class FileSourceDecoder:
             raise JobFailure("unsupported_encoding", "本机 PATH 中没有 ffmpeg")
         return [
             binary, "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-i", str(self.path),
+            "-i", str(self.path), "-map", "0:a:0",
             "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1",
         ]
 
@@ -587,14 +588,18 @@ class HttpFileRunner:
         nominal, overlap = self._validate_options(options)
         time_start = float(descriptor["time_submit"])
         key = make_task_key("http", job_id)
-        # 取得运行资格后先把 QUEUED 持久化成 RUNNING：识别期间从另一连接查到的
-        # 必须来自 SQLite，而不是内存态；已终态的 Job 不再解码。
-        if not await self.http.mark_running(job_id):
-            logger.info(f"HTTP 文件任务已终态，不再开始解码 job={job_id}")
-            return
-        # 先可靠登记活跃 owner，再投第一段：worker 侧才不会把段当无主丢弃
-        register_http_job(state, job_id)
-        begin_task(state, key, Config.max_inflight_segments)
+        ensure_server_runtime(state)
+        while True:
+            async with state.admission_lock:
+                if await count_active_tasks(state) < Config.max_tasks:
+                    if not await self.http.mark_running(job_id):
+                        logger.info(f"HTTP 文件任务已终态，不再开始解码 job={job_id}")
+                        return
+                    register_http_job(state, job_id)
+                    begin_task(state, key, Config.max_inflight_segments)
+                    break
+                state.task_slot_released.clear()
+            await state.task_slot_released.wait()
         record = state.tasks[key]
         context = options.get("context") or ""
         language = options.get("language") or "auto"

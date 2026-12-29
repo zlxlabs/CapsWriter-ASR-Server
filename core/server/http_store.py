@@ -216,10 +216,6 @@ class HttpStore:
         http_budget: Optional[int] = None,
     ):
         self.data_dir = Path(data_dir)
-        # 事务内 DB 兜底的准入上限。与 HttpServer 的共享预算判定同源：两边都调
-        # core.server.state.http_job_budget，不会各自漂移出两个数字。
-        # 生产路径由 HttpServer 显式注入；直接构造存储（存储层单测）时按服务端
-        # 默认 max_tasks 算，避免在本模块再写死一个常量。
         if http_budget is None:
             from config_server import ServerConfig
 
@@ -556,10 +552,7 @@ class HttpStore:
         self._check_physical_margin(new_source_bytes=size_bytes)
 
     def active_job_ids(self) -> set:
-        """QUEUED+RUNNING 的 Job id 集合：共享预算的 DB 侧计数来源。
-
-        必须在受监督的单 I/O worker 线程里调用（SQLite 连接绑定该线程）。
-        """
+        """Return the HTTP jobs that occupy the SQLite budget."""
         rows = self.conn.execute(
             "SELECT job_id FROM jobs WHERE state IN (?, ?)", (JOB_QUEUED, JOB_RUNNING)
         ).fetchall()
@@ -578,9 +571,6 @@ class HttpStore:
         return None
 
     def _check_job_admission(self) -> None:
-        # 事务内的 DB 侧兜底，数字与共享预算同源（见 __init__ 的 http_budget）。
-        # 权威判定在 core/server/state.py 的 count_active_tasks（跨内存+DB、且在
-        # 共享准入锁内与登记互斥）；这里只兜住绕过内存路径的写入，两者不会打架。
         if len(self.active_job_ids()) >= self.http_budget:
             raise HttpStoreError("too_many_jobs", "HTTP 任务准入已满", status=429)
 
@@ -723,13 +713,8 @@ class HttpStore:
     def commit_upload(self, upload_id: str, token: str) -> JobRecord:
         """在唯一事务里建立唯一 Job 并置 COMMITTED。
 
-        完整 SHA-256 由 HTTP 路由在锁外独立线程先做完；本方法只做查重、容量闸和建 Job，
-        以免整文件哈希占住准入锁与共享 I/O worker。
-
-        顺序要求：**幂等重放识别必须在预算兜底之前**。重放不新建 Job、不消耗新名额，
-        因此不能被 ``_check_job_admission`` 以「名额已满」拒掉——否则响应丢失后的
-        显式重试拿不回同一个 Job。容量三闸同理：新受理才查 DB guard 与物理余量，
-        且在源核验之前就为本次新增 Job 预留结果峰值。
+        The HTTP route hashes the full source off the I/O worker. Replays return
+        the existing job before checking budget or reserving disk for a new result.
         """
         row = self._row_for_token(upload_id, token)
         if row["state"] == UPLOAD_COMMITTED and row["job_id"]:
@@ -743,16 +728,14 @@ class HttpStore:
         # 这次新增 Job 的预留由这里和物理余量闸一起算，否则 commit 会绕过 DB guard。
         self._check_storage_guard(new_job_reservation=self._result_reservation_bytes())
         self._check_physical_margin(new_result_reservation=self._result_reservation_bytes())
-        # 只有走到这里才是「要新建 Job」，此时才谈得上预算兜底
-        self._check_job_admission()
-        if not self._inference_ready():
-            # 没有真实推理协调者就不受理，绝不受理后永远排队
-            raise HttpStoreError("inference_unavailable", "识别协调者当前不可用，未受理该上传", status=503)
         job_id = str(uuid.uuid4())
         now = time.time()
         conn = self.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
+            self._check_job_admission()
+            if not self._inference_ready():
+                raise HttpStoreError("inference_unavailable", "识别协调者当前不可用，未受理该上传", status=503)
             cursor = conn.execute(
                 "UPDATE uploads SET state=?, job_id=?, updated_at=? WHERE upload_id=? AND state=?",
                 (UPLOAD_COMMITTED, job_id, now, upload_id, UPLOAD_UPLOADING),

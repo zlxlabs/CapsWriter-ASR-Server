@@ -19,6 +19,7 @@ import asyncio
 import base64
 import functools
 import json
+import multiprocessing
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "sdk"))
 
 from capswriter_asr import (  # noqa: E402
+    AsrError,
     get_file_job_http,
     get_file_result_http,
     resume_file_http,
@@ -42,14 +44,17 @@ from capswriter_asr import (  # noqa: E402
 )
 from capswriter_asr import http_client as sdk_http  # noqa: E402
 
+from config_server import ServerConfig  # noqa: E402
 from core.protocol import AudioMessage  # noqa: E402
 from core.server.connection.ws_recv import ws_recv  # noqa: E402
+from tests.harness.server import ManagedHttpServerHarness  # noqa: E402
 from tests.test_http_file_runner import (  # noqa: E402
     FAKE_ENGINE,
     decoded_sample_count,
     install_recording_ffmpeg,
     make_container,
     raw_get,
+    raw_job,
     read_ffmpeg_starts,
     running_runner_server,
     submit,
@@ -642,7 +647,7 @@ def make_pcm_container(tmp_path: Path, name: str, *, seconds: float, rate: int, 
     return target
 
 
-def decoded_pcm_bytes(path: Path) -> bytes:
+def decoded_pcm_bytes(path: Path, *mapping: str) -> bytes:
     """独立跑一次真实 ffmpeg，拿完整 16 kHz mono f32le PCM 字节。
 
     不调用 runner 的 `FileSourceDecoder`，也不复用它的任何状态；只是用固定 argv
@@ -650,11 +655,134 @@ def decoded_pcm_bytes(path: Path) -> bytes:
     """
     process = subprocess.run(
         [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error",
-         "-i", str(path), "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"],
+         "-i", str(path), *mapping, "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"],
         check=True, capture_output=True,
     )
     assert len(process.stdout) % 4 == 0
     return process.stdout
+
+
+@pytest.mark.asyncio
+async def test_managed_http_maps_first_audio_track_and_rejects_video_only(tmp_path):
+    dual = tmp_path / "dual.mkv"
+    video = tmp_path / "video-only.mkv"
+    subprocess.run(
+        [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=f=431:d=1",
+         "-f", "lavfi", "-i", "sine=f=877:d=1", "-map", "0:a", "-map", "1:a",
+         "-c:a", "pcm_s16le", "-ac:a:1", "2", str(dual)], check=True,
+    )
+    subprocess.run(
+        [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:d=1",
+         "-c:v", "ffv1", str(video)], check=True,
+    )
+    first_pcm = decoded_pcm_bytes(dual, "-map", "0:a:0")
+    second_pcm = decoded_pcm_bytes(dual, "-map", "0:a:1")
+    assert decoded_pcm_bytes(dual) == second_pcm != first_pcm
+    assert len(first_pcm) == 16000 * 4
+
+    harness = await ManagedHttpServerHarness.start(data_dir=tmp_path / "httpdata", options=FAKE_ENGINE)
+    try:
+        resume = tmp_path / "dual.json"
+        job = await submit(harness, dual, resume, seg_duration=5.0, seg_overlap=0.0)
+        assert (await wait_terminal(harness, resume)).state == "DONE"
+        [segment] = [item for item in harness.received if item.get("task_id") == job.job_id
+                     and item["event"] == "task"]
+        assert (segment["owner_kind"], segment["samples"], segment["data_sha256"]) == (
+            "http", 16000, sha256(first_pcm).hexdigest(),
+        )
+
+        resume = tmp_path / "video.json"
+        job = await submit(harness, video, resume, seg_duration=5.0, seg_overlap=0.0)
+        failed = await wait_terminal(harness, resume)
+        assert (failed.state, failed.error_code) == ("FAILED", "decode_failed")
+        [row] = harness.read_db("SELECT state, error_code FROM jobs WHERE job_id=?", (job.job_id,))
+        assert tuple(row) == ("FAILED", "decode_failed")
+        assert not any(item["event"] == "task" and item.get("task_id") == job.job_id
+                       for item in harness.received)
+    finally:
+        await harness.stop()
+        await harness.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_managed_http_queue_and_ws_use_independent_budgets(tmp_path, monkeypatch):
+    monkeypatch.setattr(ServerConfig, "max_tasks", 4)
+    entered = multiprocessing.Event()
+    release = multiprocessing.Event()
+    harness = await ManagedHttpServerHarness.start(
+        data_dir=tmp_path / "httpdata", enable_ws=True,
+        options=dict(FAKE_ENGINE, barrier_on_call=1, barrier_entered=entered, barrier_release=release),
+    )
+    connections = []
+    try:
+        source = make_container(tmp_path, "speech.mp3", seconds=1.0)
+        first = await submit(harness, source, tmp_path / "first.json", seg_duration=5.0, seg_overlap=0.0)
+        assert await asyncio.to_thread(entered.wait, 10)
+        second = await submit(harness, source, tmp_path / "second.json", seg_duration=5.0, seg_overlap=0.0)
+        with pytest.raises(AsrError) as rejected:
+            await submit(harness, source, tmp_path / "overflow.json", seg_duration=5.0, seg_overlap=0.0)
+        assert rejected.value.code == "too_many_jobs"
+
+        for index in range(3):
+            ws = await websockets.connect(harness.ws_url, ping_interval=None)
+            connections.append(ws)
+            await ws.send(ws_frame(ws_tone(0), f"ws-{index}", is_final=False))
+        async with httpx.AsyncClient(trust_env=False) as client:
+            async with asyncio.timeout(5):
+                while True:
+                    response = await client.get(f"http://127.0.0.1:{harness.ws_port}/health")
+                    if response.raise_for_status().json()["active_tasks"] == 4:
+                        break
+                    await asyncio.sleep(0.02)
+        async with websockets.connect(harness.ws_url, ping_interval=None) as overflow:
+            await overflow.send(ws_frame(ws_tone(0), "overflow", is_final=False))
+            assert json.loads(await asyncio.wait_for(overflow.recv(), 5))["code"] == "overloaded"
+
+        rows = harness.read_db("SELECT job_id, state FROM jobs")
+        assert {row["job_id"]: row["state"] for row in rows} == {
+            first.job_id: "RUNNING", second.job_id: "QUEUED",
+        }
+        release.set()
+        for name in ("first.json", "second.json"):
+            assert (await wait_terminal(harness, tmp_path / name)).state == "DONE"
+    finally:
+        release.set()
+        await asyncio.gather(*(ws.close() for ws in connections))
+        await harness.stop()
+        await harness.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_http_runner_waits_for_execution_slot(tmp_path, monkeypatch):
+    monkeypatch.setattr(ServerConfig, "max_tasks", 3)
+    source = make_container(tmp_path, "speech.mp3", seconds=1.0)
+    recovery = tmp_path / "waiting.json"
+    async with running_runner_server(tmp_path) as harness:
+        state = harness.state
+        waiting = asyncio.Event()
+        original_wait = state.task_slot_released.wait
+
+        async def observe_wait():
+            waiting.set()
+            return await original_wait()
+
+        monkeypatch.setattr(state.task_slot_released, "wait", observe_wait)
+        ws_server, ws_url = await start_ws_server(state)
+        try:
+            for index in range(3):
+                ws = await websockets.connect(ws_url, ping_interval=None)
+                await ws.send(ws_frame(ws_tone(0), f"ws-{index}", is_final=False))
+            await wait_until(lambda: len(state.tasks) == 3, "all WS slots occupied")
+            job = await submit(harness, source, recovery, seg_duration=5.0, seg_overlap=0.0)
+            await asyncio.wait_for(waiting.wait(), 5)
+            assert (await raw_job(harness, recovery))["state"] == "QUEUED"
+            assert ("http", job.job_id, job.job_id) not in state.tasks
+            assert not list(state.active_http_jobs)
+            await ws.close()
+            assert (await wait_terminal(harness, recovery)).state == "DONE"
+        finally:
+            ws_server.close()
+            await asyncio.wait_for(ws_server.wait_closed(), 5)
 
 
 RESAMPLE_MATRIX = [
