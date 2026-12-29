@@ -10,11 +10,10 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Awaitable, Callable
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-import numpy as np
 import websockets
 
 
@@ -72,124 +71,144 @@ PROTOCOL_ERROR_CODES = frozenset({
 _RAW_FRAME_SECONDS = 60
 
 
-async def _run_process(*args: str) -> tuple[int, bytes, bytes]:
-    """执行媒体工具，并在取消时杀死和回收子进程。"""
-    process = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout_task = asyncio.create_task(process.stdout.read())
-    stderr_task = asyncio.create_task(process.stderr.read())
-    try:
-        stdout, stderr = await asyncio.gather(stdout_task, stderr_task)
-        await process.wait()
-        return process.returncode, stdout, stderr
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+class _FFmpegProtocol(asyncio.subprocess.SubprocessStreamProtocol):
+    def __init__(self, loop):
+        super().__init__(limit=64 * 1024, loop=loop)
+        self.exited = loop.create_future()
+
+    def process_exited(self):
+        super().process_exited()
+        # Process.wait() can wait for a paused stdout pipe even after the child exits.
+        self.exited.set_result(None)
 
 
-async def _transcode(path: Path, encoding: str) -> bytes:
+async def _stream_audio(
+    path: Path,
+    encoding: str,
+    send_chunk: Callable[[bytes], Awaitable[None]],
+) -> tuple[bytes, int]:
+    """Send available chunks with backpressure, returning the last frame and sample count."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise AsrError("decode_failed", "找不到 ffmpeg")
-    # 显式只取第一条音轨：ffmpeg 自动选流会把视频轨拉进解码图，白付解码成本。
-    # 不带 "?" 是为了无音轨文件 fail fast（报错）而不是静默产出空音频。
-    args = [
-        ffmpeg, "-nostdin", "-i", str(path),
-        "-map", "0:a:0",
-        "-ar", "16000", "-ac", "1",
-    ]
-    if encoding == "ogg_opus":
-        args.extend(["-c:a", "libopus", "-b:a", "32k", "-f", "ogg"])
-    else:
-        args.extend(["-f", encoding])
-    args.append("pipe:1")
-    try:
-        code, stdout, stderr = await _run_process(*args)
-    except OSError as exc:
-        raise AsrError("decode_failed", f"无法启动 ffmpeg: {exc}") from exc
-    if code != 0:
-        detail = stderr.decode("utf-8", errors="replace").strip()
-        raise AsrError("decode_failed", detail or f"ffmpeg 退出码 {code}")
-    if encoding == "f32le":
-        if len(stdout) % 4:
-            raise AsrError("decode_failed", "ffmpeg 输出的 f32le 数据未按样本对齐")
-        samples = np.frombuffer(stdout, dtype="<f4").size
-        return stdout[:samples * 4]
-    if encoding == "s16le":
-        if len(stdout) % 2:
-            raise AsrError("decode_failed", "ffmpeg 输出的 s16le 数据未按样本对齐")
-        samples = np.frombuffer(stdout, dtype="<i2").size
-        return stdout[:samples * 2]
-    return stdout
+    compressed = encoding in {"flac", "ogg_opus"}
+    pcm_format = {"flac": "s24le", "ogg_opus": "s16le"}.get(encoding, encoding)
+    if pcm_format not in {"f32le", "s24le", "s16le"}:
+        raise AsrError("unsupported_encoding", f"SDK 不支持编码 {encoding}")
+    sample_bytes = {"f32le": 4, "s24le": 3, "s16le": 2}[pcm_format]
+    pcm_options = ["-ar", str(_RAW_SAMPLE_RATE), "-ac", "1"]
+    loop = asyncio.get_running_loop()
+    children = []
+    workers = []
 
+    async def check_exit(transport, protocol) -> None:
+        tail = bytearray()
+        while data := await protocol.stderr.read(4096):
+            tail.extend(data)
+            del tail[:-4096]
+        await asyncio.shield(protocol.exited)
+        if code := transport.get_returncode():
+            detail = tail.decode("utf-8", errors="replace").strip()
+            raise AsrError("decode_failed", detail or f"ffmpeg 退出码 {code}")
 
-async def _count_decoded_samples(audio: bytes, encoding: str) -> int:
-    """从 SDK 将要发送的压缩字节流累计解码样本数。"""
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise AsrError("decode_failed", "找不到 ffmpeg")
-    input_format = {"flac": "flac", "ogg_opus": "ogg"}[encoding]
-    try:
-        process = await asyncio.create_subprocess_exec(
-            ffmpeg,
-            "-nostdin",
-            "-f", input_format,
-            "-i", "pipe:0",
-            "-ar", str(_RAW_SAMPLE_RATE),
-            "-ac", "1",
-            "-f", "s16le",
-            "pipe:1",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise AsrError("decode_failed", f"无法启动 ffmpeg: {exc}") from exc
+    async def start(*args: str, with_stdin: bool = False) -> _FFmpegProtocol:
+        async def spawn():
+            transport, protocol = await loop.subprocess_exec(
+                lambda: _FFmpegProtocol(loop),
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+                *args, "pipe:1",
+                stdin=asyncio.subprocess.PIPE if with_stdin else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            children.append((transport, protocol))
+            workers.append(asyncio.create_task(check_exit(transport, protocol)))
+            return protocol
 
-    async def feed_input() -> None:
+        # Cancellation during startup must not lose ownership of the new child.
+        spawning = asyncio.create_task(spawn())
         try:
-            for offset in range(0, len(audio), _CHUNK_BYTES):
-                process.stdin.write(audio[offset:offset + _CHUNK_BYTES])
-                await process.stdin.drain()
-            process.stdin.close()
-            await process.stdin.wait_closed()
-        except (BrokenPipeError, ConnectionResetError):
-            # 解码进程已退出并关闭管道（flac/ogg 流长度已知时 ffmpeg 不必读到 EOF），
-            # 属正常管道生命周期；成败由下方退出码与输出字节数裁决。
-            pass
+            return await asyncio.shield(spawning)
+        except asyncio.CancelledError:
+            await asyncio.gather(spawning, return_exceptions=True)
+            raise
 
-    async def count_output() -> int:
+    def count_samples(byte_count: int) -> int:
+        samples, remainder = divmod(byte_count, sample_bytes)
+        if remainder:
+            raise AsrError("decode_failed", f"ffmpeg 输出的 {pcm_format} 数据未按样本对齐")
+        return samples
+
+    async def feed_encoder(pcm, stdin) -> int:
         byte_count = 0
-        while chunk := await process.stdout.read(_CHUNK_BYTES):
+        while chunk := await pcm.read(_CHUNK_BYTES):
             byte_count += len(chunk)
-        return byte_count
+            stdin.write(chunk)
+            await stdin.drain()
+        samples = count_samples(byte_count)
+        if encoding == "ogg_opus":
+            if not samples:
+                raise AsrError("decode_failed", "没有可编码的 Opus 音频样本")
+            # A full Opus packet avoids losing samples on the server's 48 → 16 kHz
+            # resampler flush when the input is shorter than the resampler delay.
+            if samples < 64:
+                stdin.write(b"\0" * (sample_bytes * (320 - samples)))
+                samples = 320
+        stdin.close()
+        await stdin.wait_closed()
+        return samples
 
-    tasks = (
-        asyncio.create_task(feed_input()),
-        asyncio.create_task(count_output()),
-        asyncio.create_task(process.stderr.read()),
-    )
+    async def read_frames(stdout) -> tuple[bytes, int]:
+        frame_bytes = _CHUNK_BYTES if compressed else (
+            _RAW_SAMPLE_RATE * _RAW_FRAME_SECONDS * sample_bytes
+        )
+        byte_count = 0
+        remainder = b""
+        while data := await stdout.read(frame_bytes - len(remainder)):
+            byte_count += len(data)
+            chunk = remainder + data
+            split = len(chunk) if compressed else len(chunk) // sample_bytes * sample_bytes
+            remainder = chunk[split:]
+            # Send immediately unless EOF is already known. Otherwise the final
+            # marker may carry no audio; PCM frames still contain whole samples.
+            if stdout.at_eof():
+                return chunk[:split], byte_count
+            if split:
+                await send_chunk(chunk[:split])
+        return b"", byte_count
+
     try:
-        _, output_bytes, stderr = await asyncio.gather(*tasks)
-        code = await process.wait()
+        decoder = await start("-i", str(path), "-map", "0:a:0", *pcm_options, "-f", pcm_format)
+        output = decoder.stdout
+        if compressed:
+            codec = (
+                ["-c:a", "libopus", "-b:a", "32k", "-f", "ogg"]
+                if encoding == "ogg_opus" else ["-f", "flac"]
+            )
+            encoder = await start(
+                "-f", pcm_format, *pcm_options, "-i", "pipe:0", *codec, with_stdin=True
+            )
+            feed = asyncio.create_task(feed_encoder(decoder.stdout, encoder.stdin))
+            workers.append(feed)
+            output = encoder.stdout
+        frames = asyncio.create_task(read_frames(output))
+        workers.append(frames)
+        done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_EXCEPTION)
+        for worker in workers:
+            if worker in done:
+                worker.result()
+        tail, byte_count = frames.result()
+        return tail, feed.result() if compressed else count_samples(byte_count)
     except OSError as exc:
-        raise AsrError("decode_failed", f"无法读取 ffmpeg 解码输出: {exc}") from exc
+        raise AsrError("decode_failed", f"ffmpeg 音频管道失败: {exc}") from exc
     finally:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        await asyncio.gather(*tasks, return_exceptions=True)
-    if code != 0:
-        detail = stderr.decode("utf-8", errors="replace").strip()
-        raise AsrError("decode_failed", detail or f"ffmpeg 退出码 {code}")
-    if output_bytes % 2:
-        raise AsrError("decode_failed", "ffmpeg 解码输出未按样本对齐")
-    return output_bytes // 2
+        # Closing the transports kills any live child and releases paused pipes.
+        for transport, _ in children:
+            transport.close()
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await asyncio.gather(*(protocol.exited for _, protocol in children))
 
 
 def _health_url(url: str) -> str:
@@ -243,34 +262,12 @@ async def _check_server(url: str, encoding: str, model: str | None = None) -> No
         raise AsrError("bad_request", f"请求模型 {model!r} 与服务端模型 {health.get('model')!r} 不符")
 
 
-def _audio_frame_bytes(data_length: int, encoding: str) -> int:
-    """单帧字节上限：原始 PCM 按 60 秒切，压缩流按固定块切。"""
-    if encoding in {"f32le", "s16le"}:
-        sample_bytes = 4 if encoding == "f32le" else 2
-        return _RAW_SAMPLE_RATE * _RAW_FRAME_SECONDS * sample_bytes
-    return _CHUNK_BYTES
-
-
-def _audio_frame_count(data_length: int, encoding: str) -> int:
-    """总帧数。停滞消息要报「已发/总帧」，所以在发送前就能算出分母。"""
-    frame_bytes = _audio_frame_bytes(data_length, encoding)
-    return max(1, (data_length + frame_bytes - 1) // frame_bytes)
-
-
-def _audio_frames(data: bytes, encoding: str):
-    frame_bytes = _audio_frame_bytes(len(data), encoding)
-    count = _audio_frame_count(len(data), encoding)
-    for index in range(count):
-        yield data[index * frame_bytes:(index + 1) * frame_bytes], index == count - 1
-
-
 def _audio_frame(
     data: bytes,
     *,
     task_id: str,
     time_start: float,
-    is_final: bool,
-    samples_total: int,
+    samples_total: int | None,
     encoding: str,
     seg_duration: float,
     seg_overlap: float,
@@ -282,13 +279,13 @@ def _audio_frame(
         "task_id": task_id,
         "source": "file",
         "data": base64.b64encode(data).decode("ascii"),
-        "is_final": is_final,
+        "is_final": samples_total is not None,
         "time_start": time_start,
         "seg_duration": seg_duration,
         "seg_overlap": seg_overlap,
         "encoding": encoding,
     }
-    if is_final:
+    if samples_total is not None:
         frame["samples_total"] = samples_total
     if language is not None:
         frame["language"] = language
@@ -351,10 +348,10 @@ async def _receive(
 
 async def _transcribe_connected(
     url: str,
-    data: bytes,
+    path: Path,
     *,
     encoding: str,
-    samples_total: int,
+    set_deadline: Callable[[float | None], None],
     language: str | None,
     context: str | None,
     model: str | None,
@@ -376,7 +373,7 @@ async def _transcribe_connected(
     progress = {
         "stage": "上传",
         "frames_sent": 0,
-        "frames_total": _audio_frame_count(len(data), encoding),
+        "frames_total": None,
         "results": 0,
         "last_at": time.monotonic(),
     }
@@ -390,10 +387,12 @@ async def _transcribe_connected(
             idle_messages.put_nowait(None)
 
     def stall_error() -> AsrError:
+        total = progress['frames_total']
+        frame_count = f"{progress['frames_sent']}/{total if total is not None else '未知'}"
         return AsrError(
             "timeout",
             f"{progress['stage']}连续 {idle_timeout:.0f} 秒没有进展："
-            f"已发送 {progress['frames_sent']}/{progress['frames_total']} 帧，"
+            f"已发送 {frame_count} 帧，"
             f"收到中间结果 {progress['results']} 条，"
             f"距最近进展 {time.monotonic() - progress['last_at']:.0f} 秒",
         )
@@ -403,36 +402,42 @@ async def _transcribe_connected(
     # TCP 写窗口 —— 证据见 docs/sessions/261006-issue-root-fixes/progress/
     # sdk-progress-progress.md 探针 E：那一次 idle 失败就卡死在这里，调用永不返回。
     # 所以自己接管进入/退出：成功路径仍走优雅关闭，异常/取消路径直接中止传输。
-    # completed 只由「已拿到最终结果」那一条返回置真，用来区分该不该做优雅关闭。
+    # Only a final result accompanied by a successful upload permits graceful close.
     completed = False
     connection = websockets.connect(url, **connect_options)
     ws = await connection.__aenter__()
     try:
-        async def upload() -> None:
-            for chunk, is_final in _audio_frames(data, encoding):
-                frame = _audio_frame(
-                    chunk,
-                    task_id=task_id,
-                    time_start=time_start,
-                    is_final=is_final,
-                    samples_total=samples_total,
-                    encoding=encoding,
-                    seg_duration=seg_duration,
-                    seg_overlap=seg_overlap,
-                    language=language,
-                    context=context,
-                    model=model,
-                )
-                # 逐帧 send 时限已删除：一次 send 耗时长只说明这一帧进了内核发送缓冲，
-                # 不是任务是否推进的证据——服务端停止读取但仍在回中间结果时（正常背压）
-                # 会被旧判据误杀。真正的判据在 idle_watch：距上次**真实进展**的上限。
-                # 这里直接 await：发送异常原样上抛到 upload 任务，由外层 FIRST_COMPLETED
-                # 按 upload → receive → idle 的固定顺序裁决，不另开异常通道。
+        async def send(chunk: bytes, samples_total: int | None = None) -> None:
+            frame = _audio_frame(
+                chunk,
+                task_id=task_id,
+                time_start=time_start,
+                samples_total=samples_total,
+                encoding=encoding,
+                seg_duration=seg_duration,
+                seg_overlap=seg_overlap,
+                language=language,
+                context=context,
+                model=model,
+            )
+            # The idle watchdog, not an individual send, adjudicates backpressure.
+            try:
                 await ws.send(frame)
-                progress["frames_sent"] += 1
-                # 上传阶段的进展只认「这一帧真的发送成功」；上传结束后不再有 send，
-                # 于是发送自然不再刷新（progress["stage"] 也随之切到等待结果）。
-                mark_progress()
+            except OSError as exc:
+                raise AsrError("connection_lost", f"无法发送音频帧: {exc}") from exc
+            progress["frames_sent"] += 1
+            mark_progress()
+
+        async def send_chunk(chunk: bytes) -> None:
+            if progress["frames_sent"] == 0:
+                set_deadline(None)
+            await send(chunk)
+
+        async def upload() -> None:
+            tail, samples_total = await _stream_audio(path, encoding, send_chunk)
+            progress["frames_total"] = progress["frames_sent"] + 1
+            set_deadline(samples_total / _RAW_SAMPLE_RATE)
+            await send(tail, samples_total)
             progress["stage"] = "等待结果"
 
         async def idle_watch() -> None:
@@ -483,14 +488,23 @@ async def _transcribe_connected(
                     error = task.exception()
                     if error is not None:
                         raise error
-                if receive_task in done:
+                if receive_task in done and progress["frames_total"] is None:
+                    raise AsrError("bad_request", "服务端在 SDK 发送音频末帧前返回最终结果")
+                tasks.difference_update(done)
+                # A valid peer may reply while the final send is still draining.
+                # Never report success until that send has finished successfully.
+                if upload_task not in tasks and receive_task not in tasks:
                     result = receive_task.result()
                     break
-                tasks.difference_update(done)
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            cleanup = asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
         completed = True
         return result
     finally:
@@ -539,21 +553,12 @@ async def _operation(
     if not path.is_file():
         raise AsrError("decode_failed", f"音频文件不存在: {path}")
     await _check_server(url, encoding, model)
-    audio = await _transcode(path, encoding)
-    if encoding == "f32le":
-        samples_total = np.frombuffer(audio, dtype="<f4").size
-    elif encoding == "s16le":
-        samples_total = np.frombuffer(audio, dtype="<i2").size
-    else:
-        samples_total = await _count_decoded_samples(audio, encoding)
-    duration = samples_total / _RAW_SAMPLE_RATE
-    set_deadline(_auto_budget(duration), duration=duration)
     try:
         return await _transcribe_connected(
             url,
-            audio,
+            path,
             encoding=encoding,
-            samples_total=samples_total,
+            set_deadline=set_deadline,
             language=language,
             context=context,
             model=model,
@@ -584,26 +589,26 @@ async def transcribe_file(
     started = time.monotonic()
     deadline = {"at": started + (120.0 if deadline_total is None else deadline_total)}
     deadline_changed = asyncio.Event()
-    # 阶段标记：本地准备（健康检查/转码/样本计数）结束后由 set_deadline 翻到远端转录，
-    # 只用于让 timeout 消息能区分卡在哪一段，不对外暴露。
     stage = {"name": "本地准备"}
-    # 被超过的预算快照：显式传参时是入口的 deadline_total，默认路径在本地准备结束后
-    # 由 set_deadline 改写成自动预算的秒数；duration 为 None 表示音频时长还没算出来。
     budget = {
         "seconds": 120.0 if deadline_total is None else float(deadline_total),
         "duration": None,
     }
 
-    def set_deadline(seconds: float, *, duration: float | None = None) -> None:
-        stage["name"] = "远端转录"
-        if duration is not None:
-            # 超时消息要能对照「预算多少秒 / 音频多长」，duration 由 _operation 算出后
-            # 随预算一起回传，不走全局变量。
-            budget["duration"] = duration
+    def set_deadline(duration: float | None) -> None:
+        now = time.monotonic()
+        if now >= deadline["at"]:
+            raise timeout_error()
+        stage["name"] = "远端转录" if duration is not None else "流式上传"
+        budget["duration"] = duration
         if deadline_total is None:
-            budget["seconds"] = seconds
-            # 默认时限：本地准备阶段结束后重新锚定，转码耗时不再算进远端转录预算。
-            deadline["at"] = time.monotonic() + seconds
+            # After startup, the idle watchdog covers upload until the exact
+            # duration is known. No estimate from container metadata is needed.
+            if duration is None:
+                deadline["at"] = float("inf")
+            else:
+                budget["seconds"] = _auto_budget(duration)
+                deadline["at"] = now + budget["seconds"]
             deadline_changed.set()
 
     def timeout_error() -> AsrError:
@@ -641,7 +646,8 @@ async def transcribe_file(
             # transcribe_file 的 finally 里的 gather 便永久挂起（issue #67）。
             waiter = asyncio.ensure_future(deadline_changed.wait())
             try:
-                done, _ = await asyncio.wait({waiter}, timeout=remaining)
+                timeout = None if remaining == float("inf") else remaining
+                done, _ = await asyncio.wait({waiter}, timeout=timeout)
                 if waiter in done:
                     deadline_changed.clear()
                     continue

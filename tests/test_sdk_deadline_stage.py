@@ -18,6 +18,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 import websockets
 from websockets.datastructures import Headers
 from websockets.http11 import Response
@@ -53,18 +54,19 @@ def _install_fake_clock(monkeypatch) -> FakeClock:
     return clock
 
 
-@pytest.fixture
-def tracked_processes(monkeypatch):
-    """跟踪 SDK 起的子进程，断言函数返回前都被回收（returncode 非 None）。"""
-    original = asyncio.create_subprocess_exec
+@pytest_asyncio.fixture
+async def tracked_processes(monkeypatch):
+    """Record real child transports and check their exit status after cleanup."""
+    loop = asyncio.get_running_loop()
+    original = loop.subprocess_exec
     processes = []
 
     async def tracked(*args, **kwargs):
-        process = await original(*args, **kwargs)
-        processes.append(process)
-        return process
+        transport, protocol = await original(*args, **kwargs)
+        processes.append(transport)
+        return transport, protocol
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked)
+    monkeypatch.setattr(loop, "subprocess_exec", tracked)
     return processes
 
 
@@ -326,15 +328,22 @@ async def test_default_deadline_reanchors_after_local_stage(tmp_path, monkeypatc
     clock = _install_fake_clock(monkeypatch)
     seen = {}
 
-    async def slow_transcode(*_args):
-        clock.advance(100.0)
-        return b"\0" * 32000  # 1 秒 s16le
+    sent = asyncio.Event()
 
-    monkeypatch.setattr(sdk_client, "_transcode", slow_transcode)
+    async def slow_stream(_path, _encoding, send_chunk):
+        clock.advance(100.0)
+        await send_chunk(b"\0" * 16000)
+        await sent.wait()
+        return b"\0" * 16000, 16000
+
+    monkeypatch.setattr(sdk_client, "_stream_audio", slow_stream)
 
     async def handler(ws):
+        assert json.loads(await ws.recv())["is_final"] is False
+        clock.advance(50.0)  # Streaming upload crosses the startup cap.
+        sent.set()
         seen["sent"] = json.loads(await ws.recv())
-        # 远端阶段再烧 110 秒假时钟：累计 210 秒 > 入口的 120 秒上限，
+        # 远端阶段再烧 110 秒假时钟：累计 260 秒 > 入口的 120 秒上限，
         # 只有「远端预算从本地阶段结束时重新锚定」才会成功返回。
         clock.advance(110.0)
         await ws.send(_final_payload(seen["sent"]["task_id"]))
@@ -344,7 +353,7 @@ async def test_default_deadline_reanchors_after_local_stage(tmp_path, monkeypatc
 
     assert isinstance(transcript, Transcript)
     assert transcript.text == "好的。"
-    assert clock.now == 1000.0 + 210.0
+    assert clock.now == 1000.0 + 260.0
     assert seen["sent"]["samples_total"] == 16000
 
 
@@ -354,11 +363,11 @@ async def test_explicit_deadline_total_still_covers_local_stage(tmp_path, monkey
     audio = _write_stub_audio(tmp_path)
     clock = _install_fake_clock(monkeypatch)
 
-    async def slow_transcode(*_args):
+    async def slow_stream(*_args):
         clock.advance(100.0)
-        return b"\0" * 32000
+        return b"\0" * 32000, 16000
 
-    monkeypatch.setattr(sdk_client, "_transcode", slow_transcode)
+    monkeypatch.setattr(sdk_client, "_stream_audio", slow_stream)
 
     async def handler(ws):
         frame = json.loads(await ws.recv())
@@ -381,10 +390,10 @@ async def test_default_path_timeout_names_auto_budget(tmp_path, monkeypatch):
     audio = _write_stub_audio(tmp_path)
     clock = _install_fake_clock(monkeypatch)
 
-    async def fast_transcode(*_args):
-        return b"\0" * 32000
+    async def fast_stream(*_args):
+        return b"\0" * 32000, 16000
 
-    monkeypatch.setattr(sdk_client, "_transcode", fast_transcode)
+    monkeypatch.setattr(sdk_client, "_stream_audio", fast_stream)
 
     async def handler(ws):
         await ws.recv()
@@ -420,8 +429,8 @@ async def test_explicit_deadline_kills_local_ffmpeg(
     assert caught.value.code == "timeout"
     assert "本地准备" in caught.value.message
     assert tracked_processes, "本地转码应真的起过 ffmpeg 子进程"
-    assert all(process.returncode is not None for process in tracked_processes), [
-        process.pid for process in tracked_processes if process.returncode is None
+    assert all(process.get_returncode() is not None for process in tracked_processes), [
+        process.get_pid() for process in tracked_processes if process.get_returncode() is None
     ]
 
 
@@ -430,14 +439,14 @@ async def test_remote_stage_timeout_message(tmp_path, monkeypatch):
     """远端阶段超时：本地阶段已完成，消息点名「远端转录」。"""
     audio = _write_stub_audio(tmp_path)
 
-    async def fast_transcode(*_args):
-        return b"\0" * 32000
+    async def fast_stream(*_args):
+        return b"\0" * 32000, 16000
 
     async def never_reply(ws):
         await ws.recv()
         await ws.wait_closed()
 
-    monkeypatch.setattr(sdk_client, "_transcode", fast_transcode)
+    monkeypatch.setattr(sdk_client, "_stream_audio", fast_stream)
     async with fake_v2_server(never_reply) as url:
         with pytest.raises(AsrError) as caught:
             await transcribe_file(
@@ -460,10 +469,10 @@ async def test_local_and_remote_timeout_messages_are_distinguishable(
         await ws.recv()
         await ws.wait_closed()
 
-    async def fast_transcode(*_args):
-        return b"\0" * 32000
+    async def fast_stream(*_args):
+        return b"\0" * 32000, 16000
 
-    monkeypatch.setattr(sdk_client, "_transcode", fast_transcode)
+    monkeypatch.setattr(sdk_client, "_stream_audio", fast_stream)
     async with fake_v2_server(never_reply) as url:
         with pytest.raises(AsrError) as remote:
             await transcribe_file(
@@ -471,10 +480,10 @@ async def test_local_and_remote_timeout_messages_are_distinguishable(
             )
     messages["remote"] = remote.value.message
 
-    async def hanging_transcode(*_args):
+    async def hanging_stream(*_args):
         await asyncio.sleep(30)
 
-    monkeypatch.setattr(sdk_client, "_transcode", hanging_transcode)
+    monkeypatch.setattr(sdk_client, "_stream_audio", hanging_stream)
     async with fake_v2_server(never_reply) as url:
         with pytest.raises(AsrError) as local:
             await transcribe_file(
@@ -502,19 +511,10 @@ def test_auto_budget_keeps_the_120_second_floor():
 
 
 def _write_93s_stub_audio(tmp_path):
-    """93 秒 s16le 音频（经 _transcode 直接产出字节，不经过 ffmpeg）。"""
+    """Create a real 93-second PCM input for the duration-dependent deadline tests."""
     audio = tmp_path / "long.wav"
-    audio.write_bytes(b"RIFF")
+    _write_pcm16_wav(audio, 93)
     return audio
-
-
-def _install_93s_transcode(monkeypatch):
-    """让 _transcode 交出 93 秒 s16le 字节：samples_total/16000 恰好是 93.0。"""
-
-    async def transcode(*_args):
-        return b"\0" * (93 * 16000 * 2)
-
-    monkeypatch.setattr(sdk_client, "_transcode", transcode)
 
 
 @pytest.mark.asyncio
@@ -525,7 +525,6 @@ async def test_auto_budget_lets_93s_identification_finish(tmp_path, monkeypatch)
     """
     audio = _write_93s_stub_audio(tmp_path)
     clock = _install_fake_clock(monkeypatch)
-    _install_93s_transcode(monkeypatch)
 
     async def handler(ws):
         # 收完上传（含 is_final 帧），再把假时钟推到实测识别耗时。
@@ -552,7 +551,6 @@ async def test_default_timeout_message_reports_budget_and_audio_duration(
     """默认路径超时消息必须同时写明预算秒数与音频时长，便于用户对照。"""
     audio = _write_93s_stub_audio(tmp_path)
     clock = _install_fake_clock(monkeypatch)
-    _install_93s_transcode(monkeypatch)
 
     async def handler(ws):
         while True:
@@ -581,10 +579,10 @@ async def test_local_stage_timeout_message_names_entry_cap(tmp_path, monkeypatch
     audio = tmp_path / "source.wav"
     audio.write_bytes(b"RIFF")
 
-    async def hanging_transcode(*_args):
+    async def hanging_stream(*_args):
         await asyncio.sleep(30)
 
-    monkeypatch.setattr(sdk_client, "_transcode", hanging_transcode)
+    monkeypatch.setattr(sdk_client, "_stream_audio", hanging_stream)
 
     async def never_reply(ws):
         await ws.recv()  # pragma: no cover - 本地阶段超时，走不到上传
