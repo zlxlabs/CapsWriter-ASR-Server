@@ -703,31 +703,61 @@ async def test_http_done_and_rejected_rows(ledger_path, tmp_path, monkeypatch):
                 await asyncio.sleep(0.05)
             assert status.json()["state"] == "DONE", status.text
 
-            # 名额占满：HTTP 预算 = max_tasks(3) - WS_RESERVED_SLOTS(2) = 1，
-            # 上面的 Job 已终态不占名额，先登记一个仍在跑的任务再提交。
-            register_http_job(state, "job-holding")
-            begin_task(state, make_task_key("http", "job-holding"))
-            rejected = await client.post(
-                f"{base}/v1/uploads",
-                headers={"Authorization": "Bearer token-2", "Idempotency-Key": "key-2"},
-                json={"size_bytes": len(body), "sha256": digest},
-            )
-            assert rejected.status_code == 201, rejected.text
-            upload2 = rejected.json()["upload_id"]
-            await client.patch(
-                f"{base}/v1/uploads/{upload2}",
-                headers={
-                    "Authorization": "Bearer token-2", "Upload-Offset": "0",
-                    "Content-Type": "application/octet-stream",
-                },
-                content=body,
-            )
-            busy = await client.post(
-                f"{base}/v1/uploads/{upload2}/commit",
-                headers={"Authorization": "Bearer token-2", "Content-Length": "0"},
-            )
-            assert busy.status_code == 429, busy.text
-            assert busy.json()["code"] == "too_many_jobs"
+            # 名额占满：SQLite 持久化队列预算 = max_tasks(3) - WS_RESERVED_SLOTS(2) = 1，
+            # 上面的 Job 已终态不占名额；先占住 runner 运行闸门提交一个保持 QUEUED 的
+            # 真实 Job，再提交第二条必须触发 429 too_many_jobs 与 rejected 台账。
+            await runner._run_gate.acquire()
+            holding_job_id = None
+            try:
+                holding = await client.post(
+                    f"{base}/v1/uploads",
+                    headers={"Authorization": "Bearer token-holding", "Idempotency-Key": "key-holding"},
+                    json={"size_bytes": len(body), "sha256": digest},
+                )
+                assert holding.status_code == 201, holding.text
+                upload_holding = holding.json()["upload_id"]
+                patched_holding = await client.patch(
+                    f"{base}/v1/uploads/{upload_holding}",
+                    headers={
+                        "Authorization": "Bearer token-holding",
+                        "Upload-Offset": "0",
+                        "Content-Type": "application/octet-stream",
+                    },
+                    content=body,
+                )
+                assert patched_holding.status_code == 204, patched_holding.text
+                committed_holding = await client.post(
+                    f"{base}/v1/uploads/{upload_holding}/commit",
+                    headers={"Authorization": "Bearer token-holding", "Content-Length": "0"},
+                )
+                assert committed_holding.status_code == 202, committed_holding.text
+                holding_job_id = committed_holding.json()["job_id"]
+
+                rejected = await client.post(
+                    f"{base}/v1/uploads",
+                    headers={"Authorization": "Bearer token-2", "Idempotency-Key": "key-2"},
+                    json={"size_bytes": len(body), "sha256": digest},
+                )
+                assert rejected.status_code == 201, rejected.text
+                upload2 = rejected.json()["upload_id"]
+                await client.patch(
+                    f"{base}/v1/uploads/{upload2}",
+                    headers={
+                        "Authorization": "Bearer token-2", "Upload-Offset": "0",
+                        "Content-Type": "application/octet-stream",
+                    },
+                    content=body,
+                )
+                busy = await client.post(
+                    f"{base}/v1/uploads/{upload2}/commit",
+                    headers={"Authorization": "Bearer token-2", "Content-Length": "0"},
+                )
+                assert busy.status_code == 429, busy.text
+                assert busy.json()["code"] == "too_many_jobs"
+            finally:
+                if holding_job_id is not None:
+                    runner.cancel(holding_job_id)
+                runner._run_gate.release()
     finally:
         sender.cancel()
         await asyncio.gather(sender, return_exceptions=True)

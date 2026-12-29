@@ -631,6 +631,9 @@ def test_admission_registration_inside_lock():
         assert registrations[0].lineno > counts[0].lineno, (
             f"{func_name} 临界区内必须先计数后登记"
         )
+        assert not _calls_in(block, "mark_running"), (
+            f"{func_name} 不得在持有 admission_lock 期间等待 SQLite mark_running"
+        )
 
 
 def test_all_callers_awaited_repo_wide():
