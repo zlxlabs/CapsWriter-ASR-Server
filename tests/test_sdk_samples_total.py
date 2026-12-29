@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import json
 import math
 import os
@@ -288,9 +287,12 @@ async def test_flac_preserves_pcm_below_the_16_bit_quantization_step(tmp_path):
     async with _capture_server() as (url, state):
         await transcribe_file(source, url, encoding="flac")
     payload = b"".join(base64.b64decode(frame["data"]) for frame in state["frames"])
-    decoded, rate = sf.read(io.BytesIO(payload), frames=len(samples) + 1, dtype="int32")
-    assert rate == 16000
-    np.testing.assert_array_equal(decoded, samples)
+    decoded = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "flac", "-i", "pipe:0",
+         "-f", "s32le", "pipe:1"],
+        input=payload, capture_output=True, check=True,
+    )
+    np.testing.assert_array_equal(np.frombuffer(decoded.stdout, dtype="<i4"), samples)
     assert state["frames"][-1]["samples_total"] == len(samples)
 
 
