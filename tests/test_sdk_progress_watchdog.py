@@ -216,7 +216,9 @@ class FakeRemoteServer:
                 # 读闸关闭后不再从 socket 取数据：内核接收窗口随即关闭，
                 # 客户端 ws.send 在真实背压下阻塞。
                 await remote.read_gate.wait()
-                if self.read_interval and remote.audio_bytes >= next_window:
+                # Pace the first four windows, then drain freely so the server
+                # can read the terminal frame before a post-upload idle timeout.
+                if self.read_interval and next_window <= min(remote.audio_bytes, 4 * READ_WINDOW_BYTES):
                     await asyncio.sleep(self.read_interval)
                     next_window += READ_WINDOW_BYTES
                 frame = await self._read_frame(reader)

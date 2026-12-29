@@ -485,10 +485,11 @@ async def test_final_result_returns_without_server_close_no_shim(
 
 
 @pytest.mark.asyncio
-async def test_upload_failure_is_not_masked_by_final_when_both_tasks_done(
-    tmp_path, fake_media_tools, monkeypatch
+@pytest.mark.parametrize("final_first", [False, True])
+async def test_upload_failure_is_not_masked_by_final(
+    tmp_path, fake_media_tools, monkeypatch, final_first,
 ):
-    """真实 wire final 与 send 异常进入同一 done 集合时，异常仍按契约优先上抛。"""
+    """The upload error wins whether a valid final arrives first or in the same turn."""
     audio_path = make_audio(tmp_path / "source.wav")
     original_connect = websockets.connect
     original_receive = sdk_client._receive
@@ -559,6 +560,8 @@ async def test_upload_failure_is_not_masked_by_final_when_both_tasks_done(
             idle_messages=idle_messages, mark_progress=mark_progress,
         )
         receive_ready.set()
+        if final_first:
+            return result
         # Queue both task resumptions before asyncio.wait handles either completion.
         loop.call_soon(upload_gate.set_result, None)
         loop.call_soon(receive_gate.set_result, None)
@@ -570,6 +573,11 @@ async def test_upload_failure_is_not_masked_by_final_when_both_tasks_done(
         upload = upload_task.get("task")
         receive = receive_task.get("task")
         if upload is not None and receive is not None and upload in tasks and receive in tasks:
+            if final_first and receive in done:
+                assert upload in pending
+                observed_same_done.append(False)
+                loop.call_soon(upload_gate.set_result, None)
+                return done, pending
             # Test-only scheduler gate: wait for both real SDK tasks to finish before
             # returning the actual completed Task identities as one decision set.
             if upload not in done or receive not in done:
@@ -615,7 +623,7 @@ async def test_upload_failure_is_not_masked_by_final_when_both_tasks_done(
     frame = state["frames"][-1]
     assert frame["is_final"] is True
     assert state["response_task_id"] == frame["task_id"]
-    assert observed_same_done == [True], "send 异常与合法 final 未同轮进入 asyncio.wait done"
+    assert observed_same_done == [not final_first]
     assert _pending_sdk_tasks() == []
 
 
@@ -1011,8 +1019,8 @@ async def test_idle_timeout_is_independent_of_incoming_messages(tmp_path):
     audio_path = make_audio(tmp_path / "source.wav")
 
     async def never_reply(ws, _state):
-        await ws.recv()
-        await ws.recv()
+        async for _ in ws:
+            pass
 
     async with fake_v2_server(never_reply) as (url, _):
         started = time.monotonic()
