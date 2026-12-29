@@ -99,6 +99,7 @@ class PcmSegment:
     offset: float
     overlap: float
     is_final: bool
+    trailing_overlap: float = 0.0
 
 
 class PcmSegmenter:
@@ -112,6 +113,7 @@ class PcmSegmenter:
     def __init__(self):
         self._chunks: bytearray = bytearray()
         self.offset: float = 0.0
+        self._prev_trailing_overlap: float = 0.0
         self.byte_count: int = 0
         self.search_to: float = 0.0
         self.cut_finder = None
@@ -174,6 +176,7 @@ class PcmSegmenter:
         """清空当前任务的 PCM 与切点状态。"""
         self._chunks.clear()
         self.offset = 0.0
+        self._prev_trailing_overlap = 0.0
         self.byte_count = 0
         self.search_to = 0.0
         self.search_session = None
@@ -201,11 +204,11 @@ class PcmSegmenter:
         )
 
     def final_segment(self, overlap: float) -> PcmSegment:
-        """返回剩余 PCM 作为唯一最终段，不伪造额外片段。"""
+        """Return the remaining PCM; keep the overlap argument for existing callers."""
         segment = PcmSegment(
             data=bytes(self._chunks),
             offset=self.offset,
-            overlap=overlap,
+            overlap=self._prev_trailing_overlap,
             is_final=True,
         )
         self._assert_within_limit(segment.data)
@@ -292,7 +295,8 @@ class PcmSegmenter:
             # 下刀会裁掉缓冲前缀，会话坐标随缓冲原点失效
             self.last_search = session
             self.search_session = None
-            segments.append(self._cut(cut, overlap))
+            effective_trailing = 0.0 if confident else overlap
+            segments.append(self._cut(cut, effective_trailing))
 
     async def _advance_search(self, lo: float, hi: float, nominal: float):
         """在事件循环冻结新增 PCM，仅将独立字节片交给执行器打分。"""
@@ -340,9 +344,9 @@ class PcmSegmenter:
 
         return await loop.run_in_executor(None, score, snapshot)
 
-    def _cut(self, cut: float, overlap: float) -> PcmSegment:
+    def _cut(self, cut: float, trailing_overlap: float) -> PcmSegment:
         stride_samples = round(cut * AudioFormat.SAMPLE_RATE)
-        overlap_samples = round(overlap * AudioFormat.SAMPLE_RATE)
+        overlap_samples = round(trailing_overlap * AudioFormat.SAMPLE_RATE)
         stride_bytes = stride_samples * AudioFormat.BYTES_PER_SAMPLE
         segment_bytes = (stride_samples + overlap_samples) * AudioFormat.BYTES_PER_SAMPLE
         segment_data = bytes(self._chunks[:segment_bytes])
@@ -350,9 +354,11 @@ class PcmSegmenter:
         segment = PcmSegment(
             data=segment_data,
             offset=self.offset,
-            overlap=overlap,
+            overlap=self._prev_trailing_overlap,
             is_final=False,
+            trailing_overlap=overlap_samples / AudioFormat.SAMPLE_RATE,
         )
+        self._prev_trailing_overlap = segment.trailing_overlap
         del self._chunks[:stride_bytes]
         self.offset += stride_bytes / AudioFormat.BYTES_PER_SECOND
         return segment

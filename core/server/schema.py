@@ -21,7 +21,8 @@ class Task:
         type: 任务类型 ('mic' 麦克风, 'file' 文件)
         data: 原始音频数据 (float32, 16kHz, mono)
         offset: 当前片段在整段音频中的时间偏移（秒）
-        overlap: 片段重叠时间（秒），用于去重
+        overlap: 与上一片段的前导重叠时间（秒），用于去重
+        trailing_overlap: 段尾重复音频时长（秒），None 表示旧调用沿用 overlap
         task_id: 任务唯一标识
         socket_id: WebSocket 连接标识
         owner_kind: 任务归属类型（'ws' 或 'http'）
@@ -45,6 +46,7 @@ class Task:
     samplerate: int = 16000
     owner_kind: str = 'ws'
     seq_no: int = 0
+    trailing_overlap: Optional[float] = None
 
 
 @dataclass
@@ -108,7 +110,7 @@ class SegmentResult:
     Attributes:
         task_id / socket_id / type / owner_kind: 与 Task 对应的归属字段
         seq_no: 任务内单调递增段序号（与 Task.seq_no 对应）
-        offset / overlap: 本段偏移与（扣除实际采样数后的）有效重叠秒数
+        offset / overlap: 本段偏移与（按实际采样数限幅后的）有效前导重叠秒数
         duration_delta: 本段对总时长的增量贡献（秒）
         time_start / time_submit / time_complete: 本段时序字段
         raw_text: 引擎本段原始输出文本（未拼接、未格式化）

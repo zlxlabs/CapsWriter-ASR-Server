@@ -440,17 +440,14 @@ async def test_real_container_upload_then_other_connection_takes_done_result(
         # 末段样本数 + 各段（去掉重叠）必须正好覆盖解码出的真实样本数；
         # 后一段的 offset 已含上一段重叠，因此不再重复加重叠
         covered = submitted[-1]["samples"]
-        for index in range(1, len(submitted)):
-            previous = submitted[index - 1]
-            item = submitted[index]
-            # 段尾带 overlap，所以后一段的 offset = 前段 offset + (前段样本 - 前段重叠)
-            expected_offset = (
-                previous["offset"]
-                + (previous["samples"] - round(previous["overlap"] * 16000)) / 16000
-            )
-            assert item["offset"] == pytest.approx(expected_offset, abs=1e-6)
-            covered += previous["samples"] - round(previous["overlap"] * 16000)
+        assert submitted[0]["overlap"] == 0.0
+        for previous, item in zip(submitted, submitted[1:]):
+            assert item["overlap"] == 1.0
+            stride = previous["samples"] - round(item["overlap"] * 16000)
+            assert item["offset"] == pytest.approx(previous["offset"] + stride / 16000, abs=1e-6)
+            covered += stride
         assert covered == expected_samples, (covered, expected_samples)
+        assert emitted["duration"] == pytest.approx(expected_samples / 16000, abs=1e-10)
         assert submitted[-1]["samples"] <= 16000 * 7
 
         # 4. 真实 ffmpeg argv：固定 exec、无 shell、只读服务端自己的源文件

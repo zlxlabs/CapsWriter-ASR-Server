@@ -175,7 +175,8 @@ def test_zero_overlap_file_keeps_both_segment_results(second_phrase):
         recognizer.timestamps = [0.0, last_timestamp]
         result = _run(pipeline, Task(
             type="file", data=segment.data, offset=segment.offset,
-            overlap=segment.overlap, task_id="zero-overlap", socket_id="socket",
+            overlap=segment.overlap, trailing_overlap=segment.trailing_overlap,
+            task_id="zero-overlap", socket_id="socket",
             is_final=segment.is_final, time_start=0.0, time_submit=0.0,
             seq_no=segments.index(segment),
         ))
@@ -199,8 +200,8 @@ def test_positive_overlap_file_deduplicates_text_and_tokens():
         source="file", nominal=5.0, overlap=1.0, is_final=True,
     ))
     segments.append(segmenter.final_segment(overlap=1.0))
-    assert [(s.offset, s.overlap, s.is_final) for s in segments] == [
-        (0.0, 1.0, False), (5.0, 1.0, True),
+    assert [(s.offset, s.overlap, s.trailing_overlap, s.is_final) for s in segments] == [
+        (0.0, 0.0, 1.0, False), (5.0, 1.0, 0.0, True),
     ]
     assert [s.data for s in segments] == [prefix + shared, shared + tail]
 
@@ -213,7 +214,8 @@ def test_positive_overlap_file_deduplicates_text_and_tokens():
         recognizer.timestamps = [t - segment.offset for t in shared_timestamps]
         result = _run(pipeline, Task(
             type="file", data=segment.data, offset=segment.offset,
-            overlap=segment.overlap, task_id="positive-overlap", socket_id="socket",
+            overlap=segment.overlap, trailing_overlap=segment.trailing_overlap,
+            task_id="positive-overlap", socket_id="socket",
             is_final=segment.is_final, time_start=0.0, time_submit=0.0,
             seq_no=segments.index(segment),
         ))
@@ -224,6 +226,16 @@ def test_positive_overlap_file_deduplicates_text_and_tokens():
     assert result.text_accu == "继续"
     assert result.tokens == ["继", "续"]
     assert result.timestamps == shared_timestamps
+    assert result.duration == 7.0
+
+
+def test_legacy_task_overlap_still_counts_as_trailing_overlap():
+    task = _task("legacy-overlap", samples=4 * AudioFormat.SAMPLE_RATE, is_final=False)
+    task.overlap = 2.0
+    result = _run(_pipeline(_Recognizer("继续", list("继续"), [0.125, 0.25])), task)
+
+    assert task.trailing_overlap is None
+    assert result.duration == 2.0
 
 
 def test_initial_empty_file_result_is_a_valid_final_result():

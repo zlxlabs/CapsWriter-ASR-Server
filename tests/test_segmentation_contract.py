@@ -156,6 +156,9 @@ async def test_final_file_cut_does_not_wait_for_more_audio(monkeypatch):
     segment = submitted.get_nowait()
     assert segment.is_final is False
     assert len(segment.data) == 74 * 16000 * 4
+    assert (segment.overlap, segment.trailing_overlap) == (0.0, 2.0)
+    final = cache.final_segment(2)
+    assert (final.overlap, final.trailing_overlap) == (2.0, 0.0)
     assert cache.duration == 28.0
 
 

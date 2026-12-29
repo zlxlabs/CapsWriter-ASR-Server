@@ -102,7 +102,7 @@ async def test_global_timestamps_and_result_duration_stay_within_pcm_duration():
         task = Task(
             "file", segment.data, segment.offset, segment.overlap,
             "timestamp-bounds", "socket", segment.is_final, 0.0, 0.0,
-            language="chinese", seq_no=seq_no,
+            language="chinese", seq_no=seq_no, trailing_overlap=segment.trailing_overlap,
         )
         results = await merger.ingest(pipeline.process_segment(task))
         result = results[-1]

@@ -9,7 +9,8 @@
 1. 逐位等价：对同一音频、同一 append 分块序列，新实现与本文件保留的旧实现
    副本（`_legacy_find` / `_LegacySegmenter`，逐字复制自本卡 base 79fb251 的
    `CutFinder.find` 与 `PcmSegmenter._drain_with_cut_snap`）输出的
-   `(offset, len(data), is_final)` 序列完全相同。不能拿改造后的 find 当参照。
+   `(offset, is_final)` 序列完全相同；仅可信静音段移除旧版尾部重叠。不能拿
+   改造后的 find 当参照。
 2. 复杂度：#209 场景（无缝隙、一直延长到 max_cut）下，每段 `frames_computed`
    ≤ 该段最终窗口帧数 + 预热帧数，即每帧每段只推理一次。
 3. 生命周期：`_cut`、`reset`、`chunks` 赋值后会话已丢弃；下一段从新的
@@ -88,8 +89,11 @@ class _LegacyCutFinder(CutFinder):
 
 class _LegacySegmenter(PcmSegmenter):
     """base 上 PcmSegmenter 的切点吸附路径副本：每轮对 4.0s 网格字节片
-    从零调用 cut_finder.find。只覆盖吸附与下刀两个方法，其余状态机器复用
-    现行类（本卡不改它们）。"""
+    从零调用 cut_finder.find，另记录实际下刀的可信标志作为去重参照。"""
+
+    def __init__(self):
+        super().__init__()
+        self.confidences = []
 
     async def _drain_with_cut_snap(
         self,
@@ -158,6 +162,7 @@ class _LegacySegmenter(PcmSegmenter):
                 self.search_to = hi
                 return segments
             self.search_to = 0.0
+            self.confidences.append(confident)
             segments.append(self._cut(cut, overlap))
 
     def _cut(self, cut: float, overlap: float) -> PcmSegment:
@@ -315,15 +320,24 @@ def _signature(segments) -> List[Tuple[float, int, bool]]:
 
 
 def _compare(mode, audio, chunk_samples, **drive_kwargs):
-    """新旧两份实现吃同一份音频与分块，段序列与段字节必须逐位相同。"""
-    legacy, _, _ = _drive(
+    """Compare against old PCM, removing only the tail at independently scored quiet cuts."""
+    legacy, reference, _ = _drive(
         _LegacySegmenter, _legacy_finder(mode), audio, chunk_samples, **drive_kwargs,
     )
     fresh, segmenter, counts = _drive(
         PcmSegmenter, _new_finder(mode), audio, chunk_samples, **drive_kwargs,
     )
-    assert _signature(legacy) == _signature(fresh)
-    assert all(a.data == b.data for a, b in zip(legacy, fresh))
+    overlap = drive_kwargs['overlap']
+    overlap_bytes = round(overlap * SR) * AudioFormat.BYTES_PER_SAMPLE
+    leading = 0.0
+    confidences = reference.confidences + ([False] if drive_kwargs['final'] else [])
+    for old, new, confident in zip(legacy, fresh, confidences, strict=True):
+        trim = overlap_bytes if confident else 0
+        assert new.data == old.data[:len(old.data) - trim]
+        assert (new.offset, new.is_final) == (old.offset, old.is_final)
+        assert new.overlap == leading
+        leading = 0.0 if confident or old.is_final else overlap_bytes / BPS
+        assert new.trailing_overlap == leading
     return fresh, segmenter, counts
 
 
@@ -336,15 +350,14 @@ CHUNK_CASES = [SR, 1000]
 @pytest.mark.parametrize('mode', ['vad', 'rms'])
 @pytest.mark.parametrize('chunk_samples', CHUNK_CASES)
 def test_gap_audio_matches_legacy(mode, chunk_samples):
-    """有 ≥0.4s 静音缝隙：可信切点处下刀，段序列与旧实现逐位相同。"""
+    """有 ≥0.4s 静音缝隙：切点与旧实现一致，但不再重复尾部 PCM。"""
     _skip_without_vad(mode)
     fresh, _, _ = _compare(
         mode, _audio_with_gaps(40.0), chunk_samples,
         source='file', nominal=15.0, overlap=1.0,
         search_before=5.0, search_after=5.0, max_cut=72.0, final=False,
     )
-    # 缝隙音频必须真的下过刀，否则等价断言没有含量
-    assert any(not s.is_final for s in fresh)
+    assert any(not s.is_final and s.trailing_overlap == 0.0 for s in fresh)
 
 
 def _extension_audio(mode: str) -> np.ndarray:
@@ -429,7 +442,7 @@ def test_final_drain_matches_legacy(mode, chunk_samples):
 
 @pytest.mark.parametrize('mode', ['vad', 'rms'])
 def test_mic_source_matches_legacy(mode):
-    """麦克风源 hi = nominal + w_after 不延长：会话只用一轮，段序列仍逐位相同。"""
+    """麦克风源 hi = nominal + w_after 不延长：沿用旧切点，可信时移除尾部重叠。"""
     _skip_without_vad(mode)
     _compare(
         mode, _audio_no_gap(24.0, seed=19), 1000,

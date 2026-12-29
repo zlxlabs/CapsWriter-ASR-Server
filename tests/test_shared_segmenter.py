@@ -68,7 +68,7 @@ async def test_shared_segmenter_preserves_bounded_offsets_and_final():
     assert len(ready) == 1
     assert ready[0].data == first[:6 * AudioFormat.BYTES_PER_SECOND]
     assert ready[0].offset == 0.0
-    assert ready[0].overlap == 1.0
+    assert (ready[0].overlap, ready[0].trailing_overlap) == (0.0, 1.0)
     assert ready[0].is_final is False
     assert len(segmenter.chunks) == 3 * AudioFormat.BYTES_PER_SECOND
 
@@ -82,7 +82,13 @@ async def test_shared_segmenter_preserves_bounded_offsets_and_final():
     final = segmenter.final_segment(1.0)
     assert final.data == first[5 * AudioFormat.BYTES_PER_SECOND:]
     assert final.offset == 5.0
+    assert (final.overlap, final.trailing_overlap) == (1.0, 0.0)
     assert final.is_final is True
+
+    segmenter.reset()
+    segmenter.append(first[:AudioFormat.BYTES_PER_SECOND])
+    final = segmenter.final_segment(1.0)
+    assert (final.offset, final.overlap, final.trailing_overlap) == (0.0, 0.0, 0.0)
 
 
 @pytest.mark.asyncio
@@ -114,7 +120,7 @@ async def test_real_ws_producer_emits_actual_task_payload_from_shared_segmenter(
     task = incoming.get_nowait()
     assert task.data == original[:6 * AudioFormat.BYTES_PER_SECOND]
     assert task.offset == 0.0
-    assert task.overlap == 1.0
+    assert (task.overlap, task.trailing_overlap) == (0.0, 1.0)
     assert task.owner_kind == "ws"
     assert task.socket_id == "socket-1"
     assert task.task_id == "ws-job"
@@ -180,7 +186,7 @@ async def test_fixed_cut_quantizes_decimal_duration_to_complete_float32_samples(
     assert len(task.data) % AudioFormat.BYTES_PER_SAMPLE == 0
     assert task.data == expected
     assert task.offset == 0.0
-    assert task.overlap == overlap
+    assert (task.overlap, task.trailing_overlap) == (0.0, overlap)
     assert task.is_final is False
     samples = process_audio_task(
         task, Result(task_id=task.task_id, socket_id=task.socket_id, type=task.type)
@@ -218,16 +224,17 @@ async def test_fixed_cut_quantizes_decimal_overlap_to_complete_float32_samples(
     assert task.offset == 0.0
     assert task.is_final is False
     assert len(task.data) % AudioFormat.BYTES_PER_SAMPLE == 0
-    samples = process_audio_task(
-        task, Result(task_id=task.task_id, socket_id=task.socket_id, type=task.type)
-    )
+    assert (task.overlap, task.trailing_overlap) == (0.0, 0.5)
+    result = Result(task_id=task.task_id, socket_id=task.socket_id, type=task.type)
+    samples = process_audio_task(task, result)
     assert samples.tobytes() == expected
+    assert result.duration == duration
     assert cache.offset == stride_bytes / AudioFormat.BYTES_PER_SECOND
     assert len(cache.chunks) == len(original) - stride_bytes
 
 
 @pytest.mark.asyncio
-async def test_snap_cut_quantizes_decimal_overlap_at_frame_boundary(
+async def test_confident_snap_cut_keeps_complete_samples_without_overlap(
     monkeypatch,
 ):
     duration = 5.0
@@ -246,15 +253,14 @@ async def test_snap_cut_quantizes_decimal_overlap_at_frame_boundary(
     assert await _submit_segments(message, cache, incoming, "socket-1")
 
     stride_bytes = _sample_quantized_bytes(cut)
-    overlap_bytes = _sample_quantized_bytes(overlap)
-    expected = original[: stride_bytes + overlap_bytes]
+    expected = original[:stride_bytes]
     assert incoming.qsize() == 1
     task = incoming.get_nowait()
-    assert len(task.data) == 359680
+    assert len(task.data) == 327680
     assert len(task.data) % AudioFormat.BYTES_PER_SAMPLE == 0
     assert task.data == expected
     assert task.offset == 0.0
-    assert task.overlap == overlap
+    assert (task.overlap, task.trailing_overlap) == (0.0, 0.0)
     assert task.is_final is False
     samples = process_audio_task(
         task, Result(task_id=task.task_id, socket_id=task.socket_id, type=task.type)

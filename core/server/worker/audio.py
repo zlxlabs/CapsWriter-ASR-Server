@@ -34,7 +34,8 @@ def decode_segment_samples(task: Task) -> tuple[Optional[np.ndarray], float]:
     # 2. 计算此片段的时长贡献（秒）
     # 公式：片段时长 - 重叠部分。如果是最终片段，重叠部分也计入总时长。
     duration = len(samples) / task.samplerate
-    delta = duration if task.is_final else duration - task.overlap
+    trailing = task.overlap if task.trailing_overlap is None else task.trailing_overlap
+    delta = duration if task.is_final else duration - trailing
     return samples, delta
 
 

@@ -712,6 +712,7 @@ class HttpFileRunner:
             task_id=key[2],
             socket_id="",
             overlap=segment.overlap,
+            trailing_overlap=segment.trailing_overlap,
             is_final=segment.is_final,
             time_start=time_start,
             time_submit=time.time(),

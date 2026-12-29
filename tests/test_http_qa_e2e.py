@@ -833,8 +833,9 @@ async def test_resampled_sources_produce_bounded_16k_mono_f32_segments(
 
         # 去掉重叠后各段正好覆盖真 ffmpeg 解出的样本数
         covered = segments[-1]["samples"]
+        assert segments[0]["overlap"] == 0.0
         for previous, item in zip(segments, segments[1:]):
-            stride = previous["samples"] - round(previous["overlap"] * 16000)
+            stride = previous["samples"] - round(item["overlap"] * 16000)
             assert item["offset"] == pytest.approx(
                 previous["offset"] + stride / 16000, abs=1e-6,
             )
@@ -847,7 +848,7 @@ async def test_resampled_sources_produce_bounded_16k_mono_f32_segments(
         # 没有任何一段就是整份源文件（段摘要里找不到源文件摘要）
         delivered_samples = sum(item["samples"] for item in segments)
         overlap_samples = sum(
-            round(item["overlap"] * 16000) for item in segments[:-1]
+            round(item["overlap"] * 16000) for item in segments[1:]
         )
         assert delivered_samples == expected_samples + overlap_samples, (
             case, delivered_samples, expected_samples, overlap_samples,
@@ -884,8 +885,8 @@ async def test_resampled_sources_produce_bounded_16k_mono_f32_segments(
                 )
             else:
                 # 重叠边界：下一段必须真实复用本段尾部 overlap 个采样，不能错位也不能零重叠
-                overlap_samples = round(item["overlap"] * WS_SAMPLE_RATE)
-                assert overlap_samples > 0, (case["name"], item["overlap"])
+                overlap_samples = round(segments[index + 1]["overlap"] * WS_SAMPLE_RATE)
+                assert overlap_samples > 0, (case["name"], segments[index + 1]["overlap"])
                 assert overlap_samples < item["samples"], (case["name"], item["samples"])
                 cursor = start + item["samples"] - overlap_samples
                 assert round(segments[index + 1]["offset"] * WS_SAMPLE_RATE) == cursor, (

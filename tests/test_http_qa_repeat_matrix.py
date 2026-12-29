@@ -513,6 +513,7 @@ def _assert_pcm_segments_match_oracle(segments: list[dict], reference: bytes) ->
     expected_samples = len(reference) // 4
     cursor = 0
     assert segments and segments[-1].get("is_final") is True
+    assert segments[0]["overlap"] == 0.0
     for index, item in enumerate(segments):
         start = round(item["offset"] * 16000)
         assert start == cursor, (item["offset"], cursor)
@@ -523,7 +524,7 @@ def _assert_pcm_segments_match_oracle(segments: list[dict], reference: bytes) ->
         if item["is_final"]:
             assert start + item["samples"] == expected_samples
         else:
-            overlap_samples = round(item["overlap"] * 16000)
+            overlap_samples = round(segments[index + 1]["overlap"] * 16000)
             assert 0 < overlap_samples < item["samples"]
             cursor = start + item["samples"] - overlap_samples
 
