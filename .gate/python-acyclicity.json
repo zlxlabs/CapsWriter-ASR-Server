@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "roots": [
+    {
+      "package_root": ".",
+      "scan_dir": "core"
+    },
+    {
+      "package_root": "sdk",
+      "scan_dir": "sdk/capswriter_asr"
+    }
+  ],
+  "exclude_dirs": []
+}
