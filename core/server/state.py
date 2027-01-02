@@ -301,8 +301,8 @@ def transition_terminal(state, key: TaskKey, status: str, code: str | None = Non
     if merger is not None:
         merger.drop_task(key)
     ledger_record = _task_ledger_record(state, key, record)
-    from . import logger
-    logger.info(_task_end_message(ledger_record))
+    from core.logger import get_logger
+    get_logger('server').info(_task_end_message(ledger_record))
     from .task_ledger import emit_task
     emit_task(ledger_record)
     return True
@@ -326,8 +326,8 @@ def _ledger_superseded(state, key: TaskKey) -> None:
     if merger is not None:
         merger.drop_task(key)
     ledger_record = _task_ledger_record(state, key, record)
-    from . import logger
-    logger.info(_task_end_message(ledger_record))
+    from core.logger import get_logger
+    get_logger('server').info(_task_end_message(ledger_record))
     from .task_ledger import emit_task
     emit_task(ledger_record)
 
@@ -477,5 +477,5 @@ def release_terminal_task(state, key: TaskKey) -> None:
     record = state.tasks.get(key)
     if record is not None and record.status in {'DONE', 'FAILED'}:
         state.tasks.pop(key, None)
-        from . import logger
-        logger.debug(f"已释放终态 HTTP 任务运行态记录 task={key[2]}")
+        from core.logger import get_logger
+        get_logger('server').debug(f"已释放终态 HTTP 任务运行态记录 task={key[2]}")

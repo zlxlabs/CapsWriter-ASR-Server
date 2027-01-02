@@ -10,9 +10,11 @@ from config_server import (
     ServerConfig as Config, 
     ModelPaths
 )
+from core.logger import get_logger
 from ..engines.factory import EngineFactory
 from ..engines.base import EngineCapabilities
-from . import logger
+
+logger = get_logger('server')
 
 
 class ModelLoader:

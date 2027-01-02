@@ -15,8 +15,10 @@ from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType
 from typing import List, Union, Set, Optional
 from pathlib import Path
 from os.path import relpath
-from . import logger
+from core.logger import get_logger
 from ..llama_build_info import LLAMA_BUILD
+
+logger = get_logger('server')
 
 # =========================================================================
 # Configuration

@@ -7,9 +7,10 @@
 
 import os
 from multiprocessing import Queue
-from .. import logger
-from core.logger import enable_faulthandler, setup_logger
+from core.logger import enable_faulthandler, get_logger, setup_logger
 from .worker import RecognizerWorker
+
+logger = get_logger('server')
 
 def start_worker(
     queue_in: Queue,

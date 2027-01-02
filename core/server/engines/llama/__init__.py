@@ -1,3 +1,5 @@
-from .. import logger
+from core.logger import get_logger
+
+logger = get_logger('server')
 
 from . import llama

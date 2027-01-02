@@ -18,8 +18,10 @@ from core.server.schema import SegmentResult, Task
 from core.server.formatter import TextFormatter
 from core.server.engines.base import EngineCapabilities
 from core.server.merger import process_tokens_safely
+from core.logger import get_logger
 from .audio import decode_segment_samples
-from . import logger
+
+logger = get_logger('server')
 
 
 def _assign_batch_infer(segments: List[SegmentResult], pending: List[tuple],
