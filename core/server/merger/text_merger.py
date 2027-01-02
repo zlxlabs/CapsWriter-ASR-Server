@@ -1,7 +1,9 @@
 """没有真实时间戳时，用受重叠时长预算约束的端点匹配拼接。"""
 
 from core.constants import Punctuation
-from . import logger
+from core.logger import get_logger
+
+logger = get_logger('server')
 
 
 def merge_by_text(prev_text: str, new_text: str, overlap: float) -> str:

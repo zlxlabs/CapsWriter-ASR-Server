@@ -7,9 +7,11 @@ import queue
 import time
 
 from config_server import ServerConfig as Config
+from core.logger import get_logger
 from ..state import TaskKey, task_key_from_task
-from . import logger
 from .pipeline import TaskPipeline, make_failed_segment
+
+logger = get_logger('server')
 
 # 有界失败任务抑制表：防止已失败的非末段任务后续已入队的尾段/EOF 被发成正常终态
 _MAX_FAILED_TASKS = 1024

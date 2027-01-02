@@ -15,8 +15,9 @@ from platform import system
 
 from .model_loader import ModelLoader
 from .task_handler import TaskHandler
-from core.logger import enable_faulthandler
-from . import logger
+from core.logger import enable_faulthandler, get_logger
+
+logger = get_logger('server')
 
 
 class RecognizerWorker:
